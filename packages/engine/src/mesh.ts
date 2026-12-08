@@ -1,0 +1,232 @@
+// 材质、网格和上传好的模型：GPU 句柄加上合批要用的那点信息。由 Renderer.createMaterial / createMesh / uploadModel 建。
+// 材质和网格共用一个 id 计数（批次的键和排序用），所以放在同一个文件里。
+import type { AlphaMode, AssetSource, Bounds, ClipData, Rgba, SkeletonData, Vec3 } from '@dream/format';
+import type { MaterialKind } from './settings';
+import { MATERIAL_FLOATS } from './shaders';
+
+export interface Texture {
+  readonly texture: GPUTexture;
+  readonly view: GPUTextureView;
+}
+
+export interface MaterialOptions {
+  name?: string;
+  kind?: MaterialKind;
+  baseColor?: Rgba;
+  texture?: Texture | null;
+  alphaMode?: AlphaMode;
+  alphaCutoff?: number;
+  doubleSided?: boolean;
+  /** 是否画外壳描边 */
+  outline?: boolean;
+  outlineWidth?: number;
+  unlit?: boolean;
+  castShadow?: boolean;
+  /** 地面材质：晕染的第二色（线性） */
+  color2?: Vec3;
+  /** 地面材质：花纹缩放，越大花纹越碎 */
+  patternScale?: number;
+  /** 地面材质：晕染 / 干笔 / 纸纹强度 0..1 */
+  wash?: number;
+  stroke?: number;
+  grain?: number;
+  /** PBR 材质（kind = pbr）：粗糙度 0..1（缺省 0.5）、金属度 0..1（缺省 0） */
+  roughness?: number;
+  metallic?: number;
+  /** PBR 材质：非金属正对着看时的反射率（缺省 0.04；清漆、宝石高一些） */
+  specular?: number;
+  /** PBR 材质：自发光（线性 rgb，直接加在结果上） */
+  emissive?: Vec3;
+  /** PBR 材质：环境反射的倍数（缺省 1） */
+  envScale?: number;
+  /** PBR 材质：法线贴图（线性，切线空间，rgb = xyz × 0.5 + 0.5）和它的强度（缺省 1） */
+  normalTexture?: Texture | null;
+  normalStrength?: number;
+  /** PBR 材质：遮蔽（r）、粗糙度（g）、金属度（b）的贴图（线性），乘在材质的数上 */
+  ormTexture?: Texture | null;
+  /** pbr3（三向投影）：贴图在世界里每米铺几遍（缺省 1） */
+  worldScale?: number;
+  /**
+   * PBR 材质：屏幕空间反射的量（缺省 0 = 不反射；要开着 r.post.ssr）。实际映出多少还要乘 (1 − 粗糙度)² 和菲涅耳项，
+   * 所以粗糙度贴图里光滑的地方（水洼）才映得出东西；非金属正对着看只有百分之几，想要明显的倒影给 2–4
+   */
+  reflect?: number;
+}
+
+/** 模型文件里的这个材质是不是按物理参数做的（带法线 / 遮蔽粗糙金属贴图，或写了粗糙度、金属度）：uploadModel 据此在 pbr 和 toon 之间选 */
+export function isPbrMaterial(m: { normalTexture?: number; ormTexture?: number; roughness?: number; metallic?: number }): boolean {
+  return m.normalTexture !== undefined || m.ormTexture !== undefined || m.roughness !== undefined || m.metallic !== undefined;
+}
+
+/** PBR 参数（Material.setPbr）。没给的不动 */
+export interface MaterialPbr {
+  roughness?: number;
+  metallic?: number;
+  specular?: number;
+  emissive?: Vec3;
+  envScale?: number;
+  /** 屏幕空间反射的量（见 MaterialOptions.reflect） */
+  reflect?: number;
+}
+
+/** 把 PBR 参数写进材质 uniform 的 CPU 副本（纯函数，单测用）：自发光 → color2.rgb，粗糙度、金属度、反射率、环境倍数 → params2，屏幕空间反射的量 → params3.z */
+export function packPbr(data: Float32Array, o: MaterialPbr): Float32Array {
+  if (o.emissive !== undefined) data.set(o.emissive, 4);
+  if (o.roughness !== undefined) data[12] = Math.min(1, Math.max(0, o.roughness));
+  if (o.metallic !== undefined) data[13] = Math.min(1, Math.max(0, o.metallic));
+  if (o.specular !== undefined) data[14] = Math.max(0, o.specular);
+  if (o.envScale !== undefined) data[15] = Math.max(0, o.envScale);
+  if (o.reflect !== undefined) data[18] = Math.max(0, o.reflect);
+  return data;
+}
+
+/** 材质修正（Material.setShading）：lift 写进 params.w，rim 写进 color2.a */
+export interface MaterialShading {
+  lift?: number;
+  rim?: number;
+}
+
+/** 把材质修正写进材质 uniform 的 CPU 副本（纯函数，单测用）：lift → params.w（≥ 0），rim → color2.a（≥ 0）。没给的不动 */
+export function packShading(data: Float32Array, o: MaterialShading): Float32Array {
+  if (o.lift !== undefined) data[11] = Math.max(0, o.lift);
+  if (o.rim !== undefined) data[7] = Math.max(0, o.rim);
+  return data;
+}
+
+let nextId = 1;
+
+export class Material {
+  readonly id = nextId++;
+  readonly name: string;
+  readonly kind: MaterialKind;
+  readonly mask: boolean;
+  readonly doubleSided: boolean;
+  outline: boolean;
+  castShadow: boolean;
+  /** @internal */
+  readonly data = new Float32Array(MATERIAL_FLOATS);
+  /** @internal */
+  readonly buffer: GPUBuffer;
+  /** @internal */
+  readonly bindGroup: GPUBindGroup;
+
+  /** @internal */
+  constructor(
+    private readonly device: GPUDevice,
+    layout: GPUBindGroupLayout,
+    sampler: GPUSampler,
+    white: Texture,
+    o: MaterialOptions,
+    flatNormal: Texture = white,
+  ) {
+    this.name = o.name ?? 'material';
+    this.kind = o.kind ?? 'toon';
+    this.mask = o.alphaMode === 'mask';
+    this.doubleSided = o.doubleSided ?? false;
+    this.outline = o.outline ?? true;
+    this.castShadow = o.castShadow ?? true;
+    const base = o.baseColor ?? [1, 1, 1, 1];
+    const c2 = o.color2 ?? [base[0] * 0.8, base[1] * 0.8, base[2] * 0.8];
+    this.data.set(base, 0);
+    this.data.set([c2[0], c2[1], c2[2], 1], 4);
+    this.data.set([o.alphaCutoff ?? 0.5, o.outlineWidth ?? 1, o.unlit ? 1 : 0, 0], 8);
+    this.data.set([o.patternScale ?? 1, o.wash ?? 1, o.stroke ?? 0.35, o.grain ?? 0.12], 12);
+    // PBR：同一块 uniform 换一种读法（见 shaders.ts 主遍的 pbr 分支）
+    this.data.set([o.normalStrength ?? 1, o.worldScale ?? 1, 0, 0], 16);
+    if (this.kind === 'pbr' || this.kind === 'pbr3') packPbr(this.data, { emissive: o.emissive ?? [0, 0, 0], roughness: o.roughness ?? 0.5, metallic: o.metallic ?? 0, specular: o.specular ?? 0.04, envScale: o.envScale ?? 1, reflect: o.reflect ?? 0 });
+    this.buffer = device.createBuffer({
+      label: `material ${this.name}`,
+      size: MATERIAL_FLOATS * 4,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.buffer, 0, this.data);
+    this.bindGroup = device.createBindGroup({
+      label: `material ${this.name}`,
+      layout,
+      entries: [
+        { binding: 0, resource: { buffer: this.buffer } },
+        { binding: 1, resource: (o.texture ?? white).view },
+        { binding: 2, resource: sampler },
+        { binding: 3, resource: (o.normalTexture ?? flatNormal).view },
+        { binding: 4, resource: (o.ormTexture ?? white).view },
+      ],
+    });
+  }
+
+  /** 改 PBR 参数（只对 kind = pbr 的材质有意义） */
+  setPbr(o: MaterialPbr): void {
+    packPbr(this.data, o);
+    this.device.queue.writeBuffer(this.buffer, 0, this.data);
+  }
+
+  /** 改底色（线性 rgba） */
+  setBaseColor(c: Rgba): void {
+    this.data.set(c, 0);
+    this.device.queue.writeBuffer(this.buffer, 0, this.data);
+  }
+
+  /**
+   * （追加 2026-11-30）材质修正：底色里烘了明暗的贴图（生成的角色）在卡通光下发暗发浑。
+   * lift = 暗部提亮（底色的亮度按 L^(1/(1+lift)) 抬、三个通道同乘，色相不变；0 不动、白不变）；rim = 这个材质的边缘光倍数（1 不动）。只影响主遍的卡通明暗
+   */
+  setShading(o: MaterialShading): void {
+    packShading(this.data, o);
+    this.device.queue.writeBuffer(this.buffer, 0, this.data);
+  }
+
+  /** 改地面材质的参数 */
+  setGround(o: { color2?: Vec3; patternScale?: number; wash?: number; stroke?: number; grain?: number }): void {
+    if (o.color2) this.data.set(o.color2, 4);
+    if (o.patternScale !== undefined) this.data[12] = o.patternScale;
+    if (o.wash !== undefined) this.data[13] = o.wash;
+    if (o.stroke !== undefined) this.data[14] = o.stroke;
+    if (o.grain !== undefined) this.data[15] = o.grain;
+    this.device.queue.writeBuffer(this.buffer, 0, this.data);
+  }
+}
+
+export interface MeshPart {
+  start: number;
+  count: number;
+  /** 默认材质 */
+  material: Material;
+}
+
+export class Mesh {
+  readonly id = nextId++;
+  /** @internal 模型空间的包围球（球心 xyz、半径）：建网格时算一次，实例每次写世界矩阵时直接用 */
+  readonly sphere: Float64Array;
+  /** @internal */
+  constructor(
+    readonly name: string,
+    /** @internal */ readonly vertexBuffer: GPUBuffer,
+    /** @internal */ readonly skinBuffer: GPUBuffer | null,
+    /** @internal */ readonly indexBuffer: GPUBuffer,
+    readonly parts: MeshPart[],
+    readonly bounds: Bounds,
+    readonly vertexCount: number,
+    readonly indexCount: number,
+    /** 蒙皮网格引用到的关节数（最大下标 + 1）；静态网格为 0 */
+    readonly jointCount: number,
+  ) {
+    const cx = (bounds.min[0] + bounds.max[0]) * 0.5;
+    const cy = (bounds.min[1] + bounds.max[1]) * 0.5;
+    const cz = (bounds.min[2] + bounds.max[2]) * 0.5;
+    this.sphere = new Float64Array([cx, cy, cz, Math.hypot(bounds.max[0] - cx, bounds.max[1] - cy, bounds.max[2] - cz)]);
+  }
+
+  get skinned(): boolean {
+    return this.skinBuffer !== null;
+  }
+}
+
+/** uploadModel 的结果：GPU 句柄 + 原样带回的骨架和片段 */
+export interface Model {
+  name: string;
+  source: AssetSource;
+  meshes: Mesh[];
+  materials: Material[];
+  textures: Texture[];
+  skeleton?: SkeletonData;
+  clips: ClipData[];
+}

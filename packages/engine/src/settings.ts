@@ -1,0 +1,427 @@
+// 渲染器的设置项：描边方式、材质种类、灯光 / 卡通明暗 / 描边 / 阴影 / 雾 / 后处理 / 泛光的参数和它们的缺省值、建渲染器时的选项，
+// 以及渲染目标用的几种格式。只有类型、常量和缺省值，不碰 GPU。
+import type { Vec3 } from '@dream/format';
+import { hexToSrgb } from './color';
+import type { MeshKind } from './shaders';
+
+/** 描边方式。mixed：实例自己标 hull 的走外壳，其余走边缘检测（角色外壳 + 场景边缘检测） */
+export type OutlineMode = 'none' | 'hull' | 'edge' | 'mixed';
+/** 网格材质种类 */
+export type MaterialKind = MeshKind;
+/** 材质种类硬上限（计划 §3.3）。网格材质现有 toon、ground、pbr、pbr3（见 shaders.ts 的 MeshKind） */
+export const MAX_MATERIAL_KINDS = 8;
+
+// 渲染目标的格式（HDR 颜色和 G 缓冲、深度、阴影图）和主遍的 MSAA 采样数
+export const HDR_FORMAT: GPUTextureFormat = 'rgba16float';
+export const DEPTH_FORMAT: GPUTextureFormat = 'depth24plus';
+/** 屏幕扭曲的偏移缓冲：两个通道的半精度浮点（有正有负、能混合、能线性取样） */
+export const DISTORT_FORMAT: GPUTextureFormat = 'rg16float';
+export const SHADOW_FORMAT: GPUTextureFormat = 'depth32float';
+export const SAMPLES = 4;
+/** 紧凑的 HDR 格式：每像素 4 字节（rgba16float 是 8），没有 alpha、没有负数。要设备功能 rg11b10ufloat-renderable 才能当渲染目标 */
+export const COMPACT_HDR_FORMAT: GPUTextureFormat = 'rg11b10ufloat';
+
+/**
+ * 这个渲染器的渲染目标用什么格式、主遍几个采样（创建时定，之后不变：管线跟着它编）。
+ *   缺省（4 采样、全 rgba16float）每像素约 104 字节：三张 4 采样的目标 80 + 解析出来的颜色、G 缓冲、合成结果各 8；
+ *   1 采样 + 紧凑格式约 20 字节：颜色 4 + G 缓冲 8 + 深度 4 + 合成结果 4。手机的显存和带宽主要省在这里
+ */
+export interface TargetFormats {
+  /** 主遍的多重采样数。1 = 不做多重采样：镂空和淡出改成按屏幕抖点丢像素，最终遍做 FXAA */
+  samples: 1 | 4;
+  /** 主遍的颜色目标（4 采样时连同解析出来的那张）。4 采样时一定是 rgba16float：alpha-to-coverage 要 alpha 通道 */
+  color: GPUTextureFormat;
+  /** 合成结果和泛光的各级 */
+  composite: GPUTextureFormat;
+  /** G 缓冲（视图法线 xy、1/深度、物体 id 或反射的量）：四路都要、要浮点精度，不换 */
+  gbuf: GPUTextureFormat;
+}
+
+/**
+ * 按创建选项和设备的能力定渲染目标的格式。compactRenderable = 设备开了 rg11b10ufloat-renderable（没开就退回 rgba16float，画面不变只是多占显存）。
+ * 什么都不给 = 原来的那一套，画面逐像素不变
+ */
+export function pickTargetFormats(o: { samples?: number; compactHdr?: boolean }, compactRenderable: boolean): TargetFormats {
+  const samples = o.samples === 1 ? 1 : 4;
+  const compact = o.compactHdr === true && compactRenderable;
+  return {
+    samples,
+    color: compact && samples === 1 ? COMPACT_HDR_FORMAT : HDR_FORMAT,
+    composite: compact ? COMPACT_HDR_FORMAT : HDR_FORMAT,
+    gbuf: HDR_FORMAT,
+  };
+}
+
+const FORMAT_BYTES: Partial<Record<GPUTextureFormat, number>> = { rgba16float: 8, rg11b10ufloat: 4, depth24plus: 4, depth32float: 4 };
+
+/** 一个像素的渲染目标占多少字节（不算泛光的各级：它们加起来约三分之一张合成结果）。读数和测试用 */
+export function targetBytesPerPixel(f: TargetFormats): number {
+  const b = (x: GPUTextureFormat): number => FORMAT_BYTES[x] ?? 8;
+  const main = (b(f.color) + b(f.gbuf) + b(DEPTH_FORMAT)) * f.samples;
+  // 4 采样时另有解析出来的颜色和 G 缓冲；1 采样时主遍直接画在这两张上
+  const resolved = f.samples > 1 ? b(f.color) + b(f.gbuf) : 0;
+  return main + resolved + b(f.composite);
+}
+
+export interface LightSettings {
+  /** 指向光源的方向（不必归一化） */
+  direction: Vec3;
+  color: Vec3;
+  /** 半球环境光：法线朝上时的颜色 */
+  ambientSky: Vec3;
+  /** 半球环境光：法线朝下时的颜色 */
+  ambientGround: Vec3;
+}
+
+/** PBR 材质（kind = pbr）的环境：没有环境贴图，反射按解析式给——上下半球用环境光的两个颜色，另加一块朝主光方向的柔光箱 */
+export interface EnvSettings {
+  /** 环境反射的总强度 */
+  intensity: number;
+  /** 柔光箱的反射强度（乘主光的颜色）；0 = 没有 */
+  lamp: number;
+  /** 柔光箱的张角（半角，度） */
+  lampSize: number;
+  /**
+   * 有环境贴图时，漫反射的环境光有多少取自贴图最糊的那一级（其余还是半球的两个颜色）。0..1，缺省 0.5。
+   * 环境里有很亮的灯、而这盏灯已经当主光算过一遍的场景（室内）要调低，不然等于把灯算了两次
+   */
+  diffuse: number;
+}
+
+export interface ToonSettings {
+  /** 明暗档数 */
+  bands: 2 | 3;
+  /** N·L 低于它是暗部 */
+  shadowThreshold: number;
+  /** N·L 高于它是亮部（三档时） */
+  midThreshold: number;
+  /** 中间档拿到多少直射光 0..1 */
+  midLevel: number;
+  /** 档间软边宽度（N·L 单位） */
+  softness: number;
+  /** 明暗分界线的笔触起伏幅度（N·L 单位）。0 = 干净的分界线 */
+  brush: number;
+  /** 顶点 AO 压暗的强度 0..1 */
+  aoStrength: number;
+  rimColor: Vec3;
+  rimStrength: number;
+  /** 边缘光从 1 - N·V 的多少开始 */
+  rimStart: number;
+  rimSoftness: number;
+  /** 受击闪的颜色（可以 > 1）。实例 flash 为正时用：打中目标的暖金 */
+  flashColor: Vec3;
+  /** 挨打闪的颜色。实例 flash 为负时用：朱砂 */
+  hurtColor: Vec3;
+  /** flash = ±1 时向闪色混多少 0..1。不到 1：保住目标的明暗和墨线，纸色地面上不会闪成一个白洞 */
+  flashStrength: number;
+  /** 溶解边缘的余烬色（可以 > 1） */
+  dissolveColor: Vec3;
+  dissolveEdge: number;
+  /** 溶解噪声的空间频率（每米） */
+  dissolveScale: number;
+}
+
+export interface OutlineSettings {
+  mode: OutlineMode;
+  /** 外壳线宽，1080p 下的像素数；按画布高度等比缩放 */
+  width: number;
+  /** 新建实例的默认墨色 */
+  color: Vec3;
+  /** 外壳线宽的粗细起伏 0..1（毛笔感） */
+  wobble: number;
+  /** 边缘检测线宽，1080p 下的像素数 */
+  edgeWidth: number;
+  /** 边缘检测线宽的粗细起伏 0..1 */
+  edgeWobble: number;
+  /** 边缘检测：1/深度 二阶差分的相对阈值 */
+  depthThreshold: number;
+  /** 边缘检测：相邻法线 xy 之差的阈值 */
+  normalThreshold: number;
+  /** 边缘检测的总强度，也就是物体 id 边（外轮廓、物体和物体之间）的强度 */
+  edgeOpacity: number;
+  /** 法线边（物体内部的折线）的强度，乘在 edgeOpacity 上 */
+  normalOpacity: number;
+  /** 深度边（物体自己挡住自己的地方）的强度，乘在 edgeOpacity 上 */
+  depthOpacity: number;
+  /**
+   * 远近（两种描边都管）。width / edgeWidth 是"画面高度的 1/1080"——和设备像素比、3D 渲染分辨率无关，降画质不会让线变粗；
+   * 远近再乘一个比例：物体所在深度上整幅画面高度对应 span 米，span ≤ refSpan 时比例为 1（近处线宽原样），
+   * 拉远之后比例 = (refSpan / span)^falloff——falloff 为 1 时线在世界里等宽，和物体一起按比例变小。
+   * refSpan = 0：不随远近变（武侠梦原来的行为）
+   */
+  refSpan: number;
+  falloff: number;
+  /** 最细的线宽（物理像素）；按比例算出来比它细时线宽停在这里、改成按比例降不透明度。至少 1 个渲染像素 */
+  minWidth: number;
+  /** 外壳描边（角色）的远近比例最低到多少：兵种的强调色描边远看要认得出颜色，不跟场景一起细下去。0 = 和场景同一个比例 */
+  hullMinScale: number;
+  /** 内部线（法线边、深度边）随远近比例先淡掉：比例从 innerFadeStart 降到 innerFadeEnd 时 1 → 0。refSpan = 0 时不起作用 */
+  innerFadeStart: number;
+  innerFadeEnd: number;
+  /**
+   * 深度边里断得够深的（1/深度 的相对断开超过它）算外轮廓，不跟内部线一起淡：合并成一个网格的景物（一片树林是一个实例）
+   * 前后相压的地方 id 相同，只有深度断开。0 = 深度边全算内部线
+   */
+  contourDepth: number;
+  /**
+   * 法线边里法线差（视图空间法线 xy 之差的长度，0..2）超过它的算外轮廓：相互穿插的两个物体交界处深度连续、只有法线突变。
+   * 低多边形自己的折痕差得少（二十面体细分一次的相邻面约 0.7）。0 = 法线边全算内部线
+   */
+  contourNormal: number;
+}
+
+export interface ShadowSettings {
+  enabled: boolean;
+  /** 阴影图边长。改了之后下一帧重建 */
+  resolution: number;
+  /** 视线离地太远时按这个距离截断，米 */
+  maxDistance: number;
+  /** 画面内投影体的最大高度，米 */
+  casterHeight: number;
+  /** 朝光源方向多收多远的画面外投影体，米 */
+  backExtend: number;
+  /** 影子边缘软度：0.5 = PCF 原样，越小越硬 */
+  softness: number;
+  /** 受影点沿法线偏移多少个纹素，防自阴影条纹 */
+  normalBias: number;
+  /** PBR 材质的影子边缘：软边的半径，纹素 */
+  softRadius: number;
+  /**
+   * 卡通材质、地面的受影面取几次阴影图：9 = 3 × 3（缺省），1 = 只取一次（硬件的 2 × 2 比较；影子的边硬一点，
+   * 整个画面的受影像素少取八次——手机的低档）。水面另有自己的档（water.quality），PBR 的软影不受它管
+   */
+  taps: 1 | 9;
+  /**
+   * 阴影图取景的范围（世界坐标的盒子）。缺省 null = 贴合相机看得见的那块地面（俯视的游戏）；
+   * 场景有界（一张球台、一座擂台）又要压低镜头看的时候给盒子：阴影图一直包住整个盒子，精度不随镜头变
+   */
+  bounds: { min: Vec3; max: Vec3 } | null;
+}
+
+export interface FogSettings {
+  color: Vec3;
+  /** 距离雾：从多远开始、到多远最浓，米 */
+  start: number;
+  end: number;
+  /** 高度雾：y 低于 heightBottom 最浓，高于 heightTop 没有 */
+  heightBottom: number;
+  heightTop: number;
+  /** 最大浓度 0..1 */
+  opacity: number;
+}
+
+export interface PostSettings {
+  exposure: number;
+  /** 色调映射：soft = 0.75 以下原样、以上软夹（卡通的画面，缺省）；filmic = 电影式（PBR 的画面，高光慢慢卷到白） */
+  tonemap: 'soft' | 'filmic';
+  /** 屏幕空间的环境遮蔽：强度（0 = 关，缺省；写实的画面 0.6–1）、半径（米）、离相机多远之外不算（米） */
+  ao: number;
+  aoRadius: number;
+  aoDistance: number;
+  /** 天空：把环境贴图（r.setEnvironment）画在没有东西的像素上，这是它的亮度；0 = 不画，留清屏色（缺省） */
+  sky: number;
+  /**
+   * 体积光：被主光照亮的雾，柱子和人挡出一道道光柱（要开着阴影）。强度（0 = 关，缺省）、最远算到多远（米）、
+   * 前向散射的偏向（0 = 各方向一样亮，0.6–0.8 = 逆光时才明显）、雾顶的高度（米；0 = 不随高度变薄）
+   */
+  volumetric: number;
+  volumetricDistance: number;
+  volumetricForward: number;
+  volumetricTop: number;
+  /**
+   * 屏幕空间反射：光滑的面（材质的 reflect > 0）映出画面里的东西——湿的石板映出站在上面的人和火光。
+   * 强度（0 = 关，缺省）、反射线最远走多远（米）、画面里的东西当多厚（米：太小会漏，太大会把后面的东西也当成打中）。
+   * 只能映出屏幕上看得见的；和边缘检测的描边（outline.mode = edge / mixed）不能同时用
+   */
+  ssr: number;
+  ssrDistance: number;
+  ssrThickness: number;
+  contrast: number;
+  saturation: number;
+  /** 色板重映射强度 0..1：把输出的黑白两端压到 levelsLow / levelsHigh */
+  palette: number;
+  /** 显示空间颜色：最暗处落到这里（墨） */
+  levelsLow: Vec3;
+  /** 显示空间颜色：最亮处落到这里（玉白） */
+  levelsHigh: Vec3;
+  vignette: number;
+  vignetteInner: number;
+  vignetteOuter: number;
+  /** 显示空间颜色 */
+  vignetteColor: Vec3;
+  /** 宣纸纤维纹的强度（屏幕空间），0 = 关 */
+  paper: number;
+  /**
+   * 留色（M5 彩蛋"黑白只留朱砂"）：去饱和时放过一种色相——色相离 keepColor 不到 keepWidth 度、又够鲜艳的像素，
+   * 饱和度用 keepSaturation 代替 saturation。keepWidth 为 0（缺省）= 关，画面和没有这一项时逐像素相同
+   */
+  keepColor: Vec3;
+  /** 色相的半宽（度，0..80）；0 = 关 */
+  keepWidth: number;
+  /** 留下来的那一片的饱和度（缺省 1 = 原样） */
+  keepSaturation: number;
+}
+
+export interface BloomSettings {
+  /** 强度；0 = 关（不跑泛光那几遍，画面和没有泛光时逐像素相同）。火和刀光发亮的程度：0.5–0.8 */
+  strength: number;
+  /** HDR 亮度（rgb 里最大的分量）超过它的部分才泛光。受光的宣纸地面约 0.6，刀光、火星、闪色在 1.5 以上 */
+  threshold: number;
+  /** 软膝：阈值下面这么宽的一段平滑过渡，刚过线的东西不会突然冒光 */
+  knee: number;
+}
+
+export interface RendererOptions {
+  /** 出错时回调（着色器编译、管线、验证错误、设备丢失）。缺省只打到控制台 */
+  onError?: (message: string) => void;
+  /** 每帧包一层验证错误作用域。开发期开着 */
+  debug?: boolean;
+  /** 每帧按 CSS 尺寸 × 像素比同步画布大小 */
+  autoResize?: boolean;
+  /** 3D 的渲染分辨率：渲染目标 = CSS 尺寸 × min(设备像素比, 它)。缺省 2 */
+  maxPixelRatio?: number;
+  /**
+   * 画布（交换链）的像素比上限：画布 = CSS 尺寸 × min(设备像素比, max(它, maxPixelRatio))。血条、伤害数字、贴图标签按画布的分辨率画，
+   * 3D 降分辨率时最终遍把场景放大上来、这几样照样清楚（2026-11 界面渲染优化）。缺省 2
+   */
+  maxOverlayRatio?: number;
+  maxParticles?: number;
+  /**
+   * 主遍的多重采样数：4（缺省）或 1。1 = 不做多重采样，最终遍改做 FXAA，镂空和淡出按屏幕抖点丢像素——
+   * 渲染目标每像素从约 104 字节降到 36（再开 compactHdr 是 20），手机上省显存也省带宽；线和镂空的边不如 4 采样干净。
+   * 创建时定，之后不能改（管线跟着它编）；读 renderer.targetFormats 看实际用的
+   */
+  samples?: 1 | 4;
+  /**
+   * HDR 的中间目标用紧凑格式 rg11b10ufloat（每像素 4 字节，缺省的 rgba16float 是 8）。设备没有 rg11b10ufloat-renderable 时自动退回，
+   * 画面不变。4 采样时只有合成结果和泛光用它（主遍的颜色目标要 alpha 通道做 alpha-to-coverage）；1 采样时主遍的颜色也用。
+   * 精度比半精度浮点低（红绿 6 位尾数、蓝 5 位）：很暗的大片渐变可能看得出色阶。缺省 false
+   */
+  compactHdr?: boolean;
+  /**
+   * 模型的贴图（createTexture / createTextureFromPixelsAsync）压成显卡的块格式再上传：桌面 BC7、手机 ASTC 4×4，显存是 RGBA8 的四分之一。
+   * 下载的还是原来的图片；解图和压缩在后台线程里做（texcompress.ts），压好的记在本地（IndexedDB），下次启动直接取。
+   * 设备两种格式都不支持、后台线程起不来、图的尺寸不是 4 的倍数时那张贴图照老路不压，画面一样。缺省 false
+   */
+  compressTextures?: boolean;
+}
+
+// ---- 缺省值（Renderer 的 light / toon / outline / shadow / fog / post 的初值）：每次调用给一份新的，各个渲染器互不影响 ----
+
+export function defaultLight(): LightSettings {
+  return {
+    direction: [-0.5, 0.78, 0.42],
+    color: [0.7, 0.65, 0.55],
+    ambientSky: [0.45, 0.49, 0.58],
+    ambientGround: [0.36, 0.34, 0.35],
+  };
+}
+
+export function defaultEnv(): EnvSettings {
+  return { intensity: 1, lamp: 1.2, lampSize: 24, diffuse: 0.5 };
+}
+
+export function defaultToon(): ToonSettings {
+  return {
+    bands: 3,
+    shadowThreshold: 0.05,
+    midThreshold: 0.6,
+    midLevel: 0.45,
+    softness: 0.012,
+    brush: 0.1,
+    aoStrength: 0.75,
+    rimColor: [1.0, 0.96, 0.88],
+    rimStrength: 0.45,
+    rimStart: 0.62,
+    rimSoftness: 0.06,
+    // 玉白带一点金，比纸色地面亮得多：闪的那一帧在地面上跳得出来
+    flashColor: [2.0, 1.8, 1.3],
+    hurtColor: [1.5, 0.3, 0.2],
+    flashStrength: 0.62,
+    dissolveColor: [2.0, 0.55, 0.12],
+    dissolveEdge: 0.022,
+    dissolveScale: 3.2,
+  };
+}
+
+export function defaultOutline(): OutlineSettings {
+  return {
+    mode: 'mixed',
+    width: 3.2,
+    color: [0.016, 0.011, 0.009],
+    wobble: 0.3,
+    edgeWidth: 2.6,
+    edgeWobble: 0.35,
+    depthThreshold: 0.008,
+    normalThreshold: 0.42,
+    edgeOpacity: 0.92,
+    normalOpacity: 1,
+    depthOpacity: 1,
+    // 缺省不随远近变：和原来逐像素相同
+    refSpan: 0,
+    falloff: 1,
+    minWidth: 1,
+    hullMinScale: 0,
+    innerFadeStart: 0.75,
+    innerFadeEnd: 0.4,
+    contourDepth: 0.03,
+    contourNormal: 0,
+  };
+}
+
+export function defaultShadow(): ShadowSettings {
+  return {
+    enabled: true,
+    resolution: 2048,
+    maxDistance: 70,
+    casterHeight: 6,
+    backExtend: 40,
+    softness: 0.22,
+    normalBias: 1.5,
+    softRadius: 1.6,
+    taps: 9,
+    bounds: null,
+  };
+}
+
+export function defaultFog(): FogSettings {
+  return {
+    color: [0.36, 0.42, 0.4],
+    start: 34,
+    end: 90,
+    heightBottom: -14,
+    heightTop: -2,
+    opacity: 0.85,
+  };
+}
+
+export function defaultPost(): PostSettings {
+  return {
+    exposure: 1,
+    tonemap: 'soft',
+    ao: 0,
+    aoRadius: 0.5,
+    aoDistance: 60,
+    sky: 0,
+    volumetric: 0,
+    volumetricDistance: 40,
+    volumetricForward: 0.6,
+    volumetricTop: 0,
+    ssr: 0,
+    ssrDistance: 14,
+    ssrThickness: 0.4,
+    contrast: 1.04,
+    saturation: 0.96,
+    palette: 0.8,
+    levelsLow: [0.105, 0.095, 0.09],
+    levelsHigh: hexToSrgb('#F4F1E6'),
+    vignette: 0.32,
+    vignetteInner: 0.45,
+    vignetteOuter: 1.05,
+    vignetteColor: [0.13, 0.115, 0.105],
+    paper: 0.05,
+    keepColor: hexToSrgb('#C8402B'),
+    keepWidth: 0,
+    keepSaturation: 1,
+  };
+}

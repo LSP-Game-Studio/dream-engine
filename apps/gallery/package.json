@@ -1,0 +1,22 @@
+{
+  "name": "@dream/gallery",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@dream/anim": "workspace:*",
+    "@dream/engine": "workspace:*",
+    "@dream/format": "workspace:*",
+    "@dream/procgen": "workspace:*",
+    "@dream/ui": "workspace:*",
+    "wgpu-matrix": "^3.4.2"
+  },
+  "devDependencies": {
+    "vite": "^8.3.8"
+  }
+}

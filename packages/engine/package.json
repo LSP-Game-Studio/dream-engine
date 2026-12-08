@@ -1,0 +1,19 @@
+{
+  "name": "@dream/engine",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./testkit": "./src/testkit.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@dream/format": "workspace:*",
+    "webgpu-utils": "^2.1.1",
+    "wgpu-matrix": "^3.4.2"
+  }
+}

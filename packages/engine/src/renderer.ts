@@ -1,0 +1,1652 @@
+// 渲染器：前向渲染、卡通明暗、两种描边、一张正交阴影图、4×MSAA + HDR 后处理、最小特效。
+//
+// 一帧的流程：
+//   1. 阴影遍       —— 深度图，静态 + 蒙皮投影体
+//   2. 主遍         —— 4×MSAA，输出 HDR 颜色 + G 缓冲（视图法线 xy, 1/深度, 物体 id）。顺序：
+//                      场景（不算角色的静态实例）→ 剪影（登记过的角色被场景挡住的部分，深度取"大于"、不写深度）
+//                      → 角色（蒙皮实例、标了外壳描边的、登记了剪影的）→ 淡出中的实例 → 外壳描边
+//                      → 地面标记（做深度测试、不写深度、不写 G 缓冲）→ 残影。点光在这一遍的卡通明暗里算
+//   3. 合成遍       —— 已解析的颜色上叠边缘检测墨线，然后画拖尾、光束和粒子（对 G 缓冲手动做深度测试）
+//   4. 泛光         —— 开着时：取 HDR 亮部，逐级缩小再放大（几个小遍）
+//   5. 最终遍       —— 叠泛光、色调映射、调色、暗角，写到画布；然后在画布上直接画头顶血条和伤害数字（不被调色压）
+//
+// 这个文件是总管：拿着全部状态，按上面的顺序把一帧串起来。拆出去的部分：
+//   settings.ts 设置项 · stats.ts 读数和热身的账 · mesh.ts 材质和网格 · instance.ts 实例 · pipelines.ts 布局和管线 ·
+//   targets.ts 渲染目标 · batches.ts 批次、剔除、按批次绘制 · frame.ts 帧 uniform · fxgpu.ts 特效和地面标记的缓冲与贴图 ·
+//   watergpu.ts 水面 · overlaygpu.ts 贴图标签、屏幕形状、界面层的同步
+import type { MaterialData, MeshData, ModelData, TextureData, Vec3 } from '@dream/format';
+import { WorldBarSystem } from './bars';
+import { BatchSet } from './batches';
+import { LabelSystem } from './labels';
+import { ShapeSystem } from './shapes';
+import { BeamSystem } from './beams';
+import { TopDownCamera } from './camera';
+import { PALETTE } from './color';
+import { extractFrustumPlanes } from './cull';
+import { AfterImageSystem, packFlat } from './flat';
+import { FloatTextSystem } from './floattext';
+import { writeFrameUniforms, type FrameUniforms } from './frame';
+import { ParticleSystem, TrailSystem } from './fx';
+import { FxAtlas } from './fxatlas';
+import type { FxTextureSet } from './fxatlas';
+import { FxGpu } from './fxgpu';
+import { StrokeSystem } from './strokes';
+import { DISTORT_INSTANCE_FLOATS, DISTORT_MAX, DistortSystem } from './distort';
+import { GradePulse } from './gradepulse';
+import { UiLayer } from './ui';
+import type { GpuContext } from './gpu';
+import { Instance, SkinnedInstance } from './instance';
+import type { GhostPalette, InstanceOptions, SkinnedInstanceOptions } from './instance';
+import { PointLightSystem } from './lights';
+import { GroundMarkSystem } from './marks';
+import { Material, Mesh, isPbrMaterial } from './mesh';
+import type { MaterialOptions, MeshPart, Model, Texture } from './mesh';
+import { OverlayGpu } from './overlaygpu';
+import { Pipelines } from './pipelines';
+import type { MeshCombo } from './pipelines';
+import { MARK_GRID } from './terrain';
+import type { TerrainGrid } from './terrain';
+import { MipGenerator, SKIN_STRIDE, blockBytes, maxJointIndex, packSkin, packVertices, textureBytes, uploadBlocks, uploadPixels, uploadTexture } from './resources';
+import { TextureCompressor, defaultWorkerCount, pickBlockFormat } from './texcompress';
+import type { TexWorkerLike } from './texcompress';
+import type { TexResult } from './texjob';
+import { MAX_MATERIAL_KINDS, SHADOW_FORMAT, pickTargetFormats, defaultEnv, defaultFog, defaultLight, defaultOutline, defaultPost, defaultShadow, defaultToon } from './settings';
+import type { BloomSettings, EnvSettings, FogSettings, LightSettings, MaterialKind, OutlineSettings, PostSettings, RendererOptions, ShadowSettings, TargetFormats, ToonSettings } from './settings';
+import { packHalfRgba } from './envmap';
+import type { EnvMapData } from './envmap';
+import { fitShadow, type ShadowFit } from './shadow';
+import { WarmCounter, createRenderStats } from './stats';
+import type { RenderStats, WarmEvent } from './stats';
+import { createTargets, type Targets } from './targets';
+import { WaterState } from './water';
+import type { WaterSurface } from './water';
+import { WaterGpu } from './watergpu';
+import { BAR_INSTANCE_FLOATS, FRAME_FLOATS, INSTANCE_FLOATS, OVERLAY_FLOATS, PARTICLE_INSTANCE_FLOATS, POST_FLOATS, TEXT_INSTANCE_FLOATS } from './shaders';
+
+const FLAG_HULL = 1;
+const FLAG_RIM = 2;
+/** 边缘检测不写法线 */
+const FLAG_NO_NORMAL_EDGE = 4;
+/** 边缘检测不描内部的深度边 */
+const FLAG_NO_DEPTH_EDGE = 8;
+
+const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+export class Renderer {
+  readonly device: GPUDevice;
+  readonly camera = new TopDownCamera();
+  readonly trails = new TrailSystem();
+  readonly particles: ParticleSystem;
+  /** 地面标记：预警圈、环、扇形、矩形、落点 */
+  readonly marks = new GroundMarkSystem();
+  /** 伤害数字。用之前先 setFont（可选）和 setGlyphs */
+  readonly floatText = new FloatTextSystem();
+  /** 头顶血条 */
+  readonly bars = new WorldBarSystem();
+  /** 贴图标签（头顶的名字、状态字、台词气泡……）：2D 画布画进图集，最终遍一次画完 */
+  readonly labels = new LabelSystem();
+  /** 屏幕形状（触屏的锁定圈、瞄准线、瞄准点）：解析的椭圆、虚线条，最终遍的最上面画 */
+  readonly shapes = new ShapeSystem();
+  /**
+   * 界面层（docs/架构.md §8.1）：每帧 ui.submit(界面.draw())，渲染器在最终遍的最上面一次绘制画完整层界面；
+   * 按画布像素画（不随 3D 的渲染分辨率变）。图标图集用 ui.setSprites 给
+   */
+  readonly ui = new UiLayer();
+  /** 点光：火盆、命中闪光 */
+  readonly lights = new PointLightSystem();
+  /**
+   * 水面（water.ts）：外观 water.look、画质档 water.quality、时钟 water.time、每帧的涟漪 water.beginRipples() / ripple(…)。
+   * 哪一片水由 setWater(…) 给（场景建好地形时设，拿掉时设 null）
+   */
+  readonly water = new WaterState();
+  /** 泛光。缺省关（strength = 0） */
+  readonly bloom: BloomSettings = { strength: 0, threshold: 1, knee: 0.5 };
+  /** 光束：两点之间朝向相机的带子（指力、剑气） */
+  readonly beams = new BeamSystem();
+  /** 笔触（M5 特效优化 E2）：一次性的贴图带子——弧形斩痕、冲击环、沿线的一笔 */
+  readonly strokes = new StrokeSystem();
+  /** 屏幕扭曲（M5 特效优化 E4）：冲击波、热浪——不画颜色，只把后面的画面推一下。没有扭曲精灵的帧不花任何东西 */
+  readonly distort = new DistortSystem();
+  /** 调色脉冲（M5 特效优化 E5）：失色的一瞬、蓄势时压暗、一帧的提亮——在一小段时间里推一下后处理的饱和、曝光、暗角 */
+  readonly grade = new GradePulse();
+  /** 特效贴图的格子表（M5 特效优化 E1）：fx.cell(名字) → 编号；贴图用 setFxTextures 设 */
+  readonly fx = new FxAtlas();
+  /**
+   * 剪影：登记过的实例，被场景（不算角色的静态实例）挡住的那部分用平涂色的网点画出来。
+   * set(实例, 线性 rgb, 不透明度 0–1)；不透明度 0 = 取消登记；实例删掉登记自动失效。
+   * 遮挡物 = 不是蒙皮、不是外壳描边的静态实例（InstanceOptions.occluder 可以显式指定）。
+   * 被别的角色挡住、被淡出中的摆件挡住都不出剪影——除非 over = true（M3a 收尾追加，给主角用）：
+   * 这样的实例排在所有角色之后画，被别的角色（包括淡出中的）挡住的部分也出剪影。做法和代价见 drawBatches（batches.ts）上面的注释
+   */
+  readonly silhouettes = {
+    set: (instance: Instance, color: Vec3, opacity: number, over = false): void => this.setSilhouette(instance, color, opacity, over),
+  };
+  /** 残影：把一个蒙皮实例此刻的姿势定格一份，单色平涂、淡出后自己消失。上限 ghosts.max 个（按实例），超了丢最旧的 */
+  readonly ghosts: AfterImageSystem<SkinnedInstance, SkinnedInstance> = new AfterImageSystem<SkinnedInstance, SkinnedInstance>({
+    clone: (source) => this.cloneGhost(source),
+    paint: (ghost, color, opacity) => this.paintFlat(ghost, color, opacity),
+    release: (ghost) => this.releaseGhost(ghost),
+  });
+  /**
+   * 上面这些打成一包，形状就是客户端要的引擎端口
+   * （marks / floatText / bars / lights / bloom，M3a 加 silhouettes / ghosts / beams），可以直接交过去
+   */
+  readonly gfx = {
+    marks: this.marks,
+    floatText: this.floatText,
+    bars: this.bars,
+    labels: this.labels,
+    shapes: this.shapes,
+    lights: this.lights,
+    bloom: this.bloom,
+    silhouettes: this.silhouettes,
+    ghosts: this.ghosts,
+    beams: this.beams,
+    strokes: this.strokes,
+    distort: this.distort,
+    grade: this.grade,
+    fx: this.fx,
+    ui: this.ui,
+  };
+
+  readonly light: LightSettings = defaultLight();
+  /** PBR 材质的环境反射（kind = pbr 才读） */
+  readonly env: EnvSettings = defaultEnv();
+
+  readonly toon: ToonSettings = defaultToon();
+
+  readonly outline: OutlineSettings = defaultOutline();
+
+  readonly shadow: ShadowSettings = defaultShadow();
+
+  readonly fog: FogSettings = defaultFog();
+
+  readonly post: PostSettings = defaultPost();
+
+  /**
+   * 四边的色晕（挨打的朱砂边）：color 是显示空间（sRGB 0–1）的颜色，strength 0–1（0 = 关）。在最终遍里按到画面边缘的距离混，
+   * 画在血条、伤害数字、贴图标签的下面。原来是 HUD 里一块全屏半透明的 DOM（低血时常驻一个全屏合成层，后面的 HUD 块被它压着连锁成层）
+   */
+  readonly edgeTint: { color: Vec3; strength: number } = { color: [195 / 255, 39 / 255, 43 / 255], strength: 0 };
+
+  /** 清屏色（线性）。null 时跟随雾色 */
+  background: Vec3 | null = null;
+
+  readonly stats: RenderStats = createRenderStats();
+
+  // ---- 热身的计数（stats 的 newPipelines … uploadTotal、warmLog） ----
+  private readonly warmCounter = new WarmCounter(this.stats);
+  /** 上传过的网格用到的管线组合（键 → 组合）：warm() 照它建齐各遍 */
+  private readonly combos = new Map<string, MeshCombo>();
+
+  /** 最近的建管线、传大贴图的记录（新的在后，最多 96 条）：真机回传时对"卡的那一刻在干什么"（perf().warm） */
+  warmLog(): readonly WarmEvent[] {
+    return this.warmCounter.events();
+  }
+
+  /** 最近一次报错，没有为 null */
+  lastError: string | null = null;
+
+  // ---- 实例与关节的 CPU 副本（Instance 直接写）----
+  /** @internal */
+  instanceData = new Float32Array(256 * INSTANCE_FLOATS);
+  /** @internal */
+  spheres = new Float32Array(256 * 4);
+  /** @internal */
+  jointData = new Float32Array(1024 * 16);
+
+  private instanceU32 = new Uint32Array(this.instanceData.buffer);
+  private instanceCapacity = 256;
+  private slotHigh = 0;
+  private readonly freeSlots: number[] = [];
+  private readonly instances: Instance[] = [];
+  private instDirtyMin = Infinity;
+  private instDirtyMax = -1;
+
+  private jointCapacity = 1024;
+  private jointHigh = 0;
+  private readonly freeJoints = new Map<number, number[]>();
+  /** 被别的实例借着的关节块：起始下标 → 几个实例借着、主人是不是已经删了（删了的等最后一个借的人走了再回收） */
+  private readonly sharedJoints = new Map<number, { refs: number; count: number; orphan: boolean }>();
+  private jointDirtyMin = Infinity;
+  private jointDirtyMax = -1;
+  /** 关节矩阵每写一次加一：两次定格之间没人写过关节矩阵，才能共用同一份拷贝 */
+  private jointWrites = 0;
+  private ghostShare: { writes: number; source: number; palette: GhostPalette } | null = null;
+
+  private visibleData = new Uint32Array(1024);
+
+  private readonly options: Required<Omit<RendererOptions, 'onError'>>;
+  /** 渲染目标实际用的格式和主遍的采样数（创建选项 samples / compactHdr 加上设备的能力定的；settings.ts 的 targetBytesPerPixel 能算每像素占多少） */
+  readonly targetFormats: TargetFormats;
+  /**
+   * 贴图压缩（创建选项 compressTextures 开着、设备支持时有）：.format 是用的块格式（桌面 bc7、手机 astc4x4），
+   * .stats 是压了几张、几张是从本地缓存取的、几张没压成退回了老路、后台线程花了多久。没开或者设备不支持 = null
+   */
+  readonly textureCompressor: TextureCompressor | null = null;
+  private readonly onError: ((message: string) => void) | undefined;
+  private readonly kinds: string[] = [];
+
+  // ---- GPU 对象 ----
+  private readonly pipes: Pipelines;
+  private readonly batches: BatchSet;
+  private readonly fxGpu: FxGpu;
+  private readonly waterGpu: WaterGpu;
+  private readonly overlays: OverlayGpu;
+
+  private readonly mips: MipGenerator;
+  private readonly materialSampler: GPUSampler;
+  private readonly linearSampler: GPUSampler;
+  private readonly shadowSampler: GPUSampler;
+  private readonly whiteTexture: Texture;
+  private readonly flatNormalTexture: Texture;
+  private readonly defaultMaterial: Material;
+
+  /** 帧、后处理、泛光、屏幕叠层的 uniform：CPU 副本和缓冲（frame.ts 每帧写） */
+  private readonly uniforms: FrameUniforms;
+  private instanceBuffer!: GPUBuffer;
+  private visibleBuffer!: GPUBuffer;
+  private jointBuffer!: GPUBuffer;
+  private instanceGroup!: GPUBindGroup;
+  private skinGroup!: GPUBindGroup;
+  private frameMainGroup!: GPUBindGroup;
+  private envTexture: GPUTexture;
+  private envView: GPUTextureView;
+  private readonly envSampler: GPUSampler;
+  /** 环境贴图的 mip 级数；没设环境是 0（反射走解析式） */
+  envMips = 0;
+  private readonly frameShadowGroup: GPUBindGroup;
+  private shadowTexture!: GPUTexture;
+  private shadowView!: GPUTextureView;
+  private shadowResolution = 0;
+  private targets: Targets | null = null;
+
+  private textBuffer: GPUBuffer;
+  private textCapacity = 1024;
+  /** 缓冲重建过，下一次要整个重传 */
+  private textStale = false;
+  private barBuffer: GPUBuffer;
+  private distortBuffer: GPUBuffer;
+  private barCapacity = 64;
+  private barStale = false;
+  private overlayGroup!: GPUBindGroup;
+  private readonly atlasSampler: GPUSampler;
+  private atlasTexture: GPUTexture | null = null;
+  private atlasVersion = 0;
+  /** 这一帧泛光是不是真的在跑 */
+  private bloomActive = false;
+
+  private readonly camPlanes = new Float32Array(24);
+  private readonly lightPlanes = new Float32Array(24);
+  private fit: ShadowFit = {
+    viewProj: new Float32Array(IDENTITY),
+    shadowMat: new Float32Array(IDENTITY),
+    radius: 0,
+    texel: 1,
+  };
+
+  private querySet: GPUQuerySet | null = null;
+  private queryResolve: GPUBuffer | null = null;
+  private queryRead: GPUBuffer | null = null;
+  private queryBusy = false;
+  private gpuMsSmooth: number | null = null;
+
+  private constructor(
+    readonly gpu: GpuContext,
+    options: RendererOptions,
+  ) {
+    const device = gpu.device;
+    this.device = device;
+    this.onError = options.onError;
+    this.options = {
+      debug: options.debug ?? true,
+      autoResize: options.autoResize ?? true,
+      maxPixelRatio: options.maxPixelRatio ?? 2,
+      maxOverlayRatio: options.maxOverlayRatio ?? 2,
+      maxParticles: options.maxParticles ?? 4096,
+      samples: options.samples === 1 ? 1 : 4,
+      compactHdr: options.compactHdr ?? false,
+      compressTextures: options.compressTextures ?? false,
+    };
+    const blockFormat = this.options.compressTextures ? pickBlockFormat(device.features) : null;
+    if (blockFormat !== null) {
+      // 后台线程用到才起（第一张贴图来的时候）
+      const spawn = (): TexWorkerLike => new Worker(new URL('./texworker.ts', import.meta.url), { type: 'module' }) as unknown as TexWorkerLike;
+      this.textureCompressor = new TextureCompressor(blockFormat, spawn, defaultWorkerCount(globalThis.navigator?.hardwareConcurrency), true);
+    }
+    this.targetFormats = pickTargetFormats(this.options, device.features.has('rg11b10ufloat-renderable'));
+    this.particles = new ParticleSystem(this.options.maxParticles);
+    for (const k of ['toon', 'ground', 'pbr', 'pbr3', 'ribbon', 'particle', 'mark', 'overlay']) this.registerKind(k);
+
+    device.addEventListener('uncapturederror', (e) => {
+      this.reportError(`WebGPU 错误：${(e as GPUUncapturedErrorEvent).error.message}`);
+    });
+    void device.lost.then((info) => {
+      // 切片期间不做重建：提示并整页重载（计划 §3.3）
+      this.reportError(`显卡设备丢失（${info.reason || '未知原因'}）：${info.message}。请刷新页面。`);
+    });
+
+    this.pipes = new Pipelines(gpu, this.stats, this.warmCounter, (message) => this.reportError(message), this.targetFormats);
+    this.batches = new BatchSet(this.pipes, this.stats, this.outline);
+    this.waterGpu = new WaterGpu(device, this.water, this.pipes, this.warmCounter);
+
+    this.mips = new MipGenerator(device, (format) => this.warmCounter.notePipeline(`mip ${format}`));
+    this.materialSampler = device.createSampler({
+      label: 'material',
+      addressModeU: 'repeat',
+      addressModeV: 'repeat',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      maxAnisotropy: 4,
+    });
+    this.linearSampler = device.createSampler({ label: 'linear', magFilter: 'linear', minFilter: 'linear' });
+    this.atlasSampler = device.createSampler({
+      label: 'glyph-atlas',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+    });
+    this.shadowSampler = device.createSampler({
+      label: 'shadow',
+      compare: 'less-equal',
+      magFilter: 'linear',
+      minFilter: 'linear',
+    });
+    this.envSampler = device.createSampler({ label: 'env', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear' });
+    this.envTexture = device.createTexture({ label: 'env-none', size: [1, 1, 6], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    this.envView = this.envTexture.createView({ dimension: 'cube' });
+    const white = uploadPixels(device, this.mips, new Uint8Array([255, 255, 255, 255]), 1, 1, true, 'white');
+    this.whiteTexture = { texture: white, view: white.createView() };
+    const flat = uploadPixels(device, this.mips, new Uint8Array([128, 128, 255, 255]), 1, 1, false, 'flat-normal');
+    this.flatNormalTexture = { texture: flat, view: flat.createView() };
+
+    const frameBuffer = device.createBuffer({
+      label: 'frame',
+      size: FRAME_FLOATS * 4,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const shadowFrameBuffer = device.createBuffer({
+      label: 'frame-shadow',
+      size: FRAME_FLOATS * 4,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const postBuffer = device.createBuffer({
+      label: 'post',
+      size: POST_FLOATS * 4,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.frameShadowGroup = device.createBindGroup({
+      label: 'frame-shadow',
+      layout: this.pipes.layouts.frameShadow,
+      entries: [{ binding: 0, resource: { buffer: shadowFrameBuffer } }],
+    });
+    // 带子、粒子、地面标记的缓冲，地形高度图，特效贴图
+    this.fxGpu = new FxGpu(device, this.pipes.layouts, this.warmCounter, this.fx, this.options.maxParticles);
+
+    const instanceBuffer = (label: string, floats: number): GPUBuffer =>
+      device.createBuffer({ label, size: floats * 4, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    this.textBuffer = instanceBuffer('float-text', this.textCapacity * TEXT_INSTANCE_FLOATS);
+    this.barBuffer = instanceBuffer('bars', this.barCapacity * BAR_INSTANCE_FLOATS);
+    this.distortBuffer = instanceBuffer('distort', DISTORT_MAX * DISTORT_INSTANCE_FLOATS);
+    const overlayBuffer = device.createBuffer({
+      label: 'overlay',
+      size: OVERLAY_FLOATS * 4,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const bloomBuffer = device.createBuffer({
+      label: 'bloom',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.uniforms = {
+      frameData: new Float32Array(FRAME_FLOATS),
+      frameBuffer,
+      shadowFrameBuffer,
+      postData: new Float32Array(POST_FLOATS),
+      postBuffer,
+      bloomData: new Float32Array(4),
+      bloomBuffer,
+      overlayData: new Float32Array(OVERLAY_FLOATS),
+      overlayBuffer,
+    };
+    this.overlays = new OverlayGpu(gpu, this.pipes.layouts, this.linearSampler, overlayBuffer, this.warmCounter, this.labels, this.shapes, this.ui);
+    this.createOverlayGroup();
+
+    this.createInstanceBuffers();
+    this.createJointBuffer();
+    this.ensureShadowMap();
+    this.defaultMaterial = this.createMaterial({ name: 'default' });
+
+    if (device.features.has('timestamp-query')) {
+      this.querySet = device.createQuerySet({ type: 'timestamp', count: 2 });
+      this.queryResolve = device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+      });
+      this.queryRead = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    }
+  }
+
+  /** 建渲染器并预编译固定管线（后处理、特效）。网格管线在第一次用到时异步编译，见 ready() */
+  static async create(gpu: GpuContext, options: RendererOptions = {}): Promise<Renderer> {
+    const r = new Renderer(gpu, options);
+    await r.pipes.createFixedPipelines();
+    return r;
+  }
+
+  // ------------------------------------------------------------------ 资源
+
+  /** 登记一个材质种类。超过硬上限直接抛错：加新种类之前先想想能不能并进已有的 */
+  registerKind(name: string): void {
+    if (this.kinds.includes(name)) return;
+    if (this.kinds.length >= MAX_MATERIAL_KINDS) {
+      throw new Error(`材质种类已到上限 ${MAX_MATERIAL_KINDS}：${this.kinds.join('、')}，不能再加 ${name}`);
+    }
+    this.kinds.push(name);
+  }
+
+  async createTexture(data: TextureData): Promise<Texture> {
+    const c = this.textureCompressor;
+    if (c !== null) {
+      const packed = this.uploadPacked(await c.encodeImage(data.bytes, data.mimeType, data.srgb), data.srgb, data.name);
+      if (packed !== null) return packed;
+    }
+    const texture = await uploadTexture(this.device, this.mips, data);
+    this.warmCounter.noteUpload(data.name, textureBytes(texture.width, texture.height, 4, texture.mipLevelCount > 1));
+    return { texture, view: texture.createView() };
+  }
+
+  /** 从 RGBA8 像素建贴图（程序化贴图、测试用） */
+  createTextureFromPixels(pixels: Uint8Array, width: number, height: number, srgb = true): Texture {
+    const texture = uploadPixels(this.device, this.mips, pixels, width, height, srgb);
+    this.warmCounter.noteUpload('pixels', textureBytes(width, height, 4, true));
+    return { texture, view: texture.createView() };
+  }
+
+  /**
+   * 从 RGBA8 像素建贴图，开着贴图压缩时压成块格式（程序化烘出来的大贴图用这个省显存）；没开、压不了时和 createTextureFromPixels 一样。
+   * 像素会被拷一份送去后台线程，调用方的那份不动
+   */
+  async createTextureFromPixelsAsync(pixels: Uint8Array, width: number, height: number, srgb = true): Promise<Texture> {
+    const c = this.textureCompressor;
+    if (c !== null) {
+      const packed = this.uploadPacked(await c.encodePixels(pixels, width, height, srgb), srgb, 'pixels');
+      if (packed !== null) return packed;
+    }
+    return this.createTextureFromPixels(pixels, width, height, srgb);
+  }
+
+  /** 压好的 mip 链 → 压缩贴图；没压成（null）返回 null */
+  private uploadPacked(result: TexResult | null, srgb: boolean, label: string): Texture | null {
+    const c = this.textureCompressor;
+    if (result === null || c === null) return null;
+    const texture = uploadBlocks(this.device, result.levels, c.format, srgb, label);
+    this.warmCounter.noteUpload(label, blockBytes(result.levels));
+    return { texture, view: texture.createView() };
+  }
+
+  createMaterial(o: MaterialOptions = {}): Material {
+    return new Material(this.device, this.pipes.layouts.material, this.materialSampler, this.whiteTexture, o, this.flatNormalTexture);
+  }
+
+  /**
+   * 上传一个网格。materials 是材质表，按 submesh.material 下标取；缺省全用默认白色卡通材质。
+   */
+  createMesh(data: MeshData, materials?: Material[]): Mesh {
+    const device = this.device;
+    const vertices = packVertices(data);
+    const vertexBuffer = device.createBuffer({
+      label: `${data.name} vertices`,
+      size: vertices.byteLength,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(vertexBuffer, 0, vertices);
+    const indexBuffer = device.createBuffer({
+      label: `${data.name} indices`,
+      size: data.indices.byteLength,
+      usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(indexBuffer, 0, data.indices as Uint32Array<ArrayBuffer>);
+    let skinBuffer: GPUBuffer | null = null;
+    let jointCount = 0;
+    if (data.joints && data.weights) {
+      const skin = packSkin(data);
+      skinBuffer = device.createBuffer({
+        label: `${data.name} skin`,
+        size: Math.max(skin.byteLength, SKIN_STRIDE),
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(skinBuffer, 0, skin);
+      jointCount = maxJointIndex(data);
+    }
+    const parts: MeshPart[] = data.submeshes.map((s) => ({
+      start: s.start,
+      count: s.count,
+      material: materials?.[s.material] ?? this.defaultMaterial,
+    }));
+    // 记下这个网格要用的管线组合（warm 照它建齐；不在这里建——没调 warm 时和原来一样，第一次画到才建）
+    for (const part of parts) {
+      const m = part.material;
+      const combo: MeshCombo = { kind: m.kind, skinned: skinBuffer !== null, mask: m.mask, doubleSided: m.doubleSided };
+      const key = `${combo.kind}:${combo.skinned ? 1 : 0}:${combo.mask ? 1 : 0}:${combo.doubleSided ? 1 : 0}`;
+      if (!this.combos.has(key)) this.combos.set(key, combo);
+    }
+    return new Mesh(
+      data.name,
+      vertexBuffer,
+      skinBuffer,
+      indexBuffer,
+      parts,
+      data.bounds,
+      data.positions.length / 3,
+      data.indices.length,
+      jointCount,
+    );
+  }
+
+  /**
+   * 上传整个 ModelData：解码贴图（带 mip）、建材质、建网格。
+   * materialKind 可以把某些材质指定成地面材质（地形网格用）；不指定时，带法线 / 遮蔽粗糙金属贴图或粗糙度、金属度的材质走 pbr，别的走 toon。
+   */
+  async uploadModel(
+    model: ModelData,
+    opts: { materialKind?: (m: MaterialData, index: number) => MaterialKind } = {},
+  ): Promise<Model> {
+    const textures = await Promise.all(model.textures.map((t) => this.createTexture(t)));
+    const pick = (i: number | undefined): Texture | null => (i !== undefined ? (textures[i] ?? null) : null);
+    const materials = model.materials.map((m, i) =>
+      this.createMaterial({
+        name: m.name,
+        kind: opts.materialKind?.(m, i) ?? (isPbrMaterial(m) ? 'pbr' : 'toon'),
+        baseColor: m.baseColor,
+        texture: pick(m.texture),
+        normalTexture: pick(m.normalTexture),
+        ormTexture: pick(m.ormTexture),
+        // 有遮蔽粗糙金属贴图却没写系数：系数当 1（贴图说了算）
+        ...(m.roughness !== undefined ? { roughness: m.roughness } : m.ormTexture !== undefined ? { roughness: 1 } : {}),
+        ...(m.metallic !== undefined ? { metallic: m.metallic } : m.ormTexture !== undefined ? { metallic: 1 } : {}),
+        alphaMode: m.alphaMode,
+        alphaCutoff: m.alphaCutoff,
+        doubleSided: m.doubleSided,
+        outline: m.outline,
+        outlineWidth: m.outlineWidth,
+        unlit: m.unlit,
+      }),
+    );
+    const meshes = model.meshes.map((m) => this.createMesh(m, materials));
+    const out: Model = { name: model.name, source: model.source, meshes, materials, textures, clips: model.clips };
+    if (model.skeleton) out.skeleton = model.skeleton;
+    return out;
+  }
+
+  // ------------------------------------------------------------------ 实例
+
+  /** 加一个静态实例。同（网格, 材质）的实例自动合批 */
+  addStatic(mesh: Mesh, o: InstanceOptions = {}): Instance {
+    const slot = this.allocSlot();
+    const inst = new Instance(this, mesh, slot, o, false);
+    this.initInstance(inst, o, 0, false);
+    return inst;
+  }
+
+  /** 加一个蒙皮实例。每帧用 setPalette 写关节矩阵、setMatrix 写世界矩阵 */
+  addSkinned(mesh: Mesh, o: SkinnedInstanceOptions = {}): SkinnedInstance {
+    if (!mesh.skinned) throw new Error(`网格 ${mesh.name} 没有蒙皮数据，不能 addSkinned`);
+    const share = o.sharePaletteWith;
+    const jointCount = share ? share.jointCount : Math.max(o.jointCount ?? mesh.jointCount, 1);
+    if (jointCount < mesh.jointCount) {
+      throw new Error(`网格 ${mesh.name} 引用到第 ${mesh.jointCount - 1} 号关节，jointCount 只有 ${jointCount}`);
+    }
+    const jointOffset = share ? share.jointOffset : this.allocJoints(jointCount);
+    const slot = this.allocSlot();
+    const inst = new SkinnedInstance(this, mesh, slot, o, jointCount, jointOffset, !share);
+    if (!share) {
+      // 先填单位阵，没来得及喂调色板时至少是静止姿势
+      for (let j = 0; j < jointCount; j++) this.jointData.set(IDENTITY, (jointOffset + j) * 16);
+      this.markJointsDirty(jointOffset, jointCount);
+    }
+    this.initInstance(inst, o, jointOffset, true);
+    if (share) this.borrowJoints(jointOffset, jointCount);
+    return inst;
+  }
+
+  private borrowJoints(offset: number, count: number): void {
+    const e = this.sharedJoints.get(offset);
+    if (e) e.refs++;
+    else this.sharedJoints.set(offset, { refs: 1, count, orphan: false });
+  }
+
+  private returnJoints(offset: number): void {
+    const e = this.sharedJoints.get(offset);
+    if (!e) return;
+    if (--e.refs > 0) return;
+    this.sharedJoints.delete(offset);
+    if (e.orphan) this.releaseJoints(offset, e.count);
+  }
+
+  private releaseJoints(offset: number, count: number): void {
+    let list = this.freeJoints.get(count);
+    if (!list) this.freeJoints.set(count, (list = []));
+    list.push(offset);
+  }
+
+  /** @internal SkinnedInstance.usePalette */
+  sharePalette(inst: SkinnedInstance, source: SkinnedInstance): void {
+    if (inst.removed || source.removed || source.renderer !== this) throw new Error('usePalette：实例已经删了，或者不是同一个渲染器的');
+    if (inst.ownsPalette || inst.ghost !== null) throw new Error('usePalette：只有建的时候就借调色板（sharePaletteWith）的实例能换');
+    if (source.jointCount !== inst.jointCount) throw new Error(`usePalette：关节数不一样（${inst.jointCount} 和 ${source.jointCount}）`);
+    if (source.jointOffset === inst.jointOffset) return;
+    // 先借新的再还旧的：旧的那一块可能正好等着这一个走了回收
+    this.borrowJoints(source.jointOffset, source.jointCount);
+    this.returnJoints(inst.jointOffset);
+    inst.jointOffset = source.jointOffset;
+    this.instanceU32[inst.slot * INSTANCE_FLOATS + 28] = source.jointOffset;
+    this.markInstanceDirty(inst.slot);
+  }
+
+  /**
+   * 加一块水平地面（y = 0，中心在原点）：宣纸水墨花纹，受影不投影，算作地形。
+   * 要改颜色或花纹，拿返回的 material 调 setBaseColor / setGround。
+   */
+  addGroundPlane(o: { size?: number; color?: Vec3; color2?: Vec3; patternScale?: number } = {}): { instance: Instance; material: Material } {
+    const size = o.size ?? 400;
+    const h = size / 2;
+    const color = o.color ?? [0.52, 0.47, 0.37];
+    const opts: MaterialOptions = {
+      name: 'ground',
+      kind: 'ground',
+      baseColor: [color[0], color[1], color[2], 1],
+      outline: false,
+      castShadow: false,
+    };
+    if (o.color2) opts.color2 = o.color2;
+    if (o.patternScale !== undefined) opts.patternScale = o.patternScale;
+    const material = this.createMaterial(opts);
+    const mesh = this.createMesh(
+      {
+        name: 'ground-plane',
+        positions: new Float32Array([-h, 0, h, h, 0, h, h, 0, -h, -h, 0, -h]),
+        normals: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]),
+        indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
+        submeshes: [{ start: 0, count: 6, material: 0 }],
+        bounds: { min: [-h, 0, -h], max: [h, 0, h] },
+      },
+      [material],
+    );
+    return { instance: this.addStatic(mesh, { castShadow: false, terrain: true }), material };
+  }
+
+  /** 场景里的实例数 */
+  get instanceCount(): number {
+    return this.instances.length;
+  }
+
+  /** @internal */
+  removeInstance(inst: Instance): void {
+    if (inst.removed) return;
+    inst.removed = true;
+    const i = this.instances.indexOf(inst);
+    if (i >= 0) {
+      this.instances[i] = this.instances[this.instances.length - 1]!;
+      this.instances.pop();
+    }
+    for (const b of inst.batches) this.batches.releaseBatch(b);
+    this.freeSlots.push(inst.slot);
+    if (inst instanceof SkinnedInstance) {
+      if (inst.ownsPalette) {
+        // 还有人借着这一块：先不回收（回收了会被别的实例拿去写，借的人画出别人的姿势），等最后一个借的人走
+        const e = this.sharedJoints.get(inst.jointOffset);
+        if (e) e.orphan = true;
+        else this.releaseJoints(inst.jointOffset, inst.jointCount);
+      } else if (inst.ghost === null) {
+        this.returnJoints(inst.jointOffset);
+      }
+    }
+  }
+
+  /** @internal */
+  markInstanceDirty(slot: number): void {
+    if (slot < this.instDirtyMin) this.instDirtyMin = slot;
+    if (slot > this.instDirtyMax) this.instDirtyMax = slot;
+  }
+
+  /** @internal */
+  markJointsDirty(offset: number, count: number): void {
+    this.jointWrites++;
+    if (offset < this.jointDirtyMin) this.jointDirtyMin = offset;
+    if (offset + count - 1 > this.jointDirtyMax) this.jointDirtyMax = offset + count - 1;
+  }
+
+  private initInstance(inst: Instance, o: InstanceOptions, jointOffset: number, skinned: boolean): void {
+    const slot = inst.slot;
+    const base = slot * INSTANCE_FLOATS;
+    const d = this.instanceData;
+    const tint = o.tint ?? [1, 1, 1];
+    const oc = o.outlineColor ?? this.outline.color;
+    d[base + 16] = tint[0];
+    d[base + 17] = tint[1];
+    d[base + 18] = tint[2];
+    d[base + 19] = 1;
+    d[base + 20] = oc[0];
+    d[base + 21] = oc[1];
+    d[base + 22] = oc[2];
+    d[base + 23] = o.outlineWidth ?? 1;
+    d[base + 24] = 0;
+    d[base + 25] = 0;
+    d[base + 26] = 1;
+    // 物体 id：相邻槽位的 id 差得远，边缘检测好分辨
+    d[base + 27] = o.terrain ? 0.05 : 0.1 + ((slot * 0.61803398875) % 1) * 0.9;
+    const hull = (o.outline ?? (skinned ? 'hull' : 'edge')) === 'hull';
+    const rim = o.rim ?? skinned;
+    inst.occluder = o.occluder ?? !(skinned || hull);
+    inst.late = !inst.occluder;
+    this.instanceU32[base + 28] = jointOffset;
+    this.instanceU32[base + 29] = (hull ? FLAG_HULL : 0) | (rim ? FLAG_RIM : 0) | (o.edgeDetail === 'depth' || o.edgeDetail === 'outline' ? FLAG_NO_NORMAL_EDGE : 0) | (o.edgeDetail === 'outline' ? FLAG_NO_DEPTH_EDGE : 0);
+    this.instanceU32[base + 30] = 0;
+    this.instanceU32[base + 31] = 0;
+    inst.setMatrix(o.matrix ?? IDENTITY);
+
+    inst.mesh.parts.forEach((part, i) => {
+      const material = o.materials?.[i] ?? part.material;
+      const batch = this.batches.getBatch(inst.mesh, i, part, material, hull);
+      this.batches.retainBatch(batch);
+      inst.batches.push(batch);
+    });
+    this.instances.push(inst);
+  }
+
+  // ------------------------------------------------------------------ 剪影与残影
+
+  private setSilhouette(inst: Instance, color: Vec3, opacity: number, over: boolean): void {
+    if (inst.removed || inst.renderer !== this || inst.ghost) return;
+    const on = opacity > 0;
+    this.paintFlat(inst, color, on ? opacity : 0);
+    inst.silhouette = on;
+    inst.silhouetteOver = on && over;
+    inst.late = on || !inst.occluder;
+  }
+
+  /** 写实例的平涂色（剪影、残影共用 misc.z） */
+  private paintFlat(inst: Instance, color: Vec3, opacity: number): void {
+    this.instanceU32[inst.slot * INSTANCE_FLOATS + 30] = packFlat(color, opacity);
+    this.markInstanceDirty(inst.slot);
+  }
+
+  /** 把一个蒙皮实例此刻的世界矩阵和关节矩阵拷一份，建成残影实例（和源实例进同样的批次） */
+  private cloneGhost(source: SkinnedInstance): SkinnedInstance | null {
+    if (!(source instanceof SkinnedInstance) || source.removed || source.renderer !== this) return null;
+    const count = source.jointCount;
+    const share = this.ghostShare;
+    let palette: GhostPalette;
+    if (share && share.writes === this.jointWrites && share.source === source.jointOffset && share.palette.refs > 0) {
+      // 同一个角色拆成的几个蒙皮网格挨着定格：姿势是同一份，不用再拷
+      palette = share.palette;
+      palette.refs++;
+    } else {
+      // 先分配再拷：分配可能换掉整个数组
+      const offset = this.allocJoints(count);
+      this.jointData.copyWithin(offset * 16, source.jointOffset * 16, (source.jointOffset + count) * 16);
+      this.markJointsDirty(offset, count);
+      palette = { offset, count, refs: 1 };
+      this.ghostShare = { writes: this.jointWrites, source: source.jointOffset, palette };
+    }
+    const slot = this.allocSlot();
+    const ghost = new SkinnedInstance(this, source.mesh, slot, { castShadow: false, boundsScale: source.boundsScale }, count, palette.offset, false);
+    ghost.ghost = palette;
+    const base = slot * INSTANCE_FLOATS;
+    const d = this.instanceData;
+    d.copyWithin(base, source.slot * INSTANCE_FLOATS, (source.slot + 1) * INSTANCE_FLOATS);
+    // 不带源实例的受击闪、溶解、淡出
+    d[base + 24] = 0;
+    d[base + 25] = 0;
+    d[base + 26] = 1;
+    this.instanceU32[base + 28] = palette.offset;
+    this.instanceU32[base + 30] = 0;
+    this.spheres.copyWithin(slot * 4, source.slot * 4, source.slot * 4 + 4);
+    this.markInstanceDirty(slot);
+    for (const batch of source.batches) {
+      this.batches.retainBatch(batch);
+      ghost.batches.push(batch);
+    }
+    this.instances.push(ghost);
+    return ghost;
+  }
+
+  private releaseGhost(ghost: SkinnedInstance): void {
+    const palette = ghost.ghost;
+    if (ghost.removed || !palette) return;
+    this.removeInstance(ghost);
+    if (--palette.refs <= 0) {
+      let list = this.freeJoints.get(palette.count);
+      if (!list) this.freeJoints.set(palette.count, (list = []));
+      list.push(palette.offset);
+    }
+  }
+
+  private allocSlot(): number {
+    const free = this.freeSlots.pop();
+    if (free !== undefined) return free;
+    if (this.slotHigh >= this.instanceCapacity) {
+      this.instanceCapacity *= 2;
+      const grown = new Float32Array(this.instanceCapacity * INSTANCE_FLOATS);
+      grown.set(this.instanceData);
+      this.instanceData = grown;
+      this.instanceU32 = new Uint32Array(grown.buffer);
+      const spheres = new Float32Array(this.instanceCapacity * 4);
+      spheres.set(this.spheres);
+      this.spheres = spheres;
+      this.instanceBuffer.destroy();
+      this.createInstanceBuffers();
+    }
+    return this.slotHigh++;
+  }
+
+  private allocJoints(count: number): number {
+    const free = this.freeJoints.get(count)?.pop();
+    if (free !== undefined) return free;
+    if (this.jointHigh + count > this.jointCapacity) {
+      while (this.jointHigh + count > this.jointCapacity) this.jointCapacity *= 2;
+      const grown = new Float32Array(this.jointCapacity * 16);
+      grown.set(this.jointData);
+      this.jointData = grown;
+      this.jointBuffer.destroy();
+      this.createJointBuffer();
+    }
+    const offset = this.jointHigh;
+    this.jointHigh += count;
+    return offset;
+  }
+
+  private createInstanceBuffers(): void {
+    this.instanceBuffer = this.device.createBuffer({
+      label: 'instances',
+      size: this.instanceCapacity * INSTANCE_FLOATS * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.instDirtyMin = 0;
+    this.instDirtyMax = Math.max(this.slotHigh - 1, 0);
+    if (!this.visibleBuffer) this.createVisibleBuffer();
+    else this.createInstanceGroup();
+  }
+
+  private createVisibleBuffer(): void {
+    this.visibleBuffer?.destroy();
+    this.visibleBuffer = this.device.createBuffer({
+      label: 'visible-slots',
+      size: this.visibleData.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.createInstanceGroup();
+  }
+
+  private createInstanceGroup(): void {
+    this.instanceGroup = this.device.createBindGroup({
+      label: 'instances',
+      layout: this.pipes.layouts.instance,
+      entries: [
+        { binding: 0, resource: { buffer: this.instanceBuffer } },
+        { binding: 1, resource: { buffer: this.visibleBuffer } },
+      ],
+    });
+  }
+
+  private createJointBuffer(): void {
+    this.jointBuffer = this.device.createBuffer({
+      label: 'joints',
+      size: this.jointCapacity * 64,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.skinGroup = this.device.createBindGroup({
+      label: 'skin',
+      layout: this.pipes.layouts.skin,
+      entries: [{ binding: 0, resource: { buffer: this.jointBuffer } }],
+    });
+    this.jointDirtyMin = 0;
+    this.jointDirtyMax = Math.max(this.jointHigh - 1, 0);
+  }
+
+  private ensureShadowMap(): void {
+    const res = this.shadow.resolution;
+    if (res === this.shadowResolution) return;
+    this.shadowTexture?.destroy();
+    this.shadowResolution = res;
+    this.shadowTexture = this.device.createTexture({
+      label: 'shadow-map',
+      size: [res, res],
+      format: SHADOW_FORMAT,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.shadowView = this.shadowTexture.createView();
+    this.bindFrameMain();
+  }
+
+  /** 主遍的帧绑定组：帧 uniform、阴影图、环境贴图。阴影图重建或者换环境时重新绑 */
+  private bindFrameMain(): void {
+    this.frameMainGroup = this.device.createBindGroup({
+      label: 'frame-main',
+      layout: this.pipes.layouts.frameMain,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniforms.frameBuffer } },
+        { binding: 1, resource: this.shadowView },
+        { binding: 2, resource: this.shadowSampler },
+        { binding: 3, resource: this.envView },
+        { binding: 4, resource: this.envSampler },
+      ],
+    });
+  }
+
+  /**
+   * 环境贴图：PBR 材质反射的"周围"（envmap.ts 的 buildEnvMap 烘出来的）。null = 没有，反射走解析式（两个半球色 + 柔光箱）。
+   * 强度还是 r.env.intensity
+   */
+  setEnvironment(env: EnvMapData | null): void {
+    const device = this.device;
+    this.envTexture.destroy();
+    if (env === null) {
+      this.envTexture = device.createTexture({ label: 'env-none', size: [1, 1, 6], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+      this.envMips = 0;
+    } else {
+      this.envTexture = device.createTexture({
+        label: 'env',
+        size: [env.size, env.size, 6],
+        format: 'rgba16float',
+        mipLevelCount: env.levels.length,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      env.levels.forEach((faces, level) => {
+        const s = env.size >> level;
+        faces.forEach((rgb, face) => {
+          device.queue.writeTexture({ texture: this.envTexture, mipLevel: level, origin: [0, 0, face] }, packHalfRgba(rgb), { bytesPerRow: s * 8, rowsPerImage: s }, [s, s, 1]);
+        });
+      });
+      this.envMips = env.levels.length;
+    }
+    this.envView = this.envTexture.createView({ dimension: 'cube' });
+    this.bindFrameMain();
+  }
+
+  /**
+   * 地形高度图（客户端设计 §22）：地面标记按它贴地（细分成 MARK_GRID × MARK_GRID 的网格、顶点着色器取高）。
+   * null = 平地（缺省）。换一张图就重新上传；同一个对象再设一次什么都不做
+   */
+  setTerrain(grid: TerrainGrid | null): void {
+    this.fxGpu.setTerrain(grid);
+  }
+
+  /** 现在的地形高度图（没有为 null） */
+  get terrain(): TerrainGrid | null {
+    return this.fxGpu.terrainGrid;
+  }
+
+  /**
+   * 特效贴图（M5 特效优化 E1）：一张单通道的贴图数组和它的格子表。设了之后 renderer.fx.cell(名字) 给出格子编号，
+   * 粒子的 sprite、笔触的 sprite、贴花的 sprite 用它。null = 没有贴图（缺省）：编号一律 −1，画面是原来的解析形状。
+   * mip 在 CPU 上现算（每层一次 2 × 2 平均），size 要是 2 的幂
+   */
+  setFxTextures(set: FxTextureSet | null): void {
+    this.fxGpu.setFxTextures(set);
+  }
+
+  /**
+   * 水面（water.ts）：给一片水（场 + 水面高度），建网格、传场的贴图（rgba16float）；null = 拿掉水面。
+   * 同一个对象再设一次什么都不做。画质档、外观、时钟、涟漪改 renderer.water 上的字段
+   */
+  setWater(surface: WaterSurface | null): void {
+    this.waterGpu.setWater(surface);
+  }
+
+  private createOverlayGroup(): void {
+    this.overlayGroup = this.device.createBindGroup({
+      label: 'overlay',
+      layout: this.pipes.layouts.overlay,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniforms.overlayBuffer } },
+        { binding: 1, resource: this.atlasTexture ? this.atlasTexture.createView() : this.whiteTexture.view },
+        { binding: 2, resource: this.atlasSampler },
+      ],
+    });
+  }
+
+  /** 伤害数字的图集换过（登记了新字、换了字体）就重新上传 */
+  private syncAtlas(): void {
+    const ft = this.floatText;
+    if (ft.atlasVersion === this.atlasVersion || !ft.atlas) return;
+    this.atlasVersion = ft.atlasVersion;
+    this.atlasTexture?.destroy();
+    this.atlasTexture = uploadPixels(this.device, this.mips, ft.atlas.pixels, ft.atlas.width, ft.atlas.height, false, 'glyph-atlas');
+    this.warmCounter.noteUpload('glyph-atlas', textureBytes(ft.atlas.width, ft.atlas.height, 4, true));
+    this.createOverlayGroup();
+  }
+
+  // ------------------------------------------------------------------ 管线
+
+  private reportError(message: string): void {
+    this.lastError = message;
+    console.error(`[engine] ${message}`);
+    this.onError?.(message);
+  }
+
+  /**
+   * 等所有在编译的管线就绪。加完实例、截图或开始计时之前调一次；
+   * 不等也能画，只是没编好的批次会晚几帧出现。
+   */
+  ready(): Promise<void> {
+    return this.pipes.ready();
+  }
+
+  /**
+   * 热身（2026-11-20：手机首进卡顿）：把上传过的网格（和 extra 里另给的组合）会用到的每一遍的管线现在就建好——
+   * 主遍、淡出遍、阴影、描边、剪影、蒙皮的残影；不等第一次画到某个组合（新的敌人、第一次冲刺的残影、第一次被挡住的剪影）
+   * 时才现编（Safari 在显卡进程里编，编的那一帧卡）。已经建过的不重建。返回新建了几条；等它们编完用 ready()。
+   * 不画任何东西，画面不变
+   */
+  warm(extra: readonly MeshCombo[] = []): number {
+    const before = this.stats.pipelines;
+    for (const c of [...this.combos.values(), ...extra]) {
+      this.pipes.meshPipeline('main', c.kind, c.skinned, c.mask, c.doubleSided);
+      this.pipes.meshPipeline('main', c.kind, c.skinned, c.mask, c.doubleSided, false);
+      this.pipes.meshPipeline('shadow', 'toon', c.skinned, c.mask, c.doubleSided);
+      this.pipes.meshPipeline('outline', 'toon', c.skinned, false, false);
+      this.pipes.meshPipeline('silhouette', 'toon', c.skinned, c.mask, c.doubleSided);
+      if (c.skinned) this.pipes.meshPipeline('ghost', 'toon', true, c.mask, c.doubleSided);
+    }
+    // 水面：有水时把这一档的管线也建好
+    if (this.water.surface !== null) this.waterGpu.waterPipeline(this.water.quality);
+    return this.stats.pipelines - before;
+  }
+
+  /** 上传过的网格用到的管线组合（热身、调试用） */
+  meshCombos(): MeshCombo[] {
+    return [...this.combos.values()];
+  }
+
+  /**
+   * 热身时真画一次几条固定管线（2026-11-20）：在相机注视点放两颗粒子（解析形状、特效贴图各一颗）、一段拖尾、一道光束、
+   * 一块地面标记、一个伤害数字（场上还没有数字时）——全都不透明度 0（数字除外：它只在加载图盖着时出），寿命极短。
+   * 第一次画到它们的那一帧（编着色器的变体、长缓冲）在加载图下面过掉，不落在游戏里。
+   * 返回收尾函数：拿掉拖尾、光束、标记和数字；粒子下一次走特效时钟就没了（透明的，没走也不出画）
+   */
+  warmFx(): () => void {
+    const t = this.camera.target;
+    const x = t[0] ?? 0;
+    const y = (t[1] ?? 0) + 0.5;
+    const z = t[2] ?? 0;
+    const clear: [number, number, number, number] = [0, 0, 0, 0];
+    const sprite = this.fx.ready ? 0 : -1;
+    this.particles.emit({ position: [x, y, z], life: 0.001, size: 0.01, color: clear, colorEnd: clear, priority: 3 });
+    this.particles.emit({ position: [x, y, z], life: 0.001, size: 0.01, color: clear, colorEnd: clear, sprite, priority: 3 });
+    const trail = this.trails.create({ lifetime: 0.05, opacity: 0, color: [0, 0, 0], ...(sprite >= 0 ? { sprite } : {}) });
+    trail.push([x, y, z], [x + 0.1, y, z]);
+    trail.push([x, y, z + 0.05], [x + 0.1, y, z + 0.05]);
+    const beam = this.beams.add({ color: [0, 0, 0], width: 0.01, opacity: 0 });
+    beam.set(x, y, z, x + 0.1, y, z);
+    const mark = this.marks.add({ kind: 'circle', x, y: z, radius: 0.05 }, { color: [0, 0, 0], pattern: 'telegraph', opacity: 0, fadeIn: 0 });
+    const text = this.floatText;
+    const digit = '0123456789'.split('').find((c) => text.has(c));
+    const spawnedText = digit !== undefined && text.count === 0;
+    if (spawnedText) text.spawn({ text: digit, position: [x, y, z], color: [0, 0, 0], size: 0.001, style: 'normal', life: 0.001, velocity: [0, 0] });
+    return () => {
+      trail.remove();
+      beam.remove();
+      mark.remove();
+      if (spawnedText) text.clear();
+    };
+  }
+
+  // ------------------------------------------------------------------ 画面尺寸
+
+  /** 画布的像素尺寸变了就重建渲染目标。render() 里会自动调 */
+  /**
+   * 画布的 CSS 尺寸（clientWidth / clientHeight）。有 ResizeObserver 时记在它的回调里读的值（回调在排版之后跑，读它不逼排版）——
+   * render 在表现模块改完一帧的 DOM 之后才跑，这时直接读 clientWidth 会逼浏览器当场重排一次（手机性能：每帧一次强制排版）。
+   * 尺寸变了的那一帧晚一帧跟上（画布的 CSS 照样拉伸）。没有 ResizeObserver（Node 的测试）照旧每帧直接读
+   */
+  private clientW = -1;
+  private clientH = -1;
+  private sizeWatch: ResizeObserver | null | undefined;
+  private clientSize(): void {
+    const canvas = this.gpu.canvas;
+    if (this.sizeWatch === undefined) {
+      this.sizeWatch = null;
+      if (typeof ResizeObserver === 'function' && typeof canvas.addEventListener === 'function') {
+        this.sizeWatch = new ResizeObserver(() => {
+          this.clientW = canvas.clientWidth;
+          this.clientH = canvas.clientHeight;
+        });
+        this.sizeWatch.observe(canvas);
+      }
+    }
+    if (this.sizeWatch === null || this.clientW < 0) {
+      this.clientW = canvas.clientWidth;
+      this.clientH = canvas.clientHeight;
+    }
+  }
+
+  private syncSize(): void {
+    const canvas = this.gpu.canvas;
+    this.clientSize();
+    const cw = this.clientW;
+    const ch = this.clientH;
+    // 画布（交换链）和 3D 的渲染目标分开定尺寸：画布按界面的像素比（血条、数字、标签在最终遍里按它画），
+    // 渲染目标按 3D 的渲染分辨率（maxPixelRatio）；两者一样大时和原来逐像素相同
+    let w = Math.max(1, canvas.width);
+    let h = Math.max(1, canvas.height);
+    if (this.options.autoResize && cw > 0 && ch > 0) {
+      const device = globalThis.devicePixelRatio || 1;
+      const sceneRatio = Math.min(device, this.options.maxPixelRatio);
+      const canvasRatio = Math.min(device, Math.max(this.options.maxOverlayRatio, this.options.maxPixelRatio));
+      const max = this.device.limits.maxTextureDimension2D;
+      const cwPx = Math.min(Math.max(1, Math.floor(cw * canvasRatio)), max);
+      const chPx = Math.min(Math.max(1, Math.floor(ch * canvasRatio)), max);
+      if (canvas.width !== cwPx || canvas.height !== chPx) {
+        canvas.width = cwPx;
+        canvas.height = chPx;
+      }
+      w = sceneRatio >= canvasRatio ? cwPx : Math.min(cwPx, Math.max(1, Math.floor(cw * sceneRatio)));
+      h = sceneRatio >= canvasRatio ? chPx : Math.min(chPx, Math.max(1, Math.floor(ch * sceneRatio)));
+    }
+    // 贴图标签按画布像素画：像素比 = 画布像素 ÷ CSS 像素
+    if (cw > 0) this.labels.ratio = Math.round((Math.max(1, canvas.width) / cw) * 1000) / 1000;
+    this.shapes.ratio = this.labels.ratio;
+    this.ui.ratio = this.labels.ratio;
+    if (this.targets && this.targets.width === w && this.targets.height === h) return;
+    if (this.targets) for (const t of this.targets.textures) t.destroy();
+    this.targets = createTargets(this.device, this.pipes.layouts, this.linearSampler, this.uniforms.postBuffer, this.uniforms.bloomBuffer, w, h, this.targetFormats);
+  }
+
+  /**
+   * 像素比上限：画布像素 = CSS 尺寸 × min(设备像素比, 上限)。运行时可改，下一帧按新尺寸重建渲染目标
+   * （设置面板的"渲染分辨率"用它；小于 1 = 降分辨率渲染再由浏览器拉伸）。取值夹在 0.25–4；只在 autoResize 开着时起作用
+   */
+  get maxPixelRatio(): number {
+    return this.options.maxPixelRatio;
+  }
+  set maxPixelRatio(v: number) {
+    if (!Number.isFinite(v)) return;
+    this.options.maxPixelRatio = Math.min(4, Math.max(0.25, v));
+  }
+
+  /** 画布（界面那几样：血条、数字、贴图标签）的像素比上限；见 RendererOptions.maxOverlayRatio。取值夹在 0.25–4 */
+  get maxOverlayRatio(): number {
+    return this.options.maxOverlayRatio;
+  }
+  set maxOverlayRatio(v: number) {
+    if (!Number.isFinite(v)) return;
+    this.options.maxOverlayRatio = Math.min(4, Math.max(0.25, v));
+  }
+
+  /** 画布（交换链）的像素尺寸：界面那几样按它画；3D 的渲染目标见 size */
+  get canvasSize(): { width: number; height: number } {
+    return { width: Math.max(1, this.gpu.canvas.width), height: Math.max(1, this.gpu.canvas.height) };
+  }
+
+  /** 当前渲染目标的像素尺寸 */
+  get size(): { width: number; height: number } {
+    return { width: this.targets?.width ?? this.gpu.canvas.width, height: this.targets?.height ?? this.gpu.canvas.height };
+  }
+
+  // ------------------------------------------------------------------ 每帧
+
+  /** 推进拖尾、粒子、地面标记的淡入淡出、伤害数字、闪光和一次性光束的衰减、残影的淡出。dt 用特效时钟（顿帧时照常走） */
+  updateFx(dt: number): void {
+    this.trails.update(dt);
+    this.particles.update(dt);
+    this.marks.update(dt);
+    this.floatText.update(dt);
+    this.lights.update(dt);
+    this.beams.update(dt);
+    this.strokes.update(dt);
+    this.distort.update(dt);
+    this.grade.update(dt);
+    this.ghosts.update(dt);
+  }
+
+  /**
+   * 画一帧。time 是特效时钟的当前秒数（只影响着色器里随时间变的东西）。
+   * 相机、灯光、各项设置直接改 renderer.camera / light / toon / outline / shadow / fog / post，下一帧生效。
+   */
+  render(time = 0): void {
+    const t0 = performance.now();
+    const device = this.device;
+    const pipes = this.pipes;
+    const fxGpu = this.fxGpu;
+    const overlays = this.overlays;
+    this.syncSize();
+    const targets = this.targets!;
+    if (!pipes.compositePipeline || !pipes.finalPipeline) return;
+
+    this.camera.update(targets.width / targets.height);
+    extractFrustumPlanes(this.camera.viewProj, this.camPlanes);
+
+    const shadowOn = this.shadow.enabled;
+    const L = normalize(this.light.direction);
+    if (shadowOn) {
+      this.ensureShadowMap();
+      fitShadow(
+        {
+          invViewProj: this.camera.invViewProj,
+          cameraPos: this.camera.position,
+          lightDir: L,
+          resolution: this.shadowResolution,
+          maxDistance: this.shadow.maxDistance,
+          casterHeight: this.shadow.casterHeight,
+          backExtend: this.shadow.backExtend,
+          bounds: this.shadow.bounds,
+          prevRadius: this.fit.radius > 0 ? this.fit.radius : undefined,
+        },
+        this.fit,
+      );
+      extractFrustumPlanes(this.fit.viewProj, this.lightPlanes);
+    }
+
+    this.bloomActive =
+      this.bloom.strength > 0 &&
+      pipes.bloomPrefilterPipeline !== null &&
+      pipes.bloomDownPipeline !== null &&
+      pipes.bloomUpPipeline !== null;
+    this.cull(shadowOn);
+    this.uploadScene();
+    // 屏幕扭曲：有扭曲精灵（而且管线编好了）才画那一遍；没有的帧最终遍不取偏移缓冲
+    const distortBuilt = this.distort.active && pipes.distortPipeline !== null ? this.distort.build() : null;
+    const distortCount = distortBuilt?.count ?? 0;
+    const distortOn = distortCount > 0;
+    if (distortBuilt !== null && distortOn) device.queue.writeBuffer(this.distortBuffer, 0, distortBuilt.data as Float32Array<ArrayBuffer>, 0, distortCount * DISTORT_INSTANCE_FLOATS);
+    writeFrameUniforms(device.queue, this.uniforms, this, L, time, shadowOn, targets, this.fit, this.shadowResolution, this.clientH, this.bloomActive, distortOn ? this.distort.scale : 0);
+
+    // 拖尾和光束是同一种带状几何，接在同一个顶点缓冲里一次画完
+    const trail = this.trails.build();
+    const beam = this.beams.build(this.camera.position);
+    const stroke = this.strokes.build(this.camera.position, time);
+    const ribbonVertices = trail.vertexCount + beam.vertexCount + stroke.vertexCount;
+    if (ribbonVertices > 0) fxGpu.uploadRibbons(trail, beam, stroke, ribbonVertices);
+    const parts = this.particles.build();
+    if (parts.count > 0) {
+      device.queue.writeBuffer(fxGpu.particleBuffer, 0, parts.data as Float32Array<ArrayBuffer>, 0, parts.count * PARTICLE_INSTANCE_FLOATS);
+    }
+
+    const marks = this.marks.build();
+    if (marks.count > 0) fxGpu.uploadMarks(marks);
+    // 伤害数字和血条的实例数据只在变了的时候传（数字的动画在顶点着色器里按年龄算）
+    this.syncAtlas();
+    const text = this.floatText.build();
+    if (text.count > this.textCapacity) {
+      while (text.count > this.textCapacity) this.textCapacity *= 2;
+      this.textBuffer.destroy();
+      this.textBuffer = device.createBuffer({
+        label: 'float-text',
+        size: this.textCapacity * TEXT_INSTANCE_FLOATS * 4,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+      this.textStale = true;
+    }
+    if ((text.dirty || this.textStale) && text.count > 0) {
+      device.queue.writeBuffer(this.textBuffer, 0, text.data as Float32Array<ArrayBuffer>, 0, text.count * TEXT_INSTANCE_FLOATS);
+      this.textStale = false;
+    }
+    const bars = this.bars.build();
+    if (bars.count > this.barCapacity) {
+      while (bars.count > this.barCapacity) this.barCapacity *= 2;
+      this.barBuffer.destroy();
+      this.barBuffer = device.createBuffer({
+        label: 'bars',
+        size: this.barCapacity * BAR_INSTANCE_FLOATS * 4,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+      this.barStale = true;
+    }
+    if ((bars.dirty || this.barStale) && bars.count > 0) {
+      device.queue.writeBuffer(this.barBuffer, 0, bars.data as Float32Array<ArrayBuffer>, 0, bars.count * BAR_INSTANCE_FLOATS);
+      this.barStale = false;
+    }
+
+    const waterGpu = this.waterGpu;
+    const waterPipe = waterGpu.prepare(time);
+
+    const labels = overlays.syncLabels();
+    const shapes = overlays.syncShapes();
+    const uiT0 = performance.now();
+    const uiCount = overlays.syncUi();
+    let uiMs = performance.now() - uiT0;
+
+    const stats = this.stats;
+    stats.drawCalls = 0;
+    stats.triangles = 0;
+    stats.waterTriangles = 0;
+    stats.particles = parts.count;
+    stats.trailVertices = trail.vertexCount;
+    stats.beams = beam.beams;
+    stats.strokes = stroke.strokes;
+    stats.distorts = distortOn ? distortCount : 0;
+    stats.ribbonVertices = ribbonVertices;
+    stats.decals = this.marks.decals;
+    {
+      // 粒子的过度绘制：面积（平方米）× 每米多少像素的平方 ÷ 屏幕的像素数
+      const cam = this.camera;
+      const dist = Math.hypot(cam.position[0]! - cam.target[0]!, cam.position[1]! - cam.target[1]!, cam.position[2]! - cam.target[2]!) || 1;
+      const pxPerMeter = targets.height / (2 * dist * Math.tan(cam.fov / 2));
+      stats.particleOverdraw = (this.particles.area * pxPerMeter * pxPerMeter) / Math.max(1, targets.width * targets.height);
+    }
+    stats.marks = marks.count;
+    stats.floatGlyphs = text.count;
+    stats.bars = this.bars.count;
+    stats.labels = labels;
+    // 热身的读数：上一次 render 以来（含这一帧里刚建的）
+    this.warmCounter.endFrame();
+
+    if (this.options.debug) device.pushErrorScope('validation');
+    const encoder = device.createCommandEncoder({ label: 'frame' });
+    const timing = this.querySet && !this.queryBusy ? this.querySet : null;
+    let firstPass = true;
+    const stamp = (isLast: boolean): GPURenderPassTimestampWrites | undefined => {
+      if (!timing) return undefined;
+      const w: GPURenderPassTimestampWrites = { querySet: timing };
+      if (firstPass) w.beginningOfPassWriteIndex = 0;
+      if (isLast) w.endOfPassWriteIndex = 1;
+      const use = firstPass || isLast;
+      firstPass = false;
+      return use ? w : undefined;
+    };
+
+    // 1. 阴影遍
+    if (shadowOn) {
+      const ts = stamp(false);
+      const pass = encoder.beginRenderPass({
+        label: 'shadow',
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: this.shadowView,
+          depthClearValue: 1,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'store',
+        },
+        ...(ts ? { timestampWrites: ts } : {}),
+      });
+      pass.setBindGroup(0, this.frameShadowGroup);
+      pass.setBindGroup(2, this.instanceGroup);
+      pass.setBindGroup(3, this.skinGroup);
+      this.batches.drawBatches(pass, 'shadow');
+      pass.end();
+    }
+    stats.shadowDraws = stats.drawCalls;
+
+    // 2. 主遍
+    {
+      const bg = this.background ?? this.fog.color;
+      const ts = stamp(false);
+      // 4 采样：画在多重采样的目标上、画完解析到 hdr / gbuf，多重采样的那两张不留；1 采样：直接画在 hdr / gbuf 上（msaaColor / msaaGbuf 就是它们）
+      const multi = this.targetFormats.samples > 1;
+      const pass = encoder.beginRenderPass({
+        label: 'main',
+        colorAttachments: [
+          {
+            view: targets.msaaColor,
+            ...(multi ? { resolveTarget: targets.hdr } : {}),
+            clearValue: [bg[0], bg[1], bg[2], 1],
+            loadOp: 'clear',
+            storeOp: multi ? 'discard' : 'store',
+          },
+          {
+            view: targets.msaaGbuf,
+            ...(multi ? { resolveTarget: targets.gbuf } : {}),
+            clearValue: [0, 0, 0, 0],
+            loadOp: 'clear',
+            storeOp: multi ? 'discard' : 'store',
+          },
+        ],
+        depthStencilAttachment: {
+          view: targets.msaaDepth,
+          depthClearValue: 1,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'discard',
+        },
+        ...(ts ? { timestampWrites: ts } : {}),
+      });
+      pass.setBindGroup(0, this.frameMainGroup);
+      pass.setBindGroup(2, this.instanceGroup);
+      pass.setBindGroup(3, this.skinGroup);
+      // 场景 → 剪影 → 角色 → 淡出中的：画剪影的那一刻深度缓冲里只有场景
+      this.batches.drawBatches(pass, 'main');
+      if (stats.silhouettes > 0) this.batches.drawBatches(pass, 'silhouette');
+      this.batches.drawBatches(pass, 'late');
+      this.batches.drawBatches(pass, 'fade');
+      // 主角：别的角色都进了深度缓冲之后再画它的剪影和本体——被人堆埋住时也看得见自己
+      if (stats.silhouettesOver > 0) {
+        this.batches.drawBatches(pass, 'silhouetteTop');
+        this.batches.drawBatches(pass, 'top');
+      }
+      if (this.outline.mode === 'hull' || this.outline.mode === 'mixed') this.batches.drawBatches(pass, 'outline');
+      // 水面：不透明的东西、角色和外壳描边之后（水下的那一截按透明度盖住），地面标记之前（标记画在水面上面）
+      if (waterPipe !== null && waterGpu.waterGroup !== null && waterGpu.waterVertices !== null && waterGpu.waterIndices !== null) {
+        pass.setPipeline(waterPipe);
+        pass.setBindGroup(1, waterGpu.waterGroup);
+        pass.setVertexBuffer(0, waterGpu.waterVertices);
+        pass.setIndexBuffer(waterGpu.waterIndices, 'uint32');
+        pass.drawIndexed(waterGpu.waterIndexCount);
+        stats.drawCalls++;
+        stats.waterTriangles = waterGpu.waterIndexCount / 3;
+      }
+      // 地面标记：在不透明物体和外壳描边之后，贴地、半透明
+      if (marks.count > 0 && pipes.markPipeline) {
+        pass.setPipeline(pipes.markPipeline);
+        pass.setVertexBuffer(0, fxGpu.markBuffer);
+        pass.setBindGroup(1, fxGpu.terrainGroup);
+        pass.setBindGroup(2, fxGpu.fxTexGroup);
+        const n = fxGpu.terrainGrid !== null ? MARK_GRID : 1;
+        pass.draw(6 * n * n, marks.count);
+        stats.drawCalls++;
+        // 第 2 组还给实例数据：后面的残影还要画网格
+        pass.setBindGroup(2, this.instanceGroup);
+      }
+      // 残影：最后画（不写深度，要排在地面标记之后，不然标记会盖到它身上）
+      if (stats.ghosts > 0) this.batches.drawBatches(pass, 'ghost');
+      pass.end();
+    }
+
+    // 3. 合成遍：边缘检测墨线 + 特效
+    {
+      const ts = stamp(false);
+      const pass = encoder.beginRenderPass({
+        label: 'composite',
+        colorAttachments: [{ view: targets.composite, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
+        ...(ts ? { timestampWrites: ts } : {}),
+      });
+      pass.setBindGroup(0, this.frameMainGroup);
+      pass.setBindGroup(1, targets.compositeGroup);
+      pass.setPipeline(pipes.compositePipeline);
+      pass.draw(3);
+      stats.drawCalls++;
+      if (ribbonVertices > 0 && pipes.ribbonPipeline) {
+        pass.setPipeline(pipes.ribbonPipeline);
+        pass.setBindGroup(1, targets.fxGroup);
+        pass.setBindGroup(2, fxGpu.fxTexGroup);
+        pass.setVertexBuffer(0, fxGpu.ribbonBuffer);
+        pass.draw(ribbonVertices);
+        stats.drawCalls++;
+      }
+      if (parts.count > 0 && pipes.particlePipeline) {
+        pass.setPipeline(pipes.particlePipeline);
+        pass.setBindGroup(1, targets.fxGroup);
+        pass.setBindGroup(2, fxGpu.fxTexGroup);
+        pass.setVertexBuffer(0, fxGpu.particleBuffer);
+        pass.draw(4, parts.count);
+        stats.drawCalls++;
+      }
+      pass.end();
+    }
+
+    // 4. 泛光：取亮部缩到一半 → 逐级缩小 → 逐级放大加回去，结果留在第 0 级
+    if (this.bloomActive) {
+      const levels = targets.bloom;
+      const blit = (target: GPUTextureView, pipeline: GPURenderPipeline, source: GPUBindGroup, load: boolean): void => {
+        const pass = encoder.beginRenderPass({
+          label: 'bloom',
+          colorAttachments: [{ view: target, loadOp: load ? 'load' : 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
+        });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, source);
+        pass.draw(3);
+        pass.end();
+        stats.drawCalls++;
+      };
+      blit(levels[0]!, pipes.bloomPrefilterPipeline!, targets.bloomPrefilterGroup, false);
+      for (let i = 1; i < levels.length; i++) blit(levels[i]!, pipes.bloomDownPipeline!, targets.bloomSources[i - 1]!, false);
+      for (let i = levels.length - 2; i >= 0; i--) blit(levels[i]!, pipes.bloomUpPipeline!, targets.bloomSources[i + 1]!, true);
+    }
+
+    // 4b. 屏幕扭曲：有扭曲精灵的帧才画（半分辨率的偏移缓冲，一次绘制）
+    if (distortOn) {
+      const pass = encoder.beginRenderPass({
+        label: 'distort',
+        colorAttachments: [{ view: targets.distort, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }],
+      });
+      pass.setPipeline(pipes.distortPipeline!);
+      pass.setBindGroup(0, this.frameMainGroup);
+      pass.setVertexBuffer(0, this.distortBuffer);
+      pass.draw(4, distortCount);
+      pass.end();
+      stats.drawCalls++;
+    }
+
+    // 5. 最终遍
+    {
+      const ts = stamp(true);
+      const pass = encoder.beginRenderPass({
+        label: 'final',
+        colorAttachments: [
+          { view: this.gpu.context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' },
+        ],
+        ...(ts ? { timestampWrites: ts } : {}),
+      });
+      pass.setBindGroup(0, this.frameMainGroup);
+      pass.setBindGroup(1, targets.finalGroup);
+      pass.setBindGroup(2, targets.distortGroup);
+      pass.setPipeline(pipes.finalPipeline);
+      pass.draw(3);
+      stats.drawCalls++;
+      // 屏幕叠层：直接画在画布上（显示空间），先血条后数字
+      if (bars.count > 0 && pipes.barPipeline) {
+        pass.setPipeline(pipes.barPipeline);
+        pass.setBindGroup(1, this.overlayGroup);
+        pass.setVertexBuffer(0, this.barBuffer);
+        pass.draw(4, bars.count);
+        stats.drawCalls++;
+      }
+      if (text.count > 0 && pipes.textPipeline && this.atlasTexture) {
+        pass.setPipeline(pipes.textPipeline);
+        pass.setBindGroup(1, this.overlayGroup);
+        pass.setVertexBuffer(0, this.textBuffer);
+        pass.draw(4, text.count);
+        stats.drawCalls++;
+      }
+      // 贴图标签（头顶的名字、状态字、台词气泡）：原来是 DOM，盖在整块画布上面——画在最上面
+      if (labels > 0 && pipes.labelPipeline && overlays.labelGroup && overlays.labelBuffer) {
+        pass.setPipeline(pipes.labelPipeline);
+        pass.setBindGroup(1, overlays.labelGroup);
+        pass.setVertexBuffer(0, overlays.labelBuffer);
+        pass.draw(4, labels);
+        stats.drawCalls++;
+      }
+      // 屏幕形状（触屏的锁定圈、瞄准指示）：原来是盖在一切画布内容上面的 DOM——画在最上面
+      if (shapes > 0 && pipes.shapePipeline && overlays.shapeBuffer) {
+        pass.setPipeline(pipes.shapePipeline);
+        pass.setBindGroup(1, this.overlayGroup);
+        pass.setVertexBuffer(0, overlays.shapeBuffer);
+        pass.draw(4, shapes);
+        stats.drawCalls++;
+      }
+      // 界面层：整层一次绘制，画在一切之上（HUD、面板、提示）
+      const uiE0 = performance.now();
+      this.ui.stats.drawCalls = 0;
+      if (uiCount > 0 && pipes.uiPipeline && overlays.uiGroup && overlays.uiBuffer) {
+        pass.setPipeline(pipes.uiPipeline);
+        pass.setBindGroup(0, overlays.uiGroup);
+        pass.setVertexBuffer(0, overlays.uiBuffer);
+        pass.draw(4, uiCount);
+        stats.drawCalls++;
+        this.ui.stats.drawCalls = 1;
+      }
+      uiMs += performance.now() - uiE0;
+      pass.end();
+    }
+    this.ui.stats.cpuMs = uiMs;
+
+    if (timing && this.queryResolve && this.queryRead) {
+      encoder.resolveQuerySet(timing, 0, 2, this.queryResolve, 0);
+      encoder.copyBufferToBuffer(this.queryResolve, 0, this.queryRead, 0, 16);
+    }
+    device.queue.submit([encoder.finish()]);
+    if (timing && this.queryRead) this.readTiming(this.queryRead);
+    if (this.options.debug) {
+      void device.popErrorScope().then((e) => {
+        if (e) this.reportError(`帧验证错误：${e.message}`);
+      });
+    }
+    stats.cpuMs = performance.now() - t0;
+  }
+
+  private readTiming(buffer: GPUBuffer): void {
+    this.queryBusy = true;
+    buffer.mapAsync(GPUMapMode.READ).then(
+      () => {
+        const t = new BigInt64Array(buffer.getMappedRange());
+        const ns = Number(t[1]! - t[0]!);
+        buffer.unmap();
+        this.queryBusy = false;
+        if (ns > 0 && ns < 1e9) {
+          const ms = ns / 1e6;
+          this.gpuMsSmooth = this.gpuMsSmooth === null ? ms : this.gpuMsSmooth * 0.9 + ms * 0.1;
+          this.stats.gpuMs = this.gpuMsSmooth;
+          this.stats.gpuSampleMs = ms;
+          this.stats.gpuSamples++;
+        }
+      },
+      () => {
+        this.queryBusy = false;
+      },
+    );
+  }
+
+  /** 逐实例视锥剔除，把可见槽位分发到各批次（batches.ts），再把可见表传上去 */
+  private cull(shadowOn: boolean): void {
+    const total = this.batches.cull(this.instances, this.spheres, this.instanceData, this.camPlanes, this.lightPlanes, shadowOn, this.reserveVisible);
+    if (total > 0) this.device.queue.writeBuffer(this.visibleBuffer, 0, this.visibleData, 0, total);
+  }
+
+  /** 可见表至少要 total 格：不够就加大（缓冲和绑定组跟着重建）。剔除时由 batches.ts 调 */
+  private readonly reserveVisible = (total: number): Uint32Array => {
+    if (total > this.visibleData.length) {
+      let cap = this.visibleData.length;
+      while (cap < total) cap *= 2;
+      this.visibleData = new Uint32Array(cap);
+      this.createVisibleBuffer();
+    }
+    return this.visibleData;
+  };
+
+  private uploadScene(): void {
+    const q = this.device.queue;
+    if (this.instDirtyMax >= this.instDirtyMin) {
+      const from = this.instDirtyMin * INSTANCE_FLOATS;
+      const count = (this.instDirtyMax - this.instDirtyMin + 1) * INSTANCE_FLOATS;
+      q.writeBuffer(this.instanceBuffer, from * 4, this.instanceData, from, count);
+      this.instDirtyMin = Infinity;
+      this.instDirtyMax = -1;
+    }
+    if (this.jointDirtyMax >= this.jointDirtyMin) {
+      const from = this.jointDirtyMin * 16;
+      const count = (this.jointDirtyMax - this.jointDirtyMin + 1) * 16;
+      q.writeBuffer(this.jointBuffer, from * 4, this.jointData, from, count);
+      this.jointDirtyMin = Infinity;
+      this.jointDirtyMax = -1;
+    }
+  }
+}
+
+function normalize(v: Vec3): Vec3 {
+  const len = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / len, v[1] / len, v[2] / len];
+}
+
+/** 色板里的墨色（给外部设描边色时参考） */
+export const INK: Vec3 = PALETTE.ink;

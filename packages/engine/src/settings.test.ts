@@ -1,0 +1,67 @@
+// 渲染目标的格式怎么定（创建选项 + 设备能力）、每像素占多少字节。
+import { describe, expect, it } from 'vitest';
+import { COMPACT_HDR_FORMAT, HDR_FORMAT, pickTargetFormats, targetBytesPerPixel } from './settings';
+import { meshShader } from './shaders';
+
+describe('pickTargetFormats', () => {
+  it('什么都不给就是原来的那一套：4 采样、全 rgba16float', () => {
+    const f = pickTargetFormats({}, true);
+    expect(f).toEqual({ samples: 4, color: HDR_FORMAT, composite: HDR_FORMAT, gbuf: HDR_FORMAT });
+    // 三张 4 采样的目标 (8 + 8 + 4) × 4 = 80，解析出来的颜色和 G 缓冲 16，合成结果 8
+    expect(targetBytesPerPixel(f)).toBe(104);
+  });
+
+  it('1 采样：不另建多重采样的目标', () => {
+    const f = pickTargetFormats({ samples: 1 }, true);
+    expect(f.samples).toBe(1);
+    expect(f.color).toBe(HDR_FORMAT);
+    expect(targetBytesPerPixel(f)).toBe(8 + 8 + 4 + 8);
+  });
+
+  it('1 采样 + 紧凑格式：颜色和合成结果都是 rg11b10ufloat，每像素 20 字节', () => {
+    const f = pickTargetFormats({ samples: 1, compactHdr: true }, true);
+    expect(f).toEqual({ samples: 1, color: COMPACT_HDR_FORMAT, composite: COMPACT_HDR_FORMAT, gbuf: HDR_FORMAT });
+    expect(targetBytesPerPixel(f)).toBe(20);
+  });
+
+  it('4 采样 + 紧凑格式：主遍的颜色留着 alpha 通道（alpha-to-coverage 要），只有合成结果和泛光换', () => {
+    const f = pickTargetFormats({ samples: 4, compactHdr: true }, true);
+    expect(f.color).toBe(HDR_FORMAT);
+    expect(f.composite).toBe(COMPACT_HDR_FORMAT);
+    expect(targetBytesPerPixel(f)).toBe(100);
+  });
+
+  it('设备不支持把 rg11b10ufloat 当渲染目标：退回 rgba16float', () => {
+    expect(pickTargetFormats({ samples: 1, compactHdr: true }, false)).toEqual({ samples: 1, color: HDR_FORMAT, composite: HDR_FORMAT, gbuf: HDR_FORMAT });
+  });
+
+  it('采样数只认 1 和 4：别的数当 4', () => {
+    expect(pickTargetFormats({ samples: 2 }, true).samples).toBe(4);
+    expect(pickTargetFormats({ samples: 0 }, true).samples).toBe(4);
+  });
+});
+
+describe('meshShader 的 coverage', () => {
+  const passes = ['main', 'outline', 'silhouette', 'ghost'] as const;
+  it('缺省（a2c）的着色器和不给这一项时逐字相同，里面没有按抖点丢像素的那一句', () => {
+    for (const pass of passes) {
+      const base = meshShader({ pass, kind: 'toon', skinned: false, mask: true });
+      expect(meshShader({ pass, kind: 'toon', skinned: false, mask: true, coverage: 'a2c' })).toBe(base);
+      expect(base).not.toContain('out.color.a <= ign(in.clip.xy)');
+    }
+  });
+
+  it('discard：往主遍写颜色的每一种着色器都在写完 out.color 之后按抖点丢', () => {
+    for (const pass of passes) {
+      for (const kind of ['toon', 'ground', 'pbr'] as const) {
+        const code = meshShader({ pass, kind, skinned: pass !== 'main', mask: false, coverage: 'discard' });
+        const at = code.indexOf('out.color.a <= ign(in.clip.xy)');
+        expect(at, `${pass}:${kind}`).toBeGreaterThan(code.lastIndexOf('out.color = '));
+      }
+    }
+  });
+
+  it('阴影遍不受影响', () => {
+    expect(meshShader({ pass: 'shadow', kind: 'toon', skinned: false, mask: true, coverage: 'discard' })).toBe(meshShader({ pass: 'shadow', kind: 'toon', skinned: false, mask: true }));
+  });
+});

@@ -1,0 +1,8 @@
+packages:
+  - packages/*
+  - tools/*
+  - apps/*
+
+onlyBuiltDependencies:
+  - esbuild
+  - sharp

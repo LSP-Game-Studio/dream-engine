@@ -1,0 +1,590 @@
+// 管线：绑定组布局、着色器模块、网格管线的缓存（按遍、着色器变体、顶点布局、剔除面）、固定的那几条管线（后处理、特效、叠层、泛光）。
+// 管线都是异步编的：编好之前对应的字段是 null，渲染器跳过那一样不画。
+import type { GpuContext } from './gpu';
+import { VERTEX_LAYOUT_SKINNED, VERTEX_LAYOUT_STATIC } from './resources';
+import { DISTORT_INSTANCE_FLOATS } from './distort';
+import { DEPTH_FORMAT, DISTORT_FORMAT, SHADOW_FORMAT } from './settings';
+import type { TargetFormats } from './settings';
+import {
+  BAR_INSTANCE_FLOATS,
+  BAR_SHADER,
+  BLOOM_SHADER,
+  COMPOSITE_SHADER,
+  DISTORT_SHADER,
+  FINAL_SHADER,
+  LABEL_INSTANCE_FLOATS,
+  LABEL_SHADER,
+  MARK_INSTANCE_FLOATS,
+  MARK_SHADER,
+  PARTICLE_INSTANCE_FLOATS,
+  PARTICLE_SHADER,
+  RIBBON_SHADER,
+  RIBBON_VERTEX_FLOATS,
+  SHAPE_INSTANCE_FLOATS,
+  SHAPE_SHADER,
+  TEXT_INSTANCE_FLOATS,
+  TEXT_SHADER,
+  UI_INSTANCE_FLOATS,
+  UI_SHADER,
+  meshShader,
+  type MeshKind,
+  type MeshPass,
+} from './shaders';
+import type { RenderStats, WarmCounter } from './stats';
+
+export interface PipelineEntry {
+  id: number;
+  pipeline: GPURenderPipeline | null;
+}
+
+/** 网格管线的一种组合（材质种类、蒙皮、镂空、双面）：warm 照它把各遍的管线都建好 */
+export interface MeshCombo {
+  kind: MeshKind;
+  skinned: boolean;
+  mask: boolean;
+  doubleSided: boolean;
+}
+
+/** 全部的绑定组布局 */
+export interface Layouts {
+  frameMain: GPUBindGroupLayout;
+  frameShadow: GPUBindGroupLayout;
+  material: GPUBindGroupLayout;
+  instance: GPUBindGroupLayout;
+  skin: GPUBindGroupLayout;
+  post: GPUBindGroupLayout;
+  fx: GPUBindGroupLayout;
+  fxTex: GPUBindGroupLayout;
+  /** 最终遍的第 2 组：屏幕扭曲的偏移缓冲 */
+  distort: GPUBindGroupLayout;
+  overlay: GPUBindGroupLayout;
+  bloom: GPUBindGroupLayout;
+  terrain: GPUBindGroupLayout;
+  ui: GPUBindGroupLayout;
+}
+
+export class Pipelines {
+  readonly layouts: Layouts;
+  private readonly pipelineLayouts = new Map<string, GPUPipelineLayout>();
+  private readonly modules = new Map<string, GPUShaderModule>();
+  private readonly pipelines = new Map<string, PipelineEntry>();
+  private pending: Promise<unknown>[] = [];
+
+  // 固定的几条管线（createFixedPipelines 建）：编好之前是 null
+  compositePipeline: GPURenderPipeline | null = null;
+  finalPipeline: GPURenderPipeline | null = null;
+  ribbonPipeline: GPURenderPipeline | null = null;
+  particlePipeline: GPURenderPipeline | null = null;
+  distortPipeline: GPURenderPipeline | null = null;
+  markPipeline: GPURenderPipeline | null = null;
+  textPipeline: GPURenderPipeline | null = null;
+  barPipeline: GPURenderPipeline | null = null;
+  labelPipeline: GPURenderPipeline | null = null;
+  shapePipeline: GPURenderPipeline | null = null;
+  uiPipeline: GPURenderPipeline | null = null;
+  bloomPrefilterPipeline: GPURenderPipeline | null = null;
+  bloomDownPipeline: GPURenderPipeline | null = null;
+  bloomUpPipeline: GPURenderPipeline | null = null;
+
+  private readonly device: GPUDevice;
+
+  constructor(
+    private readonly gpu: GpuContext,
+    private readonly stats: RenderStats,
+    private readonly warm: WarmCounter,
+    private readonly reportError: (message: string) => void,
+    /** 渲染目标的格式和主遍的采样数（创建时定）：主遍、合成遍、泛光的管线都照它编 */
+    readonly formats: TargetFormats,
+  ) {
+    const device = gpu.device;
+    this.device = device;
+    const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+    const F = GPUShaderStage.FRAGMENT;
+    this.layouts = {
+      frameMain: device.createBindGroupLayout({
+        label: 'frame-main',
+        entries: [
+          { binding: 0, visibility: VF, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: F, texture: { sampleType: 'depth' } },
+          { binding: 2, visibility: F, sampler: { type: 'comparison' } },
+          // 环境贴图（PBR 的反射）。没设环境时绑一张 1×1 的黑图
+          { binding: 3, visibility: F, texture: { sampleType: 'float', viewDimension: 'cube' } },
+          { binding: 4, visibility: F, sampler: { type: 'filtering' } },
+        ],
+      }),
+      frameShadow: device.createBindGroupLayout({
+        label: 'frame-shadow',
+        entries: [{ binding: 0, visibility: VF, buffer: { type: 'uniform' } }],
+      }),
+      material: device.createBindGroupLayout({
+        label: 'material',
+        entries: [
+          { binding: 0, visibility: VF, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: F, texture: { sampleType: 'float' } },
+          { binding: 2, visibility: F, sampler: { type: 'filtering' } },
+          // PBR：法线贴图、遮蔽 / 粗糙度 / 金属度贴图（没给时绑平的法线和一张白的）
+          { binding: 3, visibility: F, texture: { sampleType: 'float' } },
+          { binding: 4, visibility: F, texture: { sampleType: 'float' } },
+        ],
+      }),
+      instance: device.createBindGroupLayout({
+        label: 'instance',
+        entries: [
+          { binding: 0, visibility: VF, buffer: { type: 'read-only-storage' } },
+          { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        ],
+      }),
+      skin: device.createBindGroupLayout({
+        label: 'skin',
+        entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }],
+      }),
+      post: device.createBindGroupLayout({
+        label: 'post',
+        entries: [
+          { binding: 0, visibility: F, texture: { sampleType: 'float' } },
+          { binding: 1, visibility: F, texture: { sampleType: 'float' } },
+          { binding: 2, visibility: F, sampler: { type: 'filtering' } },
+          { binding: 3, visibility: F, buffer: { type: 'uniform' } },
+        ],
+      }),
+      fx: device.createBindGroupLayout({
+        label: 'fx',
+        entries: [{ binding: 0, visibility: F, texture: { sampleType: 'float' } }],
+      }),
+      distort: device.createBindGroupLayout({
+        label: 'distort',
+        entries: [{ binding: 0, visibility: F, texture: { sampleType: 'float' } }],
+      }),
+      overlay: device.createBindGroupLayout({
+        label: 'overlay',
+        entries: [
+          { binding: 0, visibility: VF, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: VF, texture: { sampleType: 'float' } },
+          { binding: 2, visibility: F, sampler: { type: 'filtering' } },
+        ],
+      }),
+      fxTex: device.createBindGroupLayout({
+        label: 'fx-tex',
+        entries: [
+          { binding: 0, visibility: VF, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+          { binding: 1, visibility: F, sampler: { type: 'filtering' } },
+          { binding: 2, visibility: VF, buffer: { type: 'uniform' } },
+        ],
+      }),
+      terrain: device.createBindGroupLayout({
+        label: 'terrain',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.VERTEX, texture: { sampleType: 'unfilterable-float' } },
+        ],
+      }),
+      bloom: device.createBindGroupLayout({
+        label: 'bloom',
+        entries: [
+          { binding: 0, visibility: F, texture: { sampleType: 'float' } },
+          { binding: 1, visibility: F, sampler: { type: 'filtering' } },
+          { binding: 2, visibility: F, buffer: { type: 'uniform' } },
+        ],
+      }),
+      // 界面层：uniform、小图图集、字形距离场、界面图集、采样器、小图位置表
+      ui: device.createBindGroupLayout({
+        label: 'ui',
+        entries: [
+          { binding: 0, visibility: VF, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: VF, texture: { sampleType: 'float' } },
+          { binding: 2, visibility: VF, texture: { sampleType: 'float' } },
+          { binding: 3, visibility: VF, texture: { sampleType: 'float' } },
+          { binding: 4, visibility: F, sampler: { type: 'filtering' } },
+          { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        ],
+      }),
+    };
+  }
+
+  shaderModule(key: string, code: string): GPUShaderModule {
+    let m = this.modules.get(key);
+    if (m) return m;
+    m = this.device.createShaderModule({ label: key, code });
+    this.modules.set(key, m);
+    this.pending.push(
+      m.getCompilationInfo().then((info) => {
+        const errors = info.messages.filter((x) => x.type === 'error');
+        if (errors.length > 0) {
+          const lines = code.split('\n');
+          const text = errors
+            .map((e) => `${e.lineNum}:${e.linePos} ${e.message}\n    ${lines[e.lineNum - 1] ?? ''}`)
+            .join('\n');
+          this.reportError(`着色器 ${key} 编译失败：\n${text}`);
+        }
+      }),
+    );
+    return m;
+  }
+
+  private pipelineLayout(pass: MeshPass, skinned: boolean): GPUPipelineLayout {
+    const key = `${pass === 'shadow' ? 'shadow' : 'main'}:${skinned ? 1 : 0}`;
+    let l = this.pipelineLayouts.get(key);
+    if (l) return l;
+    const L = this.layouts;
+    const groups = [pass === 'shadow' ? L.frameShadow : L.frameMain, L.material, L.instance];
+    if (skinned) groups.push(L.skin);
+    l = this.device.createPipelineLayout({ label: key, bindGroupLayouts: groups });
+    this.pipelineLayouts.set(key, l);
+    return l;
+  }
+
+  /** 管线缓存：键 =（遍, 着色器变体, 顶点布局, 剔除面） */
+  meshPipeline(
+    pass: MeshPass,
+    kind: MeshKind,
+    skinned: boolean,
+    mask: boolean,
+    doubleSided: boolean,
+    writeGbuf = true,
+  ): PipelineEntry {
+    const variant = `${pass}:${kind}:${skinned ? 'skinned' : 'static'}:${mask ? 'mask' : 'opaque'}`;
+    const F = this.formats;
+    // 4 采样：透明度转覆盖率（镂空、溶解、淡出、细线）；1 采样没有这一招，着色器里改成按屏幕抖点丢像素
+    const multisample: GPUMultisampleState = F.samples > 1 ? { count: F.samples, alphaToCoverageEnabled: true } : { count: 1 };
+    const key = `${variant}:${doubleSided ? 'two-sided' : 'one-sided'}${writeGbuf ? '' : ':no-gbuf'}`;
+    const existing = this.pipelines.get(key);
+    if (existing) return existing;
+    const entry: PipelineEntry = { id: this.pipelines.size, pipeline: null };
+    this.pipelines.set(key, entry);
+
+    const module = this.shaderModule(variant, meshShader({ pass, kind, skinned, mask, coverage: F.samples > 1 ? 'a2c' : 'discard' }));
+    const buffers = skinned ? VERTEX_LAYOUT_SKINNED : VERTEX_LAYOUT_STATIC;
+    const layout = this.pipelineLayout(pass, skinned);
+    let desc: GPURenderPipelineDescriptor;
+    if (pass === 'shadow') {
+      desc = {
+        label: key,
+        layout,
+        vertex: { module, entryPoint: 'vs', buffers },
+        fragment: { module, entryPoint: 'fs', targets: [] },
+        primitive: { topology: 'triangle-list', cullMode: doubleSided ? 'none' : 'back', frontFace: 'ccw' },
+        depthStencil: {
+          format: SHADOW_FORMAT,
+          depthWriteEnabled: true,
+          depthCompare: 'less',
+          depthBias: 2,
+          depthBiasSlopeScale: 2.5,
+        },
+      };
+    } else if (pass === 'outline') {
+      desc = {
+        label: key,
+        layout,
+        vertex: { module, entryPoint: 'vs', buffers },
+        fragment: {
+          module,
+          entryPoint: 'fs',
+          targets: [{ format: F.color }, { format: F.gbuf, writeMask: 0 }],
+        },
+        // 外壳法：只画背面，沿平滑法线外扩
+        primitive: { topology: 'triangle-list', cullMode: 'front', frontFace: 'ccw' },
+        // 不能加斜率偏移：贴着轮廓的背面几乎和视线平行，斜率偏移会把线推到地面后面去
+        depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: 'less' },
+        multisample,
+      };
+    } else if (pass === 'silhouette' || pass === 'ghost') {
+      desc = {
+        label: key,
+        layout,
+        vertex: { module, entryPoint: 'vs', buffers },
+        fragment: {
+          module,
+          entryPoint: 'fs',
+          targets: [{ format: F.color }, { format: F.gbuf, writeMask: 0 }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: doubleSided ? 'none' : 'back', frontFace: 'ccw' },
+        // 剪影：只在比已经画好的场景更靠后的地方出；残影：照常被前面的东西挡住。都不写深度
+        depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: false, depthCompare: pass === 'silhouette' ? 'greater' : 'less' },
+        multisample,
+      };
+    } else {
+      desc = {
+        label: key,
+        layout,
+        vertex: { module, entryPoint: 'vs', buffers },
+        fragment: {
+          module,
+          entryPoint: 'fs',
+          targets: [{ format: F.color }, writeGbuf ? { format: F.gbuf } : { format: F.gbuf, writeMask: 0 }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: doubleSided ? 'none' : 'back', frontFace: 'ccw' },
+        depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: 'less' },
+        multisample,
+      };
+    }
+    this.buildPipeline(key, desc, (p) => (entry.pipeline = p));
+    return entry;
+  }
+
+  buildPipeline(key: string, desc: GPURenderPipelineDescriptor, done: (p: GPURenderPipeline) => void): void {
+    this.warm.notePipeline(key);
+    this.stats.pendingPipelines++;
+    const settle = (): void => void this.stats.pendingPipelines--;
+    this.device.pushErrorScope('validation');
+    const created = this.device.createRenderPipelineAsync(desc).then(
+      (p) => {
+        settle();
+        done(p);
+      },
+      (e: unknown) => {
+        settle();
+        this.reportError(`管线 ${key} 创建失败：${e instanceof Error ? e.message : String(e)}`);
+      },
+    );
+    const scope = this.device.popErrorScope().then((e) => {
+      if (e) this.reportError(`管线 ${key} 验证错误：${e.message}`);
+    });
+    this.pending.push(created, scope);
+  }
+
+  async createFixedPipelines(): Promise<void> {
+    const L = this.layouts;
+    const F = this.formats;
+    const postLayout = this.device.createPipelineLayout({ label: 'post', bindGroupLayouts: [L.frameMain, L.post] });
+    const fxLayout = this.device.createPipelineLayout({ label: 'fx', bindGroupLayouts: [L.frameMain, L.fx, L.fxTex] });
+    const composite = this.shaderModule('composite', COMPOSITE_SHADER);
+    const finalLayout = this.device.createPipelineLayout({ label: 'final', bindGroupLayouts: [L.frameMain, L.post, L.distort] });
+    const final = this.shaderModule('final', FINAL_SHADER);
+    const distort = this.shaderModule('distort', DISTORT_SHADER);
+    const ribbon = this.shaderModule('ribbon', RIBBON_SHADER);
+    const particle = this.shaderModule('particle', PARTICLE_SHADER);
+    // 预乘 alpha：a = 0 时就是纯加色，一条管线同时管半透明和加色
+    const blend: GPUBlendState = {
+      color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+    };
+    this.buildPipeline(
+      'composite',
+      {
+        label: 'composite',
+        layout: postLayout,
+        vertex: { module: composite, entryPoint: 'vs' },
+        fragment: { module: composite, entryPoint: 'fs', targets: [{ format: F.composite }] },
+      },
+      (p) => (this.compositePipeline = p),
+    );
+    this.buildPipeline(
+      'final',
+      {
+        label: 'final',
+        layout: finalLayout,
+        vertex: { module: final, entryPoint: 'vs' },
+        fragment: { module: final, entryPoint: 'fs', targets: [{ format: this.gpu.format }] },
+      },
+      (p) => (this.finalPipeline = p),
+    );
+    this.buildPipeline(
+      'ribbon',
+      {
+        label: 'ribbon',
+        layout: fxLayout,
+        vertex: {
+          module: ribbon,
+          entryPoint: 'vs',
+          buffers: [
+            {
+              arrayStride: RIBBON_VERTEX_FLOATS * 4,
+              attributes: [
+                { shaderLocation: 0, offset: 0, format: 'float32x3' },
+                { shaderLocation: 1, offset: 12, format: 'float32x2' },
+                { shaderLocation: 2, offset: 20, format: 'float32x4' },
+                { shaderLocation: 3, offset: 36, format: 'float32x4' },
+                { shaderLocation: 4, offset: 52, format: 'float32x4' },
+              ],
+            },
+          ],
+        },
+        fragment: { module: ribbon, entryPoint: 'fs', targets: [{ format: F.composite, blend }] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+      },
+      (p) => (this.ribbonPipeline = p),
+    );
+    this.buildPipeline(
+      'particle',
+      {
+        label: 'particle',
+        layout: fxLayout,
+        vertex: {
+          module: particle,
+          entryPoint: 'vs',
+          buffers: [
+            {
+              arrayStride: PARTICLE_INSTANCE_FLOATS * 4,
+              stepMode: 'instance',
+              attributes: [
+                { shaderLocation: 0, offset: 0, format: 'float32x4' },
+                { shaderLocation: 1, offset: 16, format: 'float32x4' },
+                { shaderLocation: 2, offset: 32, format: 'float32x4' },
+                { shaderLocation: 3, offset: 48, format: 'float32x4' },
+                { shaderLocation: 4, offset: 64, format: 'float32x4' },
+                { shaderLocation: 5, offset: 80, format: 'float32x4' },
+              ],
+            },
+          ],
+        },
+        fragment: { module: particle, entryPoint: 'fs', targets: [{ format: F.composite, blend }] },
+        primitive: { topology: 'triangle-strip', cullMode: 'none' },
+      },
+      (p) => (this.particlePipeline = p),
+    );
+    // 屏幕扭曲：扭曲精灵加色画进偏移缓冲（两个通道）
+    this.buildPipeline(
+      'distort',
+      {
+        label: 'distort',
+        layout: this.device.createPipelineLayout({ label: 'distort', bindGroupLayouts: [L.frameMain] }),
+        vertex: {
+          module: distort,
+          entryPoint: 'vs',
+          buffers: [
+            {
+              arrayStride: DISTORT_INSTANCE_FLOATS * 4,
+              stepMode: 'instance',
+              attributes: [
+                { shaderLocation: 0, offset: 0, format: 'float32x4' },
+                { shaderLocation: 1, offset: 16, format: 'float32x4' },
+                { shaderLocation: 2, offset: 32, format: 'float32x4' },
+              ],
+            },
+          ],
+        },
+        fragment: {
+          module: distort,
+          entryPoint: 'fs',
+          targets: [{ format: DISTORT_FORMAT, blend: { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'one', dstFactor: 'one' } } }],
+        },
+        primitive: { topology: 'triangle-strip', cullMode: 'none' },
+      },
+      (p) => (this.distortPipeline = p),
+    );
+
+    // 每实例一行 vec4 的四边形（地面标记、伤害数字、血条共用这种顶点布局）
+    const quadInstances = (floats: number): GPUVertexBufferLayout => ({
+      arrayStride: floats * 4,
+      stepMode: 'instance',
+      attributes: Array.from({ length: floats / 4 }, (_, i) => ({
+        shaderLocation: i,
+        offset: i * 16,
+        format: 'float32x4' as const,
+      })),
+    });
+    const mark = this.shaderModule('mark', MARK_SHADER);
+    this.buildPipeline(
+      'mark',
+      {
+        label: 'mark',
+        layout: this.device.createPipelineLayout({ label: 'mark', bindGroupLayouts: [L.frameMain, L.terrain, L.fxTex] }),
+        vertex: { module: mark, entryPoint: 'vs', buffers: [quadInstances(MARK_INSTANCE_FLOATS)] },
+        fragment: {
+          module: mark,
+          entryPoint: 'fs',
+          targets: [{ format: F.color, blend }, { format: F.gbuf, writeMask: 0 }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        // 做深度测试、不写深度：角色和摆件挡住标记，标记不挡任何东西
+        depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: false, depthCompare: 'less' },
+        multisample: { count: F.samples },
+      },
+      (p) => (this.markPipeline = p),
+    );
+    const overlayLayout = this.device.createPipelineLayout({ label: 'overlay', bindGroupLayouts: [L.frameMain, L.overlay] });
+    const text = this.shaderModule('float-text', TEXT_SHADER);
+    this.buildPipeline(
+      'float-text',
+      {
+        label: 'float-text',
+        layout: overlayLayout,
+        vertex: { module: text, entryPoint: 'vs', buffers: [quadInstances(TEXT_INSTANCE_FLOATS)] },
+        fragment: { module: text, entryPoint: 'fs', targets: [{ format: this.gpu.format, blend }] },
+        primitive: { topology: 'triangle-strip', cullMode: 'none' },
+      },
+      (p) => (this.textPipeline = p),
+    );
+    const bar = this.shaderModule('bar', BAR_SHADER);
+    this.buildPipeline(
+      'bar',
+      {
+        label: 'bar',
+        layout: overlayLayout,
+        vertex: { module: bar, entryPoint: 'vs', buffers: [quadInstances(BAR_INSTANCE_FLOATS)] },
+        fragment: { module: bar, entryPoint: 'fs', targets: [{ format: this.gpu.format, blend }] },
+        primitive: { topology: 'triangle-strip', cullMode: 'none' },
+      },
+      (p) => (this.barPipeline = p),
+    );
+    const label = this.shaderModule('label', LABEL_SHADER);
+    this.buildPipeline(
+      'label',
+      {
+        label: 'label',
+        layout: overlayLayout,
+        vertex: { module: label, entryPoint: 'vs', buffers: [quadInstances(LABEL_INSTANCE_FLOATS)] },
+        fragment: { module: label, entryPoint: 'fs', targets: [{ format: this.gpu.format, blend }] },
+        primitive: { topology: 'triangle-strip', cullMode: 'none' },
+      },
+      (p) => (this.labelPipeline = p),
+    );
+    const shape = this.shaderModule('shape', SHAPE_SHADER);
+    this.buildPipeline(
+      'shape',
+      {
+        label: 'shape',
+        layout: overlayLayout,
+        vertex: { module: shape, entryPoint: 'vs', buffers: [quadInstances(SHAPE_INSTANCE_FLOATS)] },
+        fragment: { module: shape, entryPoint: 'fs', targets: [{ format: this.gpu.format, blend }] },
+        primitive: { topology: 'triangle-strip', cullMode: 'none' },
+      },
+      (p) => (this.shapePipeline = p),
+    );
+    const uiModule = this.shaderModule('ui', UI_SHADER);
+    this.buildPipeline(
+      'ui',
+      {
+        label: 'ui',
+        layout: this.device.createPipelineLayout({ label: 'ui', bindGroupLayouts: [L.ui] }),
+        vertex: { module: uiModule, entryPoint: 'vs', buffers: [quadInstances(UI_INSTANCE_FLOATS)] },
+        fragment: { module: uiModule, entryPoint: 'fs', targets: [{ format: this.gpu.format, blend }] },
+        primitive: { topology: 'triangle-strip', cullMode: 'none' },
+      },
+      (p) => (this.uiPipeline = p),
+    );
+    const bloomLayout =this.device.createPipelineLayout({ label: 'bloom', bindGroupLayouts: [L.bloom] });
+    const bloom = this.shaderModule('bloom', BLOOM_SHADER);
+    const bloomPipeline = (key: string, entryPoint: string, additive: boolean, done: (p: GPURenderPipeline) => void): void => {
+      const target: GPUColorTargetState = additive
+        ? {
+            format: F.composite,
+            blend: { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'one', dstFactor: 'one' } },
+          }
+        : { format: F.composite };
+      this.buildPipeline(
+        key,
+        {
+          label: key,
+          layout: bloomLayout,
+          vertex: { module: bloom, entryPoint: 'vs' },
+          fragment: { module: bloom, entryPoint, targets: [target] },
+        },
+        done,
+      );
+    };
+    bloomPipeline('bloom-prefilter', 'fsPrefilter', false, (p) => (this.bloomPrefilterPipeline = p));
+    bloomPipeline('bloom-down', 'fsDown', false, (p) => (this.bloomDownPipeline = p));
+    bloomPipeline('bloom-up', 'fsUp', true, (p) => (this.bloomUpPipeline = p));
+    await this.ready();
+  }
+
+  /** 等所有在编译的管线就绪（Renderer.ready 调它） */
+  async ready(): Promise<void> {
+    while (this.pending.length > 0) {
+      const p = this.pending;
+      this.pending = [];
+      await Promise.all(p);
+    }
+  }
+}

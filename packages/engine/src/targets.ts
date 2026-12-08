@@ -1,0 +1,138 @@
+// 渲染目标：主遍的 MSAA 颜色 / G 缓冲 / 深度，解析后的 HDR 颜色和 G 缓冲，合成结果，泛光的各级，连同读它们的绑定组。
+// 渲染分辨率变了整套重建（Renderer.syncSize）。
+import type { Layouts } from './pipelines';
+import { DEPTH_FORMAT, DISTORT_FORMAT } from './settings';
+import type { TargetFormats } from './settings';
+
+/** 泛光最多缩小几级（每级边长减半） */
+const BLOOM_LEVELS = 5;
+
+export interface Targets {
+  width: number;
+  height: number;
+  /** 主遍画在哪：4 采样时是三张多重采样的目标（画完解析到 hdr / gbuf）；1 采样时 msaaColor / msaaGbuf 就是 hdr / gbuf 本身 */
+  msaaColor: GPUTextureView;
+  msaaGbuf: GPUTextureView;
+  msaaDepth: GPUTextureView;
+  hdr: GPUTextureView;
+  gbuf: GPUTextureView;
+  composite: GPUTextureView;
+  textures: GPUTexture[];
+  compositeGroup: GPUBindGroup;
+  finalGroup: GPUBindGroup;
+  fxGroup: GPUBindGroup;
+  /** 屏幕扭曲的偏移缓冲（半分辨率、两个通道）和最终遍读它的绑定组 */
+  distort: GPUTextureView;
+  distortGroup: GPUBindGroup;
+  /** 泛光的各级：第 0 级是半分辨率，往后每级减半 */
+  bloom: GPUTextureView[];
+  /** 取亮部：合成结果 → 第 0 级 */
+  bloomPrefilterGroup: GPUBindGroup;
+  /** bloomSources[i]：以第 i 级为输入的绑定组（缩小到 i + 1 级、放大到 i − 1 级时用） */
+  bloomSources: GPUBindGroup[];
+}
+
+/** 按 w × h 建一整套渲染目标。旧的那一套由调用方先销毁（Targets.textures） */
+export function createTargets(
+  device: GPUDevice,
+  layouts: Layouts,
+  linearSampler: GPUSampler,
+  postBuffer: GPUBuffer,
+  bloomBuffer: GPUBuffer,
+  w: number,
+  h: number,
+  formats: TargetFormats,
+): Targets {
+  const make = (label: string, format: GPUTextureFormat, sampleCount: number): GPUTexture =>
+    device.createTexture({
+      label,
+      size: [w, h],
+      format,
+      sampleCount,
+      usage:
+        sampleCount > 1
+          ? GPUTextureUsage.RENDER_ATTACHMENT
+          : GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+  const multi = formats.samples > 1;
+  const hdr = make('hdr', formats.color, 1);
+  const gbuf = make('gbuf', formats.gbuf, 1);
+  // 1 采样：主遍直接画在 hdr / gbuf 上，不另建多重采样的那两张
+  const msaaColor = multi ? make('msaa-color', formats.color, formats.samples) : null;
+  const msaaGbuf = multi ? make('msaa-gbuf', formats.gbuf, formats.samples) : null;
+  const msaaDepth = make(multi ? 'msaa-depth' : 'depth', DEPTH_FORMAT, formats.samples);
+  const composite = make('composite', formats.composite, 1);
+  const distort = device.createTexture({
+    label: 'distort',
+    size: [Math.max(1, w >> 1), Math.max(1, h >> 1)],
+    format: DISTORT_FORMAT,
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+  });
+  const distortView = distort.createView();
+  const hdrView = hdr.createView();
+  const gbufView = gbuf.createView();
+  const compositeView = composite.createView();
+  const postGroup = (label: string, color: GPUTextureView, second: GPUTextureView): GPUBindGroup =>
+    device.createBindGroup({
+      label,
+      layout: layouts.post,
+      entries: [
+        { binding: 0, resource: color },
+        { binding: 1, resource: second },
+        { binding: 2, resource: linearSampler },
+        { binding: 3, resource: { buffer: postBuffer } },
+      ],
+    });
+  // 泛光的各级：半分辨率起，每级减半；太小的级不要
+  const bloomTextures: GPUTexture[] = [];
+  const bloomViews: GPUTextureView[] = [];
+  let bw = w;
+  let bh = h;
+  for (let i = 0; i < BLOOM_LEVELS; i++) {
+    bw = Math.max(1, bw >> 1);
+    bh = Math.max(1, bh >> 1);
+    if (i > 0 && Math.min(bw, bh) < 4) break;
+    const t = device.createTexture({
+      label: `bloom-${i}`,
+      size: [bw, bh],
+      format: formats.composite,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    bloomTextures.push(t);
+    bloomViews.push(t.createView());
+  }
+  const bloomGroup = (label: string, view: GPUTextureView): GPUBindGroup =>
+    device.createBindGroup({
+      label,
+      layout: layouts.bloom,
+      entries: [
+        { binding: 0, resource: view },
+        { binding: 1, resource: linearSampler },
+        { binding: 2, resource: { buffer: bloomBuffer } },
+      ],
+    });
+  return {
+    width: w,
+    height: h,
+    msaaColor: msaaColor !== null ? msaaColor.createView() : hdrView,
+    msaaGbuf: msaaGbuf !== null ? msaaGbuf.createView() : gbufView,
+    msaaDepth: msaaDepth.createView(),
+    hdr: hdrView,
+    gbuf: gbufView,
+    composite: compositeView,
+    textures: [...(msaaColor !== null ? [msaaColor] : []), ...(msaaGbuf !== null ? [msaaGbuf] : []), msaaDepth, hdr, gbuf, composite, distort, ...bloomTextures],
+    compositeGroup: postGroup('composite', hdrView, gbufView),
+    // 最终遍的第二张贴图是泛光的第 0 级（没开泛光时它是全黑的，强度也是 0）
+    finalGroup: postGroup('final', compositeView, bloomViews[0]!),
+    fxGroup: device.createBindGroup({
+      label: 'fx',
+      layout: layouts.fx,
+      entries: [{ binding: 0, resource: gbufView }],
+    }),
+    distort: distortView,
+    distortGroup: device.createBindGroup({ label: 'distort', layout: layouts.distort, entries: [{ binding: 0, resource: distortView }] }),
+    bloom: bloomViews,
+    bloomPrefilterGroup: bloomGroup('bloom-prefilter', compositeView),
+    bloomSources: bloomViews.map((v, i) => bloomGroup(`bloom-${i}`, v)),
+  };
+}

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>dreamengine · 陈列页</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #14181c; color: #e8ecef; font-family: system-ui, sans-serif; overflow: hidden; }
+      canvas#view { display: block; width: 100vw; height: 100vh; }
+      #msg { position: fixed; left: 8px; bottom: 8px; font-size: 13px; white-space: pre-wrap; background: rgba(0, 0, 0, 0.55); padding: 4px 10px; border-radius: 4px; }
+      #msg:empty { display: none; }
+      #index { position: fixed; inset: 0; padding: 32px 44px; overflow: auto; }
+      #index a { color: #ffd166; text-decoration: none; display: block; margin: 6px 0; font-size: 17px; }
+      body.bare #msg { display: none; }
+    </style>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <div id="index" hidden></div>
+    <div id="msg"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
