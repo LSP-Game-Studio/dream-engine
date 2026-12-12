@@ -14,11 +14,12 @@ AI 代理没法在编辑器里拖东西，也没法瞄一眼视口。它能做�
 |---|---|
 | 一切都是文本 | 没有编辑器、没有场景文件、没有属性面板。一个游戏就是 TypeScript 加数据。模型只有一种写清楚了的容器 `.wxm`：一段 JSON 头加二进制缓冲（[`packages/format/src/container.ts`](packages/format/src/container.ts)）。 |
 | 改了立刻生效 | 各个包直接导出 `src/*.ts`，不构建、不发包。游戏把这个仓库当 git 子模块挂进来，改 `engine/` 下的文件马上就用上。 |
-| 很快知道对不对 | `pnpm check` 跑类型检查和六百多条单元测试，几秒钟。`@dream/ui`、`@dream/anim`、`@dream/procgen` 不碰 DOM 也不碰显卡，所以布局、命中、手势、动画、几何都在 Node 里测。 |
+| 很快知道对不对 | `pnpm check` 跑类型检查和近八百条单元测试，几秒钟。`@dream/ui`、`@dream/anim`、`@dream/procgen` 不碰 DOM 也不碰显卡，所以布局、命中、手势、动画、几何都在 Node 里测。 |
 | 眼睛 | [`tools/shot`](tools/shot/shot.mjs) 起游戏的开发服务器，用无头 Chrome 打开，等 `window.__ready`，存一张 PNG，并打印一段 JSON：`ready`、`error` 和控制台的每一条消息。着色器编不过会出现在 `error` 里。然后代理打开那张 PNG 自己看。 |
 | 能对比的画面 | 渲染吃的是显式传进去的时间。陈列页认 `t=<秒>`（冻结在那一刻）和 `bare=1`（隐藏浮层），同一个状态拍两次是同一张图。[`tools/shot/sheet.mjs`](tools/shot/sheet.mjs) 让游戏按逻辑帧一步步走，把几帧拼成一张分镜。 |
 | 没有动画师也有动作 | 动作是用一套"姿势描述语言"写出来的代码（[`packages/anim/src/author.ts`](packages/anim/src/author.ts)）：一个个读得懂的关键姿势，手臂和腿走 IK，带关节活动范围的检查。通用动作库（走跑、拳、剑、棍、重兵器、弓盾、持枪、受击和倒地）在 [`packages/anim/src/moves`](packages/anim/src/moves)。 |
 | 没有美术也有角色 | `buildMannequin` 只靠代码就照标准骨架搭出一个蒙好皮的人台。程序化反馈（走法、受击、出生、死亡、前摇）不用任何片段就能让几百个身体动起来。 |
+| 能验收的第二种语言 | 文字按源语言的原句查译文（[`@dream/i18n`](packages/i18n/src/index.ts)），原来那种语言的版本不变。[`tools/i18n`](tools/i18n) 收集要翻的句子、检查词条表，再用另一种语言打开页面，列出还画在屏幕上的每一句源语言文字。 |
 | 能查询的界面 | 界面是一棵数据树，由显卡画。`ui.find(id)` 返回一个节点的位置、大小、是否可见、上面的字，测试或脚本不开浏览器就能问"按钮在不在屏幕上、写的是什么"。 |
 | 能检查的资产 | 资产工具用自己的软件光栅器画接触表（静止姿势三面、骨架、片段抽帧、各级细节），校验文件，并把统计按 JSON 打出来。 |
 | 数字，而不是感觉 | `renderer.stats` 每帧给出 CPU 和显卡的毫秒数、绘制次数、实例数、三角形数。 |
@@ -37,12 +38,14 @@ AI 代理没法在编辑器里拖东西，也没法瞄一眼视口。它能做�
 | 包 | 内容 | 约束 |
 |---|---|---|
 | `@dream/format` | 网格、骨架、动画、材质的数据格式和 `.wxm` 容器 | 与渲染器无关 |
-| `@dream/engine` | WebGPU 渲染器。两条着色的路（卡通和物理），另有阴影、水面、粒子和拖尾、图片精灵（2D / 2.5D 的游戏）、地面标记、飘字、血条、界面层、后处理、BC7 / ASTC 贴图压缩 | 不知道游戏规则 |
+| `@dream/engine` | WebGPU 渲染器。两条着色的路（卡通和物理），另有阴影、水面、粒子和拖尾、图片精灵（2D / 2.5D 的游戏）、地面标记、飘字、血条、界面层、后处理、BC7 / ASTC 贴图压缩、在设备上转码的 KTX2 贴图 | 不知道游戏规则 |
 | `@dream/anim` | 标准人形骨架、片段采样与混合、IK、弹簧链、姿势描述语言、重定向（Mixamo、Unreal、SMPL-H、SOMA）、播放器、程序化反馈、人群共享的姿势库、通用动作 | 不依赖 DOM / GPU |
 | `@dream/ui` | 界面树、布局、命中测试、手势，产出绘制清单 | 不依赖 DOM / GPU |
 | `@dream/procgen` | 程序化几何的工具箱、人台、网格校验 | 只产出 `format` 数据 |
+| `@dream/i18n` | 按源语言的原句查译文，带 `{变量}` 和按数量选词；按地址参数、上次的选择、浏览器偏好定语言；给玩家切换语言用的两个小函数 | 不依赖 DOM / GPU |
 | `tools/shot` | 截图自检和分镜 | 输出写在宿主仓库的 `tools/shot/out/` |
-| `tools/assets` | 资产管线：GLB → `.wxm`、生成角色的减面与重绑、细节层级、头像、动作导入、接触表（[说明](tools/assets/README.md)） | 只在 Node 里跑 |
+| `tools/assets` | 资产管线：GLB → `.wxm`、生成角色的减面与重绑、细节层级、KTX2 贴图、头像、动作导入、接触表（[说明](tools/assets/README.md)） | 只在 Node 里跑 |
+| `tools/i18n` | `extract` 收集要翻的句子，`check` 报没处理的句子、没翻的词条、丢了的变量，`probe` 用某种语言打开页面、列出画布和 DOM 里没翻的文字 | 在宿主仓库的根上跑 |
 | `tools/buildinfo` | 构建版本号：轮次 + 提交拼成一个版本号；一个 Vite 插件（注入 `__BUILD__`、写 `build.json`）和一个点了能复制的角标 | 纯 JS，没有依赖 |
 | `tools/comfy` | ComfyUI 的驱动：HTTP 客户端、模型注册表（显存档位、许可栏）、`doctor` 自检、文生图 / 图像编辑 / 去背 / 音效 / 配乐，每个产物一份生成记录（[它的 README](tools/comfy/README.md)，英文） | 纯 JS，没有依赖；在工作区外也能跑 |
 | `apps/gallery` | 测试页：`pbr`、`crowd`、`feedback`、`model`、`texcodec`、`ui`、`sprites` | |
@@ -113,6 +116,32 @@ gun.setMatrix(模型矩阵 × player.socket('weapon_r'));                   // �
 
 这些驱动里通用的那一部分现在在这个仓库的 [`tools/comfy`](tools/comfy/README.md)：HTTP 客户端、带显存档位和许可栏的模型注册表、环境自检（`doctor`），以及文生图、图像编辑、去背、音效、配乐五种能力，每个产物旁边写一份生成记录。图生 3D、绑骨、动作和视频还在各个游戏的仓库里。
 
+## 多语言
+
+游戏用一种语言写，翻译时不动源码里的原文：
+
+```ts
+import { pickLanguage, setLanguage, t } from '@dream/i18n';
+import en from '../../../locales/en.json';
+
+const lang = pickLanguage({ search: location.search, stored: localStorage.getItem('lsp-lang'), preferred: navigator.languages, supported: ['zh', 'en'], fallback: 'en' });
+setLanguage(lang, { en });
+label.text = t('攻击力 +{n}', { n: 3 });   // 源语言：原样返回；别的语言：词条表里的译文
+```
+
+- 键就是原句本身。没包 `t()` 的句子只是没翻译，不会坏；源语言的版本画出来和原来逐像素一样。
+- 验收靠三个命令：`extract.mjs` 把句子收进 `locales/<语言>.json`；`check.mjs` 在有没处理的句子、空着的译文、丢了的 `{变量}` 时失败；`probe.mjs` 用目标语言打开页面，报出还画在画布上或留在 DOM 里的源语言文字。代理靠最后这一个知道"翻完了"。
+- `languageName` 和 `languageUrl` 是给玩家切换语言用的：按钮上写另一种语言自己的名字，按下去存下选择、换掉地址里的 `?lang=` 重新载入。
+- 下面的游戏里有八个的英文版走的是这一套，最大的一个 1750 句。规矩写在 [`AGENTS.md`](AGENTS.md) 的 "Languages" 一节。
+
+## 手机上的贴图：KTX2
+
+模型的贴图可以不用 WebP、改成 KTX2：资产工具的 `convert`、`prop`、`char-rig` 加 `--ktx2`，已有的模型用 `ktx2 <文件>`。引擎在设备上把它转码成显卡的块格式（手机 ASTC，桌面 BC7），几毫秒一张，下载之后不用再解码、再压缩一遍。
+
+在 Pixel 9a 上量过一个游戏场景：贴图上传的量从 214.8 MB（WebP，不压缩）或 73.5 MB（在设备上压缩，7.2 秒出第一帧）降到 51.9 MB，3.7 秒出第一帧；模型文件大了约三分之一（14.6 → 19.8 MB）。
+
+块的大小按画风选：近看的写实贴图用 6 × 6（缺省），俯视镜头下的平涂卡通角色用 8 × 8。依据的数字在 [`tools/assets/README.md`](tools/assets/README.md)。
+
 ## 上手
 
 需要：Node 22 以上、pnpm 10、支持 WebGPU 的 Chrome 或 Edge。
@@ -156,7 +185,7 @@ q.rendered(r);                                                  // render 之后
 
 ## 用它做的游戏
 
-都是纯网页，要支持 WebGPU 的浏览器（桌面版 Chrome / Edge；有几个也能在手机上玩）。大陆地址和全球地址是同一个游戏的两条线路。
+都是纯网页，要支持 WebGPU 的浏览器（桌面版 Chrome / Edge；有几个也能在手机上玩）。除武侠梦外都有中文和英文两种语言：跟随浏览器的语言，游戏里也能切换。大陆地址和全球地址是同一个游戏的两条线路。
 
 **动作**
 
