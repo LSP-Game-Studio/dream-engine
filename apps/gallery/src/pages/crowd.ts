@@ -5,7 +5,11 @@
 //            rigid  不蒙皮：刚体网格，只靠实例矩阵上下颠（下限）
 //            half   同 each，但离场地中心超过 far=（米，缺省 10）的人隔帧才更新动画
 //       body=figure（缺省，测试小人，7 个关节）| mannequin（标准人形骨架的人台，45 个关节）| swordsman（.cache/models/swordsman.wxm，45 个关节）
-//       shadow=0|1（缺省 1）  outline=0|1（缺省 1）  t=秒（冻结，截图用）  arena=场地半宽（米，缺省 20）
+//       shadow=0|1（缺省 1）  shadowRes=阴影图边长  outline=0|1|hull|edge|mixed（缺省 1 = 渲染器的缺省）
+//       lights=N 撒 N 盏点光（最多 16）  lightgrid=0 不分格（对照）
+//       samples= compact= ratio= compress=（各页共用，见 main.ts 的 rendererOptions）
+//       q=auto|low|mid|high 画质档（不给 = 不用，和原来一样；另认 sr= rt= dr=，见 main.ts 的 pageQuality）：状态行写档和此刻的 3D 像素比
+//        t=秒（冻结，截图用）  arena=场地半宽（米，缺省 20）
 // 读数挂在 window.__crowd：reset() 清零重新攒，summary() 给各项的平均 / p50 / p99（毫秒）、每帧上传的字节、绘制次数、三角形。
 // CPU 的分项：sample 采样片段 · palette 世界矩阵 + 蒙皮矩阵 · feed 写进渲染器的副本（setPalette、setMatrix）·
 //             upload render 里的 writeBuffer · render 其余的 render（剔除、编命令、提交）· other 走位
@@ -18,6 +22,7 @@ import { run as runClip } from '@dream/anim/moves/locomotion';
 import { buildMannequin } from '@dream/procgen/mannequin';
 import { decodeModel } from '@dream/format';
 import type { ClipData, MeshData, SkeletonData } from '@dream/format';
+import { pageQuality, rendererOptions } from '../main';
 import type { PageContext } from '../main';
 
 export const title = '引擎 · 人群压测';
@@ -163,15 +168,32 @@ export async function run(ctx: PageContext): Promise<void> {
   const bodyKind = params.get('body') ?? 'figure';
   const frozen = params.get('t');
 
+  const quality = pageQuality(params);
   const gpu = await createGpuContext(ctx.canvas);
   const r = await Renderer.create(gpu, {
+    ...rendererOptions(ctx.params),
+    ...quality?.options,
     onError: (m) => {
       window.__error = m;
       ctx.setMessage(m);
     },
   });
+  window.__stats = () => r.stats;
   r.shadow.enabled = params.get('shadow') !== '0';
-  if (params.get('outline') === '0') r.outline.mode = 'none';
+  const outline = params.get('outline');
+  if (outline === '0') r.outline.mode = 'none';
+  else if (outline === 'hull' || outline === 'edge' || outline === 'mixed') r.outline.mode = outline;
+  const shadowRes = Number(params.get('shadowRes') ?? '');
+  if (shadowRes > 0) r.shadow.resolution = shadowRes;
+  // 点光：lights=N 在场地里撒 N 盏（位置和半径按序号定，每次一样）；lightgrid=0 不分格（每个像素算全部的灯，对照用）
+  const lightCount = Math.max(0, Math.min(r.lights.max, Number(params.get('lights') ?? 0)));
+  for (let i = 0; i < lightCount; i++) {
+    const a = i * 2.399963;
+    const d = arena * 0.75 * Math.sqrt((i + 0.5) / lightCount);
+    const hue = [[1, 0.62, 0.3], [0.45, 0.7, 1], [1, 0.4, 0.5], [0.6, 1, 0.55]][i % 4] as [number, number, number];
+    r.lights.add({ position: [Math.cos(a) * d, 1.4, Math.sin(a) * d], color: hue, intensity: 1.6, radius: 4 + (i % 3) * 1.5 });
+  }
+  if (params.get('lightgrid') === '0') r.lights.grid = false;
   r.addGroundPlane({ size: arena * 4 });
   const cam = r.camera;
   cam.pitch = (60 * Math.PI) / 180;
@@ -317,6 +339,7 @@ export async function run(ctx: PageContext): Promise<void> {
   window.__crowd = { config, reset, summary };
 
   let lastNow = 0;
+  let frameMs: number | undefined;
   const step = (time: number, dt: number, frame: number): void => {
     const t0 = performance.now();
     // 走位：朝目标点走，到了换一个
@@ -374,9 +397,14 @@ export async function run(ctx: PageContext): Promise<void> {
     const t4 = performance.now();
     uploadMs = 0;
     bytes.clear();
+    quality?.frame(r, ctx.canvas.clientWidth, ctx.canvas.clientHeight, frameMs);
     r.render(time);
+    quality?.rendered(r);
     const t5 = performance.now();
-    if (frozen !== null) return;
+    if (frozen !== null) {
+      if (quality !== null) ctx.setMessage(`画质 ${quality.label()}`);
+      return;
+    }
     frames++;
     cols.other.push(t1 - t0);
     cols.sample.push(t2 - t1);
@@ -404,7 +432,8 @@ export async function run(ctx: PageContext): Promise<void> {
       ctx.setMessage(
         `${bodyKind} × ${n} · ${mode}${bank ? ` k=${bank.count}` : ''} · ${J} 关节 · 绘制 ${draws}（阴影 ${shadowDraws}）· ${(tris / 1e6).toFixed(2)} M 三角形\n` +
           `CPU 毫秒：采样 ${last('sample')} · 矩阵 ${last('palette')} · 写副本 ${last('feed')} · 上传 ${last('upload')}（关节 ${jb.toFixed(0)} KB）· render ${last('render')} · 走位 ${last('other')} · 合计 ${last('total')}\n` +
-          `帧间隔 ${last('interval')} ms · 显卡 ${g.length ? (g.reduce((a, b) => a + b, 0) / g.length).toFixed(2) : '—'} ms`,
+          `帧间隔 ${last('interval')} ms · 显卡 ${g.length ? (g.reduce((a, b) => a + b, 0) / g.length).toFixed(2) : '—'} ms` +
+          (quality !== null ? `\n画质 ${quality.label()}` : ''),
       );
     }
   };
@@ -421,6 +450,7 @@ export async function run(ctx: PageContext): Promise<void> {
   const loop = createFrameLoop((clock) => {
     const now = performance.now();
     if (lastNow > 0) cols.interval.push(now - lastNow);
+    frameMs = lastNow > 0 ? now - lastNow : undefined;
     lastNow = now;
     step(clock.time, clock.dt, clock.frame);
     if (clock.frame === 3) window.__ready = true;

@@ -102,6 +102,8 @@ export type { WorldBarOptions } from './bars';
 // 2026-11 手机性能：贴图标签（头顶那一层交给显卡画：2D 画布画进图集，最终遍一次实例化画完）
 export { LabelLayer, LabelSprite, LabelSystem } from './labels';
 export type { LabelDraw, LabelPainter } from './labels';
+export { SPRITE_MAX, SpriteImage, SpriteLayer, SpriteSystem } from './sprites';
+export type { SpriteDraw, SpriteInstance, SpriteLayerOptions, SpritePainter, SpriteSource } from './sprites';
 // 界面层（docs/架构.md §8.1）：@dream/ui 的绘制清单在最终遍一次画完。
 //   r.ui.setSprites({ width, height, image })   // 图标图集
 //   每帧 r.ui.submit(ui.draw()); r.render(t);    // 清单 version 没变就不重传实例
@@ -115,6 +117,46 @@ export type { EllipseShape, LineShape, ShapeColor } from './shapes';
 export { PointLight, PointLightSystem } from './lights';
 export type { PointLightOptions } from './lights';
 export { MAX_POINT_LIGHTS } from './shaders';
+
+// 手机画质档和动态分辨率（纯逻辑；桌面自动选到 high 时什么都不动）：
+//   const q = createQuality(window, new URLSearchParams(location.search));
+//   const r = await Renderer.create(gpu, { ...q.options, onError });
+//   每帧 render 之前 q.frame(r, cssWidth, cssHeight, frameMs)；之后（可选）q.rendered(r)
+export {
+  MIN_DYNAMIC_RATIO,
+  MIN_SCENE_RATIO,
+  PHONE_SHORT_SIDE,
+  PROFILES,
+  applyQuality,
+  createQuality,
+  detectDevice,
+  deviceClass,
+  isInert,
+  pickQuality,
+  qualityBase,
+  qualityOverrides,
+  rendererOptionsFor,
+  sceneRatio,
+} from './quality';
+export type {
+  ApplyQualityOptions,
+  CreateQualityOptions,
+  DeviceClass,
+  DeviceInfo,
+  QualityController,
+  QualityLevel,
+  QualityLook,
+  QualityOverrides,
+  QualityPost,
+  QualityProfile,
+  QualityRenderer,
+  QualityRendererOptions,
+  QualityTarget,
+  QualityTweak,
+  WindowLike,
+} from './quality';
+export { GOVERNOR, ResolutionGovernor, createGovernor } from './governor';
+export type { GovernorConfig, GovernorState } from './governor';
 
 export { createClock, createFrameLoop } from './loop';
 export type { FrameClock, FrameLoop, FrameLoopOptions, FrameTimings } from './loop';

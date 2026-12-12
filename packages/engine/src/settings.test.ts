@@ -55,10 +55,17 @@ describe('meshShader 的 coverage', () => {
     for (const pass of passes) {
       for (const kind of ['toon', 'ground', 'pbr'] as const) {
         const code = meshShader({ pass, kind, skinned: pass !== 'main', mask: false, coverage: 'discard' });
-        const at = code.indexOf('out.color.a <= ign(in.clip.xy)');
+        const at = code.indexOf('if (out.color.a < (f32((cx ^ cy) * 2u + cy) + 0.5) * 0.25) { discard; }');
         expect(at, `${pass}:${kind}`).toBeGreaterThan(code.lastIndexOf('out.color = '));
       }
     }
+  });
+
+  it('discard 的外壳描边：溶解和淡出按抖点丢，线细到下限后的变淡留在 alpha 里交给混合', () => {
+    const code = meshShader({ pass: 'outline', kind: 'toon', skinned: true, mask: false, coverage: 'discard' });
+    expect(code).toContain('out.color = vec4f(c, cov.x);');
+    expect(code.indexOf('out.color.a = in.fade;')).toBeGreaterThan(code.indexOf('{ discard; }'));
+    expect(meshShader({ pass: 'outline', kind: 'toon', skinned: true, mask: false })).toContain('out.color = vec4f(c, cov.x * in.fade);');
   });
 
   it('阴影遍不受影响', () => {

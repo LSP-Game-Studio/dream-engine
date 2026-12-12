@@ -13,6 +13,7 @@
 //   6. （可选）布料（meta.json 的 cloth，cloth.ts）：长袍的下摆挂到四条下摆弹簧链上（rig.json 的 springs 列出它们）；
 //      胳膊上离胳膊太远的顶点（垂在手边的腰带头、衣角）打印出来，cloth.strayArms = fix 时改绑到躯干、腿上。
 // 头发、袖子的弹簧链这一版不分权重。
+import type { Ktx2Options } from '../ktx2';
 import type { MeshData, ModelData, SkeletonData, Vec3 } from '@dream/format';
 import { fitHumanoid, HUMANOID_JOINT_NAMES, HUMANOID_SOCKET_NAMES, type HumanoidJointName, type Landmarks } from '@dream/anim';
 import { attachProp, isSocketSpec, type PropSpec } from '../attach';
@@ -360,16 +361,20 @@ export interface RunCharRigOptions extends Omit<CharRigOptions, 'props'> {
   maxTexture?: number;
   /** 身体的目标三角形数（meta.json 的 triangles）：比原模型少就先减面再重绑；不写不减 */
   triangles?: number;
-  /**
-   * 按物理参数画（meta.json 的 pbr）：留下遮蔽 / 粗糙度 / 金属度贴图和粗糙度、金属度的系数；缺省只要底色。
-   * 生成器的法线贴图不留：它补的是生成器自己那套劈开的法线，和焊好的法线对不上
-   */
+  /** 按物理参数画（meta.json 的 pbr）：留下遮蔽 / 粗糙度 / 金属度贴图、法线贴图和粗糙度、金属度的系数；缺省只要底色。 */
   pbr?: boolean;
+  /**
+   * 卡通画法的角色留法线贴图（meta.json 的 normalMap）：不按物理参数画，只多带一张法线贴图（底色一半大），引擎的卡通着色见了就用。
+   * model.glb 里得有这张图（char-import --normal-map 留着的）。pbr 的角色本来就留
+   */
+  normalMap?: boolean;
   /**
    * 着色法线按位置焊起来重算（meta.json 的 weldNormals；缺省跟着 pbr）。生成的模型在贴图接缝两边各有一份顶点，
    * 两份的法线差得很远（实测平均四五十度），高光一照每个贴图岛一个亮度；卡通画法分两三档看不大出来，按物理参数画就是一块一块的
    */
   weldNormals?: boolean;
+  /** 最后把贴图压成 KTX2（meta.json 的 ktx2；写法见 ../ktx2.ts）。接触表画的是压过的贴图 */
+  ktx2?: Ktx2Options;
   render?: boolean;
   sheet?: string;
   /** 烘进网格的道具（parseAttachments 的结果）；道具文件从宿主配置的 propsDir 读（host.ts） */
@@ -400,20 +405,28 @@ export async function runCharRig(src: string, dst: string, options: RunCharRigOp
     return { spec, prop: readModel(file) };
   });
   const doc = await new NodeIO().registerExtensions(ALL_EXTENSIONS).read(src);
-  // 生成的模型带法线、金属度粗糙度贴图：卡通画法的游戏只用底色，丢掉别的；写了 pbr 的留下遮蔽 / 粗糙度 / 金属度
+  // 生成的模型带法线、金属度粗糙度贴图：卡通画法的游戏只用底色，丢掉别的；写了 pbr 的留下遮蔽 / 粗糙度 / 金属度和法线
+  // （法线贴图 2026-12 之前不留：那时着色器把它解反了。model.glb 里得有这张图——char-import --pbr 留着的）
   for (const m of doc.getRoot().listMaterials()) {
-    m.setNormalTexture(null);
     if (!options.pbr) {
+      if (!options.normalMap) m.setNormalTexture(null);
       m.setMetallicRoughnessTexture(null);
       m.setOcclusionTexture(null);
     }
     m.setEmissiveTexture(null);
   }
   for (const t of doc.getRoot().listTextures()) if (t.listParents().length <= 1) t.dispose();
-  const { model } = await convertDocument(doc, { name: options.name, source: 'generated', texture: { maxSize: options.maxTexture ?? 1024, format: 'webp' }, ...(options.pbr ? { pbr: true } : {}) });
+  const { model } = await convertDocument(doc, { name: options.name, source: 'generated', texture: { maxSize: options.maxTexture ?? 1024, format: 'webp' }, ...(options.pbr ? { pbr: true } : {}), ...(options.normalMap ? { normalMap: true } : {}) });
+  // 法线贴图用底色一半的尺寸（近看的角色上分不出来，体积差三倍；同 prop 的缺省）
+  if (options.pbr || options.normalMap) {
+    const { shrinkTexture } = await import('../textures');
+    const cap = Math.max(1, (options.maxTexture ?? 1024) >> 1);
+    for (const m of model.materials) if (m.normalTexture !== undefined) model.textures[m.normalTexture] = await shrinkTexture(model.textures[m.normalTexture]!, cap, 'normal');
+  }
   // 减面（在重绑之前：误差度量按 Mixamo 关节找头和手）
   const body = model.meshes[0];
-  if ((options.weldNormals ?? options.pbr === true) && body !== undefined) {
+  // 带法线贴图的也焊：贴图是照着连续的法线烘的，接缝两侧各一套法线的话贴图岛之间明暗会断
+  if ((options.weldNormals ?? (options.pbr === true || options.normalMap === true)) && body !== undefined) {
     const { computeOutlineNormals } = await import('../outline');
     body.normals = computeOutlineNormals(body.positions, body.indices, undefined, body.normals);
   }
@@ -443,6 +456,12 @@ export async function runCharRig(src: string, dst: string, options: RunCharRigOp
     console.warn(`${options.name}：${result.strays.count} 个顶点绑在胳膊上、却离胳膊很远（范围 [${f(result.strays.min)}] – [${f(result.strays.max)}]）${fixed ? '，已改绑到躯干和腿上' : '；meta.json 写 cloth.strayArms = "fix" 改绑'}`);
   }
   if (result.skirt) console.log(`${options.name}：下摆 腰 ${result.skirt.waist.toFixed(2)} 米 → 下沿 ${result.skirt.hem.toFixed(2)} 米，${result.skirt.moved} 个顶点主要跟下摆走`);
+  if (options.ktx2) {
+    const { ktx2Model, formatKtx2Report } = await import('../ktx2');
+    const k = await ktx2Model(result.model, options.ktx2);
+    result.model = k.model;
+    console.log(formatKtx2Report(k.report));
+  }
   ensureDir(dirname(dst));
   writeModel(dst, result.model);
   writeJson(dst.replace(/\.wxm$/, '.rig.json'), result.rig);
@@ -468,10 +487,11 @@ export async function runCharRig(src: string, dst: string, options: RunCharRigOp
 /**
  * 导入：把 ComfyUI 绑好骨的 GLB 瘦身后放进 <charactersDir>/<id>/model.glb（入库，走 LFS；目录见宿主配置）。
  * 只留底色贴图（缩到 maxTexture、转 JPEG），丢掉法线、金属度粗糙度、遮蔽贴图和切线。
- * pbr = true 时遮蔽 / 粗糙度 / 金属度贴图（JPEG，色度不降采样）也留下，粗糙度、金属度的系数不动；法线贴图照样丢（用不上，原因见 runCharRig）。
+ * pbr = true 时遮蔽 / 粗糙度 / 金属度贴图和法线贴图（JPEG，色度不降采样）也留下，粗糙度、金属度的系数不动；
+ * normalMap = true（卡通画法的角色）时只多留法线贴图。
  * 概念图另存成 concept.jpg，meta.json 记身高和生成参数（assets:m1 照它重绑）。
  */
-export async function importCharacter(src: string, dir: string, meta: { id: string; height: number; concept?: string; [k: string]: unknown }, maxTexture = 1024, pbr = false): Promise<{ bytes: number }> {
+export async function importCharacter(src: string, dir: string, meta: { id: string; height: number; concept?: string; [k: string]: unknown }, maxTexture = 1024, pbr = false, normalMap = false): Promise<{ bytes: number }> {
   const { NodeIO } = await import('@gltf-transform/core');
   const { ALL_EXTENSIONS } = await import('@gltf-transform/extensions');
   const { prune } = await import('@gltf-transform/functions');
@@ -486,17 +506,25 @@ export async function importCharacter(src: string, dir: string, meta: { id: stri
   for (const m of root.listMaterials()) {
     m.setEmissiveTexture(null);
     if (pbr) {
-      // 生成器给的法线贴图不留：它是相对生成器自己那套按贴图岛劈开的法线烘的，配上焊好的法线反而一块一块（见 runCharRig 的 weldNormals）
-      m.setNormalTexture(null);
-      for (const t of [m.getMetallicRoughnessTexture(), m.getOcclusionTexture()]) {
+      // 法线贴图留着（2026-12 之前不留：那时着色器把它解反了、看着一块一块）。质量给高：红绿是两个方向分量
+      const normal = m.getNormalTexture();
+      for (const t of [m.getMetallicRoughnessTexture(), m.getOcclusionTexture(), normal]) {
         const img = t?.getImage();
         if (!t || !img || recoded.has(t)) continue;
         recoded.add(t);
-        const jpg = await sharp(Buffer.from(img)).removeAlpha().resize(maxTexture, maxTexture, { fit: 'inside' }).jpeg({ quality: 90, chromaSubsampling: '4:4:4' }).toBuffer();
+        const jpg = await sharp(Buffer.from(img)).removeAlpha().resize(maxTexture, maxTexture, { fit: 'inside' }).jpeg({ quality: t === normal ? 95 : 90, chromaSubsampling: '4:4:4' }).toBuffer();
         t.setImage(new Uint8Array(jpg)).setMimeType('image/jpeg').setURI('');
       }
     } else {
-      m.setNormalTexture(null);
+      // normalMap：卡通画法的角色只多留一张法线贴图
+      const normal = normalMap ? m.getNormalTexture() : null;
+      const img = normal?.getImage();
+      if (normal && img && !recoded.has(normal)) {
+        recoded.add(normal);
+        const jpg = await sharp(Buffer.from(img)).removeAlpha().resize(maxTexture, maxTexture, { fit: 'inside' }).jpeg({ quality: 95, chromaSubsampling: '4:4:4' }).toBuffer();
+        normal.setImage(new Uint8Array(jpg)).setMimeType('image/jpeg').setURI('');
+      }
+      if (!normalMap) m.setNormalTexture(null);
       m.setMetallicRoughnessTexture(null);
       m.setOcclusionTexture(null);
       m.setMetallicFactor(0);

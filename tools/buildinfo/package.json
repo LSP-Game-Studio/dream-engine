@@ -1,0 +1,19 @@
+{
+  "name": "@dream/buildinfo",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.mjs"
+    },
+    "./badge": {
+      "types": "./badge.d.ts",
+      "default": "./badge.mjs"
+    }
+  },
+  "scripts": {
+    "typecheck": "node --check index.mjs && node --check badge.mjs"
+  }
+}

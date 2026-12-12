@@ -39,7 +39,10 @@ export interface MaterialOptions {
   emissive?: Vec3;
   /** PBR 材质：环境反射的倍数（缺省 1） */
   envScale?: number;
-  /** PBR 材质：法线贴图（线性，切线空间，rgb = xyz × 0.5 + 0.5）和它的强度（缺省 1） */
+  /**
+   * 法线贴图（线性，切线空间，rgb = xyz × 0.5 + 0.5；红朝 +u、绿朝 +v）和它的强度（缺省 1）。
+   * PBR 材质一直用；卡通材质（kind 'toon'）给了它也用（2026-12 起）：明暗的色阶照着贴图里的法线算，衣褶、甲片的边出得来。不给就和以前一样
+   */
   normalTexture?: Texture | null;
   normalStrength?: number;
   /** PBR 材质：遮蔽（r）、粗糙度（g）、金属度（b）的贴图（线性），乘在材质的数上 */
@@ -53,9 +56,12 @@ export interface MaterialOptions {
   reflect?: number;
 }
 
-/** 模型文件里的这个材质是不是按物理参数做的（带法线 / 遮蔽粗糙金属贴图，或写了粗糙度、金属度）：uploadModel 据此在 pbr 和 toon 之间选 */
+/**
+ * 模型文件里的这个材质是不是按物理参数做的（带遮蔽粗糙金属贴图，或写了粗糙度、金属度）：uploadModel 据此在 pbr 和 toon 之间选。
+ * 只带法线贴图的不算（2026-12 起）：那是卡通画法的材质带了法线贴图。资产管线出的 pbr 材质一定写着粗糙度和金属度
+ */
 export function isPbrMaterial(m: { normalTexture?: number; ormTexture?: number; roughness?: number; metallic?: number }): boolean {
-  return m.normalTexture !== undefined || m.ormTexture !== undefined || m.roughness !== undefined || m.metallic !== undefined;
+  return m.ormTexture !== undefined || m.roughness !== undefined || m.metallic !== undefined;
 }
 
 /** PBR 参数（Material.setPbr）。没给的不动 */
@@ -132,7 +138,8 @@ export class Material {
     this.data.set([o.alphaCutoff ?? 0.5, o.outlineWidth ?? 1, o.unlit ? 1 : 0, 0], 8);
     this.data.set([o.patternScale ?? 1, o.wash ?? 1, o.stroke ?? 0.35, o.grain ?? 0.12], 12);
     // PBR：同一块 uniform 换一种读法（见 shaders.ts 主遍的 pbr 分支）
-    this.data.set([o.normalStrength ?? 1, o.worldScale ?? 1, 0, 0], 16);
+    // 最后一格：卡通材质用不用法线贴图（给了 normalTexture 才用；缺省 0，着色器里那一段不走，画面和没有这个功能时一样）
+    this.data.set([o.normalStrength ?? 1, o.worldScale ?? 1, 0, this.kind === 'toon' && o.normalTexture ? 1 : 0], 16);
     if (this.kind === 'pbr' || this.kind === 'pbr3') packPbr(this.data, { emissive: o.emissive ?? [0, 0, 0], roughness: o.roughness ?? 0.5, metallic: o.metallic ?? 0, specular: o.specular ?? 0.04, envScale: o.envScale ?? 1, reflect: o.reflect ?? 0 });
     this.buffer = device.createBuffer({
       label: `material ${this.name}`,
@@ -156,6 +163,12 @@ export class Material {
   /** 改 PBR 参数（只对 kind = pbr 的材质有意义） */
   setPbr(o: MaterialPbr): void {
     packPbr(this.data, o);
+    this.device.queue.writeBuffer(this.buffer, 0, this.data);
+  }
+
+  /** 改法线贴图的强度（1 = 贴图里是多少就是多少，0 = 等于没有；PBR 材质和带法线贴图的卡通材质用） */
+  setNormalStrength(strength: number): void {
+    this.data[16] = Math.max(0, strength);
     this.device.queue.writeBuffer(this.buffer, 0, this.data);
   }
 
@@ -208,6 +221,11 @@ export class Mesh {
     readonly indexCount: number,
     /** 蒙皮网格引用到的关节数（最大下标 + 1）；静态网格为 0 */
     readonly jointCount: number,
+    /**
+     * @internal 阴影遍和外壳描边遍用的精简顶点（resources.ts 的 depthStream）：同一套顶点格式、同样多的索引、同样的 submesh 分段，
+     * 只是位置 / 描边法线 / 蒙皮都相同的顶点并成了一个。null = 没有（并不掉多少，或者创建选项关了），这两遍照旧用上面那一份
+     */
+    readonly depth: { vertexBuffer: GPUBuffer; skinBuffer: GPUBuffer | null; indexBuffer: GPUBuffer; vertexCount: number } | null = null,
   ) {
     const cx = (bounds.min[0] + bounds.max[0]) * 0.5;
     const cy = (bounds.min[1] + bounds.max[1]) * 0.5;

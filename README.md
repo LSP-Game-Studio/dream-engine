@@ -37,13 +37,15 @@ A typical loop for one task: edit code → `pnpm check` → `node tools/shot/sho
 | Package | Contents | Constraint |
 |---|---|---|
 | `@dream/format` | Data formats for meshes, skeletons, animation and materials; the `.wxm` container | Independent of the renderer |
-| `@dream/engine` | WebGPU renderer with two shading paths (toon and physically based), shadows, water, particles and trails, ground marks, floating text, world-space bars, the UI layer, post-processing, BC7 / ASTC texture compression | Knows nothing about game rules |
+| `@dream/engine` | WebGPU renderer with two shading paths (toon and physically based), shadows, water, particles and trails, image sprites for 2D and 2.5D games, ground marks, floating text, world-space bars, the UI layer, post-processing, BC7 / ASTC texture compression | Knows nothing about game rules |
 | `@dream/anim` | Standard humanoid skeleton, clip sampling and blending, IK, spring chains, the pose-description language, retargeting (Mixamo, Unreal, SMPL-H, SOMA), player, procedural feedback, shared pose banks for crowds, generic moves | No DOM, no GPU |
 | `@dream/ui` | UI tree, layout, hit-testing, gestures; produces a draw list | No DOM, no GPU |
 | `@dream/procgen` | Procedural geometry toolbox, the mannequin, mesh validation | Produces `format` data only |
 | `tools/shot` | Screenshot self-check and storyboards | Writes to the host repo's `tools/shot/out/` |
 | `tools/assets` | Asset pipeline: GLB → `.wxm`, decimation and re-rigging of generated characters, LODs, portraits, motion import, contact sheets ([its README](tools/assets/README.md), in Chinese) | Node only |
-| `apps/gallery` | Test pages: `pbr`, `crowd`, `feedback`, `model`, `texcodec`, `ui` | |
+| `tools/buildinfo` | Build version: round + commit as one id, a Vite plugin that defines `__BUILD__` and writes `build.json`, and a corner badge that copies the id | Plain JS, no dependencies |
+| `tools/comfy` | ComfyUI driver: HTTP client, model registry (per-VRAM variants, licence entries), `doctor`, text to image / image edit / background removal / sound / music, a generation record per output ([its README](tools/comfy/README.md)) | Plain JS, no dependencies; runs outside the workspace |
+| `apps/gallery` | Test pages: `pbr`, `crowd`, `feedback`, `model`, `texcodec`, `ui`, `sprites` | |
 
 **Two looks from one renderer.** A material's `kind` picks the path, and the two can be mixed in a scene.
 
@@ -75,7 +77,7 @@ Because every character ends up on the same skeleton, all the code-written motio
 
 **How the agent checks the result.** It cannot trust a generator, and it cannot hear. So every step leaves something it can read: a contact sheet per character (rest pose from three sides, skeleton overlay, frames from idle, run, attack and death), a sheet per LOD set, storyboards for imported motions, spectrograms and measured attack / loudness for audio, and a `meta.json` next to each asset with the prompt, the seed, which candidate was picked and why. Bad generations such as an extra pair of arms are caught on the contact sheet, not in the concept image.
 
-The ComfyUI drivers still live in the game repos. Moving a generic one into this repo is planned.
+The shared part of those drivers now lives here as [`tools/comfy`](tools/comfy/README.md): the HTTP client, a registry of models with per-VRAM variants and licence entries, an environment check (`doctor`), and text to image, image edit, background removal, sound effects and music, each writing a generation record next to its output. Image to 3D, rigging, motion and video are still in the game repos.
 
 ## Quick start
 
@@ -117,6 +119,19 @@ await r.ready();
 body.setPalette(player.update(dt));
 r.render(time);
 ```
+
+On phones and tablets, let the engine pick a quality profile (low / mid / high by device) and lower the resolution when frames are late:
+
+```ts
+const q = createQuality(window, new URLSearchParams(location.search));
+const r = await Renderer.create(gpu, { ...q.options, onError });
+// every frame:
+q.frame(r, canvas.clientWidth, canvas.clientHeight, frameMs);   // before render
+r.render(time);
+q.rendered(r);                                                  // after render
+```
+
+On a desktop this does nothing, so the picture is unchanged. On a phone it renders single-sampled into compact targets at about 0.6 M scene pixels, with smaller shadows and without bloom, AO, SSR or volumetric light. `?q=low|mid|high`, `sr=`, `rt=` and `dr=0` override it. Measure phone frame times on a phone: `node tools/shot/perf.mjs --device …` (see `AGENTS.md`).
 
 ## Games built with it
 

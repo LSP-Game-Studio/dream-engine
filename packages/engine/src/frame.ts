@@ -7,6 +7,7 @@ import { linearToSrgb } from './color';
 import { FLOAT_TEXT_DRAG } from './floattext';
 import type { FloatTextSystem } from './floattext';
 import type { GpuContext } from './gpu';
+import { packLightGrid } from './lights';
 import type { PointLightSystem } from './lights';
 import { edgeContourUniform, edgeInnerUniform, outlineFarUniform } from './outline';
 import type { BloomSettings, EnvSettings, FogSettings, LightSettings, OutlineMode, OutlineSettings, PostSettings, ShadowSettings, TargetFormats, ToonSettings } from './settings';
@@ -20,6 +21,8 @@ const OUTLINE_MODE_INDEX: Readonly<Record<OutlineMode, number>> = { none: 0, hul
 /** 各个 uniform 的 CPU 副本和缓冲（渲染器建好交过来） */
 export interface FrameUniforms {
   readonly frameData: Float32Array<ArrayBuffer>;
+  /** frameData 里点光分格的那一段（每格一个位掩码），按 u32 看的同一块内存 */
+  readonly lightCells: Uint32Array<ArrayBuffer>;
   readonly frameBuffer: GPUBuffer;
   readonly shadowFrameBuffer: GPUBuffer;
   readonly postData: Float32Array<ArrayBuffer>;
@@ -106,6 +109,8 @@ export function writeFrameUniforms(
   put4(f, FRAME.env, s.env.intensity, s.env.lamp, Math.cos((Math.min(89, Math.max(1, s.env.lampSize)) * Math.PI) / 180), s.shadow.softRadius);
   // 点光：超过上限时留下离注视点近的
   const lightCount = s.lights.pack(cam.target, f, FRAME.lights);
+  // 分格：每个像素只算照得到它那一格的灯（掩码是 u32，和浮点数共用这块缓冲）
+  packLightGrid(f, FRAME.lights, lightCount, FRAME.lightGrid, u.lightCells, !s.lights.grid);
   f[FRAME.lightInfo] = lightCount;
   f[FRAME.lightInfo + 1] = s.envMips;
   f[FRAME.lightInfo + 2] = Math.min(1, Math.max(0, s.env.diffuse));

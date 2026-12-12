@@ -1,6 +1,9 @@
 // 压贴图的后台线程（texcompress.ts 起它）：收一个 TexJob，回一个 TexResult。
 // 解图：createImageBitmap + OffscreenCanvas（2D 画布读像素时会把预乘还原回来：带透明度的像素有一点舍入，不透明的原样）。
 // 缓存：IndexedDB（库 dream-texcache，一条 = 一张贴图压好的整条 mip 链），四十五天没用过的在开库时清掉。
+import BASIS from '../vendor/basis/basis_transcoder.mjs';
+import { transcodeKtx2 } from './ktx2';
+import type { Ktx2Module } from './ktx2';
 import { runJob } from './texjob';
 import type { CachedTex, TexEnv, TexJob, TexResult } from './texjob';
 
@@ -59,7 +62,29 @@ function sweep(db: IDBDatabase): void {
   }
 }
 
+/**
+ * KTX2 的转码器（Basis Universal，vendor/basis）。胶水代码（50 KB）跟着这个线程的脚本一起来：静态引入，
+ * 游戏的打包配置不用为它改（线程脚本里的动态引入要求把线程打成 ES 模块）。一兆的 WebAssembly 到第一张 KTX2 贴图来了才下载、
+ * 才编译；不用 KTX2 贴图的游戏不下载它。每个线程各载一份
+ */
+let basis: Promise<Ktx2Module> | null = null;
+function loadBasis(): Promise<Ktx2Module> {
+  basis ??= (async () => {
+    // 字节自己取了再给它：让它自己取的话走的是边下边编译，服务器没把 .wasm 标成 application/wasm 时会先报两行错再退回来
+    // （功能不受影响，但游戏的错误日志会记上一笔）；一兆的模块整块编译也就几十毫秒
+    const res = await fetch(new URL('../vendor/basis/basis_transcoder.wasm', import.meta.url));
+    if (!res.ok) throw new Error(`KTX2 转码器取不到（${res.status}）`);
+    const mod = await BASIS({ wasmBinary: new Uint8Array(await res.arrayBuffer()) });
+    mod.initializeBasis();
+    return mod;
+  })();
+  return basis;
+}
+
 const env: TexEnv = {
+  async transcode(bytes, caps) {
+    return transcodeKtx2(await loadBasis(), bytes, caps);
+  },
   async decode(bytes, mimeType) {
     const bitmap = await createImageBitmap(new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mimeType }), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
     const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);

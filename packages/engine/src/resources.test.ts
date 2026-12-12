@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { MeshData } from '@dream/format';
-import { SKIN_STRIDE, VERTEX_FLOATS, maxJointIndex, mipLevelCount, packSkin, packVertices, textureBytes } from './resources';
+import { SKIN_STRIDE, VERTEX_FLOATS, depthStream, maxJointIndex, mipLevelCount, packSkin, packVertices, textureBytes } from './resources';
 import {
   BAR_INSTANCE_FLOATS,
   BAR_SHADER,
@@ -12,7 +12,7 @@ import {
   COMPOSITE_SHADER,
   FINAL_SHADER,
   FRAME,
-  FRAME_FLOATS,
+  FRAME_FLOATS, LIGHT_GRID_CELLS,
   INSTANCE_FLOATS,
   MATERIAL_FLOATS,
   MARK_INSTANCE_FLOATS,
@@ -114,9 +114,10 @@ describe('着色器数据布局', () => {
   it('uniform 的字段偏移不重叠，总长和常量一致', () => {
     const frameOffsets = Object.values(FRAME).sort((a, b) => a - b);
     for (let i = 1; i < frameOffsets.length; i++) expect(frameOffsets[i]! - frameOffsets[i - 1]!).toBeGreaterThanOrEqual(4);
-    // 最后一个字段是点光数组（定长）
-    expect(frameOffsets[frameOffsets.length - 1]).toBe(FRAME.lights);
-    expect(FRAME.lights + MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS).toBe(FRAME_FLOATS);
+    // 末尾三样：点光数组（定长）、分格的原点、每格的掩码
+    expect(frameOffsets.slice(-3)).toEqual([FRAME.lights, FRAME.lightGrid, FRAME.lightCells]);
+    expect(FRAME.lights + MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS).toBe(FRAME.lightGrid);
+    expect(FRAME.lightCells + LIGHT_GRID_CELLS).toBe(FRAME_FLOATS);
     // uniform 缓冲的大小要是 16 字节的整数倍
     expect((FRAME_FLOATS * 4) % 16).toBe(0);
     const overlayOffsets = Object.values(OVERLAY).sort((a, b) => a - b);
@@ -244,5 +245,83 @@ describe('testkit', () => {
     const tip = bendTube(rig, (j) => (j === 0 ? Math.PI / 2 : 0), [0, 1], out);
     expect(tip[12]).toBeCloseTo(-1, 5);
     expect(tip[13]).toBeCloseTo(0, 5);
+  });
+});
+
+describe('depthStream（阴影、外壳描边用的精简顶点）', () => {
+  /** 一个方块：六个面各四个顶点（平面着色），描边法线按位置共用。skinned 时整个绑在第 j 根骨头上 */
+  const box = (skinned = false): MeshData => {
+    const P: [number, number, number][] = [];
+    const N: [number, number, number][] = [];
+    const idx: number[] = [];
+    const faces: [number, number, number][][] = [
+      [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
+      [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]],
+      [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]],
+      [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
+      [[0, 1, 1], [1, 1, 1], [1, 1, 0], [0, 1, 0]],
+      [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]],
+    ];
+    const normals: [number, number, number][] = [[0, 0, 1], [0, 0, -1], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]];
+    faces.forEach((f, k) => {
+      const base = P.length;
+      for (const p of f) {
+        P.push(p);
+        N.push(normals[k]!);
+      }
+      idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    });
+    const outline = P.flatMap((p) => {
+      const v = [p[0] - 0.5, p[1] - 0.5, p[2] - 0.5];
+      const l = Math.hypot(v[0]!, v[1]!, v[2]!);
+      return [v[0]! / l, v[1]! / l, v[2]! / l];
+    });
+    const m: MeshData = { name: 'box', positions: new Float32Array(P.flat()), normals: new Float32Array(N.flat()), outlineNormals: new Float32Array(outline), indices: new Uint32Array(idx), submeshes: [{ start: 0, count: idx.length, material: 0 }], bounds: { min: [0, 0, 0], max: [1, 1, 1] } };
+    if (skinned) {
+      m.joints = new Uint16Array(P.length * 4);
+      m.weights = new Float32Array(P.length * 4);
+      for (let v = 0; v < P.length; v++) {
+        // 上半截绑 1 号骨头，下半截绑 0 号：同一个位置的几份顶点绑的是同一根
+        m.joints[v * 4] = P[v]![1] > 0.5 ? 1 : 0;
+        m.weights[v * 4] = 1;
+      }
+    }
+    return m;
+  };
+  const corners = (vertices: Float32Array, indices: Uint32Array): string[] => Array.from(indices, (v) => `${vertices[v * VERTEX_FLOATS]},${vertices[v * VERTEX_FLOATS + 1]},${vertices[v * VERTEX_FLOATS + 2]}`);
+
+  it('方块：二十四个顶点并成八个，每个三角形的角还在原来的位置，描边法线跟着', () => {
+    const m = box();
+    const v = packVertices(m);
+    const d = depthStream(v, null, m.indices)!;
+    expect(d.count).toBe(8);
+    expect(d.vertices.length).toBe(8 * VERTEX_FLOATS);
+    expect(d.indices.length).toBe(m.indices.length);
+    expect(corners(d.vertices, d.indices)).toEqual(corners(v, m.indices));
+    const outline = (buf: Float32Array, idx: Uint32Array): string[] => Array.from(idx, (i) => `${buf[i * VERTEX_FLOATS + 6]},${buf[i * VERTEX_FLOATS + 7]},${buf[i * VERTEX_FLOATS + 8]}`);
+    expect(outline(d.vertices, d.indices)).toEqual(outline(v, m.indices));
+    expect(d.skin).toBeNull();
+  });
+
+  it('蒙皮的方块：蒙皮数据跟着顶点走；位置相同但绑的骨头不同的不并', () => {
+    const m = box(true);
+    const v = packVertices(m);
+    const skin = packSkin(m);
+    const d = depthStream(v, skin, m.indices)!;
+    expect(d.count).toBe(8);
+    const jointOf = (buf: ArrayBuffer, i: number): number => new DataView(buf).getUint16(i * SKIN_STRIDE, true);
+    for (let k = 0; k < m.indices.length; k++) expect(jointOf(d.skin!, d.indices[k]!)).toBe(jointOf(skin, m.indices[k]!));
+    // 把其中一份顶点改绑到别的骨头：它不能再和同位置的并
+    m.joints![0] = 5;
+    const d2 = depthStream(packVertices(m), packSkin(m), m.indices)!;
+    expect(d2.count).toBe(9);
+  });
+
+  it('描边法线不同的不并；并不掉多少（每个顶点都不重复）时返回 null', () => {
+    const m = box();
+    m.outlineNormals![0] = 0.123;
+    expect(depthStream(packVertices(m), null, m.indices)!.count).toBe(9);
+    const tri: MeshData = { name: 't', positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0]), normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]), indices: new Uint32Array([0, 1, 2, 2, 1, 3]), submeshes: [{ start: 0, count: 6, material: 0 }], bounds: { min: [0, 0, 0], max: [1, 1, 0] } };
+    expect(depthStream(packVertices(tri), null, tri.indices)).toBeNull();
   });
 });

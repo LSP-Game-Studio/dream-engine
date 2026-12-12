@@ -4,7 +4,7 @@
 // 衰减模型：窗函数 (1 − (d / 半径)²)²——到半径处正好为 0、中心不发散（没有平方反比那种"贴近就爆白"）。
 // 上限 MAX_POINT_LIGHTS 盏同时生效；常驻的和一次性的闪光共用这个上限，超了丢掉离注视点最远的。
 import type { Vec3 } from '@dream/format';
-import { MAX_POINT_LIGHTS, POINT_LIGHT_FLOATS } from './shaders';
+import { LIGHT_GRID, LIGHT_GRID_CELLS, MAX_POINT_LIGHTS, POINT_LIGHT_FLOATS } from './shaders';
 
 export interface PointLightOptions {
   position: Vec3;
@@ -62,6 +62,8 @@ export class PointLightSystem {
   readonly max = MAX_POINT_LIGHTS;
   /** 全部点光的总亮度系数（氛围整体调暗调亮用） */
   strength = 1;
+  /** 分格：每个像素只算照得到它那一格的灯（见 packLightGrid）。false = 每个像素算全部的灯，画面一样、只是慢——量开销、对照用 */
+  grid = true;
   /** @internal */
   dirty = false;
   private readonly lights: PointLight[] = [];
@@ -167,3 +169,72 @@ export class PointLightSystem {
     this.dirty = false;
   }
 }
+
+/**
+ * 点光的分格：pack 写好的 count 盏灯（在 out[lights…]）照得到的那一块地面（世界 x、z 的包围盒）切成 LIGHT_GRID × LIGHT_GRID 格，
+ * 每格记"哪几盏灯照得到"——写进 out[grid…]（原点 x、z，每米几格 x、z）和 cells（每格一个位掩码，按行：z 格 × LIGHT_GRID + x 格）。
+ * 着色器按像素的世界 x、z 查自己那一格，只算那几盏。
+ *
+ * 保守：一盏灯按它的包围方块（中心 ± 半径，不看高度）落格，四边各再放宽一点（格子边上的像素在显卡的单精度下可能被算进隔壁那一格）。
+ * 所以多算不漏算——照不到的灯在着色器里本来就是加 0，分格前后的画面一样。没有灯时格子是空的（每米 0 格，所有像素都落在第 0 格、掩码 0）。
+ * all = true：不分格，每个像素算全部的灯（PointLightSystem.grid = false；量"分格省了多少"、对照画面用）。
+ */
+export function packLightGrid(out: Float32Array, lights: number, count: number, grid: number, cells: Uint32Array, all = false): void {
+  cells.fill(0);
+  if (all && count > 0) {
+    // 不分格（对照用）：每米 0 格，所有像素都落在第 0 格，那一格记着全部的灯——就是分格之前"每个像素把所有的灯过一遍"
+    out[grid] = 0;
+    out[grid + 1] = 0;
+    out[grid + 2] = 0;
+    out[grid + 3] = 0;
+    cells[0] = count >= 32 ? 0xffffffff : ((1 << count) - 1) >>> 0;
+    return;
+  }
+  if (count <= 0) {
+    out[grid] = 0;
+    out[grid + 1] = 0;
+    out[grid + 2] = 0;
+    out[grid + 3] = 0;
+    return;
+  }
+  let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+  for (let i = 0; i < count; i++) {
+    const o = lights + i * POINT_LIGHT_FLOATS;
+    const r = out[o + 3]!;
+    x0 = Math.min(x0, out[o]! - r);
+    x1 = Math.max(x1, out[o]! + r);
+    z0 = Math.min(z0, out[o + 2]! - r);
+    z1 = Math.max(z1, out[o + 2]! + r);
+  }
+  // 包围盒自己也放宽一点：最外圈的像素不会因为舍入掉到格子外面
+  const padX = (x1 - x0) * 1e-3 + 1e-3;
+  const padZ = (z1 - z0) * 1e-3 + 1e-3;
+  x0 -= padX;
+  x1 += padX;
+  z0 -= padZ;
+  z1 += padZ;
+  // 写进去的是单精度：格子的位置按写进去的那两个数算，和着色器里一致
+  out[grid] = x0;
+  out[grid + 1] = z0;
+  out[grid + 2] = LIGHT_GRID / (x1 - x0);
+  out[grid + 3] = LIGHT_GRID / (z1 - z0);
+  const ox = out[grid]!, oz = out[grid + 1]!, kx = out[grid + 2]!, kz = out[grid + 3]!;
+  const last = LIGHT_GRID - 1;
+  for (let i = 0; i < count; i++) {
+    const o = lights + i * POINT_LIGHT_FLOATS;
+    const r = out[o + 3]!;
+    // 格子坐标上四边各放宽 0.02 格
+    const cx0 = Math.max(0, Math.min(last, Math.floor((out[o]! - r - ox) * kx - 0.02)));
+    const cx1 = Math.max(0, Math.min(last, Math.floor((out[o]! + r - ox) * kx + 0.02)));
+    const cz0 = Math.max(0, Math.min(last, Math.floor((out[o + 2]! - r - oz) * kz - 0.02)));
+    const cz1 = Math.max(0, Math.min(last, Math.floor((out[o + 2]! + r - oz) * kz + 0.02)));
+    const bit = 1 << i;
+    for (let z = cz0; z <= cz1; z++) {
+      const row = z * LIGHT_GRID;
+      for (let x = cx0; x <= cx1; x++) cells[row + x] = (cells[row + x]! | bit) >>> 0;
+    }
+  }
+}
+
+/** 分格的掩码数组长度（给调用方开缓冲用） */
+export const LIGHT_GRID_LENGTH = LIGHT_GRID_CELLS;

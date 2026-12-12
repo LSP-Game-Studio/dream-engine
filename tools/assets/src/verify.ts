@@ -1,5 +1,6 @@
 // ModelData 的结构自检 + .wxm 往返检查。转换命令的产物都应该零问题。
 import { decodeModel, encodeModel, type ModelData } from '@dream/format';
+import { isKtx2, ktx2Header } from './ktx2';
 
 /** 返回发现的问题；空数组 = 通过 */
 export function validateModel(model: ModelData): string[] {
@@ -101,7 +102,13 @@ export function validateModel(model: ModelData): string[] {
   });
   model.textures.forEach((t, i) => {
     if (t.bytes.byteLength === 0) bad(`贴图#${i} 是空的`);
-    if (!['image/png', 'image/webp', 'image/jpeg'].includes(t.mimeType)) bad(`贴图#${i} 的类型 ${t.mimeType} 不在约定里`);
+    if (!['image/png', 'image/webp', 'image/jpeg', 'image/ktx2'].includes(t.mimeType)) bad(`贴图#${i} 的类型 ${t.mimeType} 不在约定里`);
+    // KTX2（ktx2.ts）：类型和文件头得对上；宽高是 4 的倍数桌面才转得成 BC7（不是的话在桌面上不压，画面一样、多占显存）
+    if ((t.mimeType === 'image/ktx2') !== isKtx2(t.bytes)) bad(`贴图#${i} 的类型写的是 ${t.mimeType}，文件头${isKtx2(t.bytes) ? '是' : '不是'} KTX2`);
+    else if (isKtx2(t.bytes)) {
+      const h = ktx2Header(t.bytes);
+      if (h.width % 4 !== 0 || h.height % 4 !== 0) bad(`贴图#${i} 是 KTX2，宽高 ${h.width}×${h.height} 不是 4 的倍数（桌面上转不成 BC7；尺寸用 ktx2Size 取）`);
+    }
   });
 
   const sk = model.skeleton;

@@ -22,6 +22,8 @@ import {
   RIBBON_VERTEX_FLOATS,
   SHAPE_INSTANCE_FLOATS,
   SHAPE_SHADER,
+  SPRITE_INSTANCE_FLOATS,
+  SPRITE_SHADER,
   TEXT_INSTANCE_FLOATS,
   TEXT_SHADER,
   UI_INSTANCE_FLOATS,
@@ -55,6 +57,8 @@ export interface Layouts {
   post: GPUBindGroupLayout;
   fx: GPUBindGroupLayout;
   fxTex: GPUBindGroupLayout;
+  /** 图片精灵的第 2 组：图集贴图 + 采样器 */
+  spriteTex: GPUBindGroupLayout;
   /** 最终遍的第 2 组：屏幕扭曲的偏移缓冲 */
   distort: GPUBindGroupLayout;
   overlay: GPUBindGroupLayout;
@@ -75,6 +79,7 @@ export class Pipelines {
   finalPipeline: GPURenderPipeline | null = null;
   ribbonPipeline: GPURenderPipeline | null = null;
   particlePipeline: GPURenderPipeline | null = null;
+  spritePipeline: GPURenderPipeline | null = null;
   distortPipeline: GPURenderPipeline | null = null;
   markPipeline: GPURenderPipeline | null = null;
   textPipeline: GPURenderPipeline | null = null;
@@ -169,6 +174,13 @@ export class Pipelines {
           { binding: 0, visibility: VF, texture: { sampleType: 'float', viewDimension: '2d-array' } },
           { binding: 1, visibility: F, sampler: { type: 'filtering' } },
           { binding: 2, visibility: VF, buffer: { type: 'uniform' } },
+        ],
+      }),
+      spriteTex: device.createBindGroupLayout({
+        label: 'sprite-tex',
+        entries: [
+          { binding: 0, visibility: F, texture: { sampleType: 'float' } },
+          { binding: 1, visibility: F, sampler: { type: 'filtering' } },
         ],
       }),
       terrain: device.createBindGroupLayout({
@@ -279,7 +291,14 @@ export class Pipelines {
         fragment: {
           module,
           entryPoint: 'fs',
-          targets: [{ format: F.color }, { format: F.gbuf, writeMask: 0 }],
+          // 1 采样：线细到下限之后的"变淡"走混合（着色器把它放在 alpha 里；4 采样时是透明度转覆盖率，解析出来是同一个结果）。
+          // 外壳线在所有不透明的东西之后画（renderer.ts 的主遍顺序），混的就是它身后的画面
+          targets: [
+            F.samples > 1
+              ? { format: F.color }
+              : { format: F.color, blend: { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } } },
+            { format: F.gbuf, writeMask: 0 },
+          ],
         },
         // 外壳法：只画背面，沿平滑法线外扩
         primitive: { topology: 'triangle-list', cullMode: 'front', frontFace: 'ccw' },
@@ -431,6 +450,28 @@ export class Pipelines {
         primitive: { topology: 'triangle-strip', cullMode: 'none' },
       },
       (p) => (this.particlePipeline = p),
+    );
+    // 图片精灵：每个实例一个四边形，和粒子一样预乘输出（一条管线管半透明和加色）
+    this.buildPipeline(
+      'sprite',
+      {
+        label: 'sprite',
+        layout: this.device.createPipelineLayout({ label: 'sprite', bindGroupLayouts: [L.frameMain, L.fx, L.spriteTex] }),
+        vertex: {
+          module: this.shaderModule('sprite', SPRITE_SHADER),
+          entryPoint: 'vs',
+          buffers: [
+            {
+              arrayStride: SPRITE_INSTANCE_FLOATS * 4,
+              stepMode: 'instance',
+              attributes: [0, 1, 2, 3, 4, 5, 6].map((i) => ({ shaderLocation: i, offset: i * 16, format: 'float32x4' as const })),
+            },
+          ],
+        },
+        fragment: { module: this.shaderModule('sprite', SPRITE_SHADER), entryPoint: 'fs', targets: [{ format: F.composite, blend }] },
+        primitive: { topology: 'triangle-strip', cullMode: 'none' },
+      },
+      (p) => (this.spritePipeline = p),
     );
     // 屏幕扭曲：扭曲精灵加色画进偏移缓冲（两个通道）
     this.buildPipeline(

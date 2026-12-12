@@ -34,8 +34,15 @@ export const MAX_POINT_LIGHTS = 16;
 /** 每盏点光的浮点数个数：位置 xyz + 半径, 颜色（已乘亮度）+ 未用 */
 export const POINT_LIGHT_FLOATS = 8;
 
-/** Frame 结构体的浮点数个数（全是 mat4 / vec4，没有对齐空洞） */
-export const FRAME_FLOATS = 152 + MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS;
+/**
+ * 点光的分格（lights.ts 的 packLightGrid）：把灯照得到的那一块地面（世界 x、z）切成 LIGHT_GRID × LIGHT_GRID 格，
+ * 每格一个位掩码——第 i 位 = 第 i 盏灯照得到这一格。像素只算自己那一格的灯，不用把所有的灯都过一遍。
+ */
+export const LIGHT_GRID = 16;
+export const LIGHT_GRID_CELLS = LIGHT_GRID * LIGHT_GRID;
+
+/** Frame 结构体占多少个 4 字节（mat4 / vec4，没有对齐空洞；最后是分格的原点和每格的掩码——掩码是 u32，和浮点数共用一块缓冲） */
+export const FRAME_FLOATS = 152 + MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS + 4 + LIGHT_GRID_CELLS;
 /** 各字段在 Float32Array 里的起始下标，和下面的 WGSL 一一对应 */
 export const FRAME = {
   viewProj: 0,
@@ -62,6 +69,10 @@ export const FRAME = {
   outlineFar: 144,
   env: 148,
   lights: 152,
+  /** 分格：原点的世界 x、z，每米几格（x、z） */
+  lightGrid: 152 + MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS,
+  /** 每格的位掩码（u32 × LIGHT_GRID_CELLS，按行：下标 = z 格 × LIGHT_GRID + x 格） */
+  lightCells: 152 + MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS + 4,
 } as const;
 
 const FRAME_STRUCT = /* wgsl */ `
@@ -94,8 +105,17 @@ struct Frame {
   outlineFar: vec4f,       // 描边的远近：参考视野高度（米，0 = 不随远近变）, 衰减指数, 最细线宽（渲染像素）, 外壳线的最小比例
   env: vec4f,              // PBR：环境反射强度, 顶灯（柔光箱）的反射强度, 顶灯张角的余弦, 阴影的软边半径（纹素）
   lights: array<PointLightData, ${MAX_POINT_LIGHTS}>,
+  lightGrid: vec4f,        // 点光的分格：xy 格子原点的世界 x、z, zw 每米几格（x、z）
+  lightCells: array<vec4u, ${LIGHT_GRID_CELLS / 4}>, // 每格一个位掩码：第 i 位 = 第 i 盏灯照得到这一格
 };
 @group(0) @binding(0) var<uniform> frame: Frame;
+/** 这个位置所在的那一格照得到哪几盏灯（位掩码）。在格子外面 = 哪盏都照不到 */
+fn lightMask(worldPos: vec3f) -> u32 {
+  let g = (worldPos.xz - frame.lightGrid.xy) * frame.lightGrid.zw;
+  if (g.x < 0.0 || g.y < 0.0 || g.x >= ${LIGHT_GRID}.0 || g.y >= ${LIGHT_GRID}.0) { return 0u; }
+  let i = u32(g.y) * ${LIGHT_GRID}u + u32(g.x);
+  return frame.lightCells[i >> 2u][i & 3u];
+}
 /**
  * 描边的远近比例（外壳遍和合成遍共用）：视图深度 depth 处整幅画面高度对应 span = depth × 2 / proj[1][1] 米；
  * span 不超过参考视野时是 1（近处线宽不变），拉远之后乘 (参考 / span)^衰减指数——指数为 1 时线在世界里等宽，跟着物体一起变小
@@ -123,7 +143,7 @@ struct Material {
   color2: vec4f,     // 地面：第二色（晕染的另一头）；a = 边缘光倍数（缺省 1）
   params: vec4f,     // 裁剪阈值, 描边宽度系数, 不受光, 暗部提亮 lift（缺省 0）
   params2: vec4f,    // 地面：花纹缩放, 晕染强度, 干笔强度, 纸纹强度。PBR：粗糙度, 金属度, 非金属的反射率, 环境反射的倍数
-  params3: vec4f,    // PBR：法线贴图的强度, 贴图在世界里铺多密（每米几遍；pbr3 用）, 屏幕空间反射的量（0 = 不反射）, 未用
+  params3: vec4f,    // 法线贴图的强度（PBR 和开了法线贴图的卡通）, 贴图在世界里铺多密（每米几遍；pbr3 用）, 屏幕空间反射的量（0 = 不反射）, 卡通材质用不用法线贴图（1 = 用）
 };
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var baseTex: texture_2d<f32>;
@@ -370,8 +390,11 @@ fn toonShade(albedo: vec3f, n: vec3f, worldPos: vec3f, ao: f32, ndlWidth: f32, b
  */
 fn pointLights(n: vec3f, worldPos: vec3f) -> vec3f {
   var sum = vec3f(0.0);
-  let count = u32(frame.lightInfo.x);
-  for (var i = 0u; i < count; i++) {
+  // 只算照得到这一格的灯（照不到的灯本来也是加 0，结果不变）；按下标从小到大，和原来逐盏相加的次序一样
+  var m = lightMask(worldPos);
+  while (m != 0u) {
+    let i = firstTrailingBit(m);
+    m &= m - 1u;
     let l = frame.lights[i];
     let d = l.posRadius.xyz - worldPos;
     let d2 = dot(d, d);
@@ -449,8 +472,10 @@ fn envRadiance(r: vec3f, rough: f32) -> vec3f {
 /** 点光：和主光同一套 BRDF，衰减照卡通那边的窗函数 */
 fn pbrPointLights(n: vec3f, v: vec3f, worldPos: vec3f, rough: f32, f0: vec3f, diffuse: vec3f) -> vec3f {
   var sum = vec3f(0.0);
-  let count = u32(frame.lightInfo.x);
-  for (var i = 0u; i < count; i++) {
+  var m = lightMask(worldPos);
+  while (m != 0u) {
+    let i = firstTrailingBit(m);
+    m &= m - 1u;
     let l = frame.lights[i];
     let d = l.posRadius.xyz - worldPos;
     let d2 = dot(d, d);
@@ -465,8 +490,14 @@ fn pbrPointLights(n: vec3f, v: vec3f, worldPos: vec3f, rough: f32, f0: vec3f, di
 /** 网格着色器：主遍（卡通 / 地面）、阴影遍、外壳描边遍 */
 export function meshShader(o: MeshShaderOptions): string {
   const isMain = o.pass === 'main';
-  // 1 采样：没有 alpha-to-coverage，自己按抖点丢（放在写完 out.color 之后）
-  const clip = o.coverage === 'discard' ? '\n  if (out.color.a < 0.999 && out.color.a <= ign(in.clip.xy)) { discard; }' : '';
+  // 1 采样：没有 alpha-to-coverage，自己按抖点丢（放在写完 out.color 之后）。
+  // 门槛是 2 × 2 的有序抖动（0.125 / 0.375 / 0.625 / 0.875），和 4 采样的 alpha-to-coverage 一样是 5 档：
+  // 不透明度 ≥ 0.875 的一个像素都不丢（贴图边缘、接近不透明的料子不起麻点），半透明的是规整的小格子、最终遍的 FXAA 抹得匀。
+  // 原来用逐像素的白噪声当门槛：0.9 的不透明度也丢掉一成像素，整个人身上一层颗粒（Pixel 9a 上武侠梦的城镇看得很清楚）
+  const clip =
+    o.coverage === 'discard'
+      ? '\n  {\n    let cx = u32(in.clip.x) & 1u;\n    let cy = u32(in.clip.y) & 1u;\n    if (out.color.a < (f32((cx ^ cy) * 2u + cy) + 0.5) * 0.25) { discard; }\n  }'
+      : '';
   const head = `${FRAME_STRUCT}${isMain ? SHADOW_BINDINGS : ''}${MATERIAL_STRUCT}${INSTANCE_STRUCT}${
     o.skinned ? SKIN_BINDINGS : ''
   }${NOISE}${vertexIn(o.skinned)}${COVERAGE}`;
@@ -557,7 +588,15 @@ fn fs(in: VsOut) -> FsOut {
   let c = mix(ink, frame.fogColor.rgb, fogAmount(in.worldPos));
   var out: FsOut;
   // fade < 1：线细到下限之后按比例变淡（透明度转覆盖率，4 倍多重采样下是几档网点，比 1 像素的实线轻）
-  out.color = vec4f(c, cov.x * in.fade);${clip}
+  ${
+    o.coverage === 'discard'
+      ? `// 1 采样：溶解、淡出照旧按抖点丢（和本体丢的是同一批像素，本体的窟窿里不露线）；
+  // 变淡的那一截不能也拿去抖——1 像素宽的线按 2 × 2 的格子丢，剩下的是一串断点（降了分辨率的手机上一群小兵身上全是）。
+  // 这条管线在 1 采样时开了混合（pipelines.ts），变淡交给混合：和 4 采样解析出来的是同一个结果
+  out.color = vec4f(c, cov.x);${clip}
+  out.color.a = in.fade;`
+      : 'out.color = vec4f(c, cov.x * in.fade);'
+  }
   out.gbuf = vec4f(0.0);
   return out;
 }
@@ -695,7 +734,8 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
       : o.kind === 'pbr'
         ? `let tex = textureSample(baseTex, baseSampler, in.uvAo.xy);
   let orm = textureSample(ormTex, baseSampler, in.uvAo.xy).rgb;
-  // 法线贴图：没有切线，用位置和 uv 的屏幕导数现搭一个切线坐标系
+  // 法线贴图：没有切线，用位置和 uv 的屏幕导数现搭一个切线坐标系。
+  // 约定（format 的 MaterialData.normalTexture）：贴图的红朝 u 增大的方向、绿朝 v 增大的方向（图片的下方）。
   let gn = normalize(in.normal);
   let tn = textureSample(normalTex, baseSampler, in.uvAo.xy).xyz * 2.0 - 1.0;
   let dp1 = dpdx(in.worldPos);
@@ -711,11 +751,33 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
   // 镜头贴近、贴图又大时是 1e-7 量级，平方再平方就到 1e-14 了
   var n = gn;
   if (tmax > 1e-30) {
-    let inv = inverseSqrt(tmax);
-    n = normalize(tt * (inv * tn.x * material.params3.x) + tb * (inv * tn.y * material.params3.x) + gn * tn.z);
+    // tt、tb 是 u、v 在表面上的梯度乘了 (dp1 × dp2)·gn：屏幕的 y 朝下，正面的三角形上这个数是负的，不把符号乘回去
+    // 切线和副切线就都指反了——凸的画成凹的（2026-12 用一块整张贴图同一个方向的方板对着太阳量出来的；之前一直是反的）
+    let hand = select(1.0, -1.0, dot(cross(dp1, dp2), gn) < 0.0);
+    let inv = hand * inverseSqrt(tmax) * material.params3.x;
+    n = normalize(tt * (inv * tn.x) + tb * (inv * tn.y) + gn * tn.z);
   }`
         : `let tex = textureSample(baseTex, baseSampler, in.uvAo.xy);
-  var n = normalize(in.normal);`
+  var n = normalize(in.normal);
+  // 卡通画法的法线贴图（缺省不走：材质给了 normalTexture 才把 params3.w 置 1）。切线架和 pbr 的那一段是同一套
+  // （屏幕导数现搭，红朝 +u、绿朝 +v）；明暗的色阶、边缘光都照着改过的法线算，衣褶、甲片的边在色阶里出得来
+  if (material.params3.w > 0.5) {
+    let tn = textureSample(normalTex, baseSampler, in.uvAo.xy).xyz * 2.0 - 1.0;
+    let dp1 = dpdx(in.worldPos);
+    let dp2 = dpdy(in.worldPos);
+    let duv1 = dpdx(in.uvAo.xy);
+    let duv2 = dpdy(in.uvAo.xy);
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let tt = dp2perp * duv1.x + dp1perp * duv2.x;
+    let tb = dp2perp * duv1.y + dp1perp * duv2.y;
+    let tmax = max(dot(tt, tt), dot(tb, tb));
+    if (tmax > 1e-30) {
+      let hand = select(1.0, -1.0, dot(cross(dp1, dp2), n) < 0.0);
+      let inv = hand * inverseSqrt(tmax) * material.params3.x;
+      n = normalize(tt * (inv * tn.x) + tb * (inv * tn.y) + n * tn.z);
+    }
+  }`
   }
   let ndlWidth = fwidth(dot(n, frame.lightDir.xyz)) * 0.75;
   let px = max(fwidth(in.worldPos.x), max(fwidth(in.worldPos.y), fwidth(in.worldPos.z)));
@@ -1581,6 +1643,87 @@ fn fs(in: VOut) -> @location(0) vec4f {
   a *= depthFade(in.clip.xy, in.clip.w, select(0.25, 0.05, in.core.w > 0.5));
   a *= 1.0 - fogAmount(in.worldPos);
   return vec4f(rgb * a, a * (1.0 - in.params.z));
+}
+`;
+
+/**
+ * 图片精灵（sprites.ts）一个实例的浮点数个数：
+ * 锚点的世界位置 3 + 模式（0 平面 / 1 朝相机，+2 = 和场景比深度）, 横轴 3（已乘宽；朝相机的是相机右、上的系数）+ 锚点 x,
+ * 纵轴 3（已乘高）+ 锚点 y, 图集里的矩形 4（u0, v0, u1, v1；左右翻 = u0、u1 对调）, 染色 rgb + 不透明度,
+ * 闪色 rgb + 闪的比例, 加色比例 + 未用 ×3
+ */
+export const SPRITE_INSTANCE_FLOATS = 28;
+
+/**
+ * 图片精灵：合成遍里画（场景合成之后、带状特效和粒子之前），预乘输出（a × (1 − 加色比例)）。
+ * 图集是显示空间、预乘过的 rgba8：取出来先除回去、解成线性，再染色、闪色、罩雾。
+ * 比深度的（朝相机的缺省比）：和 G 缓冲里的场景深度比，被挡住的不画（贴近处 5 厘米里渐隐，不出锯齿）
+ */
+export const SPRITE_SHADER = /* wgsl */ `${FRAME_STRUCT}
+@group(1) @binding(0) var gbufTex: texture_2d<f32>;
+@group(2) @binding(0) var spriteAtlas: texture_2d<f32>;
+@group(2) @binding(1) var spriteSampler: sampler;
+${FOG}
+struct VIn {
+  @builtin(vertex_index) vertex: u32,
+  @location(0) posMode: vec4f,
+  @location(1) axisX: vec4f,
+  @location(2) axisY: vec4f,
+  @location(3) rect: vec4f,
+  @location(4) tint: vec4f,
+  @location(5) flash: vec4f,
+  @location(6) misc: vec4f,
+};
+struct VOut {
+  @builtin(position) clip: vec4f,
+  @location(0) uv: vec2f,
+  @location(1) worldPos: vec3f,
+  @location(2) @interpolate(flat) tint: vec4f,
+  @location(3) @interpolate(flat) flash: vec4f,
+  @location(4) @interpolate(flat) misc: vec2f,   // 加色比例, 比不比深度
+};
+@vertex
+fn vs(in: VIn) -> VOut {
+  var corners = array<vec2f, 4>(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0), vec2f(1.0, 1.0));
+  let c = corners[in.vertex];
+  var ax = in.axisX.xyz;
+  var ay = in.axisY.xyz;
+  let mode = u32(in.posMode.w + 0.5);
+  if ((mode & 1u) == 1u) {
+    let right = vec3f(frame.view[0][0], frame.view[1][0], frame.view[2][0]);
+    let up = vec3f(frame.view[0][1], frame.view[1][1], frame.view[2][1]);
+    ax = right * in.axisX.x + up * in.axisX.y;
+    ay = right * in.axisY.x + up * in.axisY.y;
+  }
+  // c 是图上的位置（左上为原点，y 朝下）；图的上边朝纵轴的正向
+  let world = in.posMode.xyz + ax * (c.x - in.axisX.w) + ay * (in.axisY.w - c.y);
+  var out: VOut;
+  out.clip = frame.viewProj * vec4f(world, 1.0);
+  out.uv = mix(in.rect.xy, in.rect.zw, c);
+  out.worldPos = world;
+  out.tint = in.tint;
+  out.flash = in.flash;
+  out.misc = vec2f(in.misc.x, select(0.0, 1.0, (mode & 2u) == 2u));
+  return out;
+}
+fn spriteLinear(c: vec3f) -> vec3f {
+  let lo = c / 12.92;
+  let hi = pow((max(c, vec3f(0.0)) + 0.055) / 1.055, vec3f(2.4));
+  return select(hi, lo, c <= vec3f(0.04045));
+}
+@fragment
+fn fs(in: VOut) -> @location(0) vec4f {
+  let t = textureSampleLevel(spriteAtlas, spriteSampler, in.uv, 0.0);
+  var a = t.a * in.tint.a;
+  if (in.misc.y > 0.5) {
+    let scene = textureLoad(gbufTex, vec2i(in.clip.xy), 0).b;
+    if (scene > 0.0) { a *= saturate((1.0 / scene - 1.0 / in.clip.w) / 0.05 + 0.5); }
+  }
+  if (a <= 0.0) { discard; }
+  var rgb = spriteLinear(t.rgb / max(t.a, 1e-4)) * in.tint.rgb;
+  rgb = mix(rgb, in.flash.rgb, in.flash.w);
+  rgb = mix(rgb, frame.fogColor.rgb, fogAmount(in.worldPos));
+  return vec4f(rgb * a, a * (1.0 - in.misc.x));
 }
 `;
 

@@ -18,6 +18,8 @@ import type { MaterialData, MeshData, ModelData, TextureData, Vec3 } from '@drea
 import { WorldBarSystem } from './bars';
 import { BatchSet } from './batches';
 import { LabelSystem } from './labels';
+import { SpriteGpu } from './spritegpu';
+import { SpriteSystem } from './sprites';
 import { ShapeSystem } from './shapes';
 import { BeamSystem } from './beams';
 import { TopDownCamera } from './camera';
@@ -46,7 +48,9 @@ import { Pipelines } from './pipelines';
 import type { MeshCombo } from './pipelines';
 import { MARK_GRID } from './terrain';
 import type { TerrainGrid } from './terrain';
-import { MipGenerator, SKIN_STRIDE, blockBytes, maxJointIndex, packSkin, packVertices, textureBytes, uploadBlocks, uploadPixels, uploadTexture } from './resources';
+import { isKtx2 } from './ktx2';
+import type { BlockCaps } from './ktx2';
+import { MipGenerator, SKIN_STRIDE, blockBytes, depthStream, maxJointIndex, packSkin, packVertices, textureBytes, uploadBlocks, uploadPixels, uploadRgbaLevels, uploadTexture } from './resources';
 import { TextureCompressor, defaultWorkerCount, pickBlockFormat } from './texcompress';
 import type { TexWorkerLike } from './texcompress';
 import type { TexResult } from './texjob';
@@ -55,13 +59,15 @@ import type { BloomSettings, EnvSettings, FogSettings, LightSettings, MaterialKi
 import { packHalfRgba } from './envmap';
 import type { EnvMapData } from './envmap';
 import { fitShadow, type ShadowFit } from './shadow';
+import { createQuality } from './quality';
+import type { QualityController, WindowLike } from './quality';
 import { WarmCounter, createRenderStats } from './stats';
 import type { RenderStats, WarmEvent } from './stats';
 import { createTargets, type Targets } from './targets';
 import { WaterState } from './water';
 import type { WaterSurface } from './water';
 import { WaterGpu } from './watergpu';
-import { BAR_INSTANCE_FLOATS, FRAME_FLOATS, INSTANCE_FLOATS, OVERLAY_FLOATS, PARTICLE_INSTANCE_FLOATS, POST_FLOATS, TEXT_INSTANCE_FLOATS } from './shaders';
+import { BAR_INSTANCE_FLOATS, FRAME, FRAME_FLOATS, LIGHT_GRID_CELLS, INSTANCE_FLOATS, OVERLAY_FLOATS, PARTICLE_INSTANCE_FLOATS, POST_FLOATS, TEXT_INSTANCE_FLOATS } from './shaders';
 
 const FLAG_HULL = 1;
 const FLAG_RIM = 2;
@@ -71,6 +77,9 @@ const FLAG_NO_NORMAL_EDGE = 4;
 const FLAG_NO_DEPTH_EDGE = 8;
 
 const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+/** 按遍量显卡时间（RendererOptions.passTiming）时一帧最多量几遍：阴影、主遍、合成、扭曲、最终 + 泛光的各级 */
+const MAX_TIMED_PASSES = 24;
 
 export class Renderer {
   readonly device: GPUDevice;
@@ -85,6 +94,8 @@ export class Renderer {
   readonly bars = new WorldBarSystem();
   /** 贴图标签（头顶的名字、状态字、台词气泡……）：2D 画布画进图集，最终遍一次画完 */
   readonly labels = new LabelSystem();
+  /** 场景里的图片精灵（2D / 2.5D 的棋子、立绘）：图集 + 分层的四边形，画在合成遍里、特效下面。见 sprites.ts */
+  readonly sprites = new SpriteSystem();
   /** 屏幕形状（触屏的锁定圈、瞄准线、瞄准点）：解析的椭圆、虚线条，最终遍的最上面画 */
   readonly shapes = new ShapeSystem();
   /**
@@ -216,7 +227,11 @@ export class Renderer {
 
   private visibleData = new Uint32Array(1024);
 
-  private readonly options: Required<Omit<RendererOptions, 'onError'>>;
+  private readonly options: Required<Omit<RendererOptions, 'onError' | 'quality' | 'qualityParams' | 'qualityProfiles'>>;
+  /** 画质档的管家（RendererOptions.quality 给了才有）：每帧开头按设备档位和帧时间调渲染器的那几样，见 quality.ts */
+  private qualityControl: QualityController | null = null;
+  /** 上一次 render() 开始的时刻（给画质档的动态分辨率算帧间隔）；还没画过为 -1 */
+  private lastRenderAt = -1;
   /** 渲染目标实际用的格式和主遍的采样数（创建选项 samples / compactHdr 加上设备的能力定的；settings.ts 的 targetBytesPerPixel 能算每像素占多少） */
   readonly targetFormats: TargetFormats;
   /**
@@ -224,6 +239,9 @@ export class Renderer {
    * .stats 是压了几张、几张是从本地缓存取的、几张没压成退回了老路、后台线程花了多久。没开或者设备不支持 = null
    */
   readonly textureCompressor: TextureCompressor | null = null;
+  /** KTX2 贴图转码用的线程（开了贴图压缩时就是 textureCompressor）和这台设备支持的块格式 */
+  private readonly ktx2Workers: TextureCompressor;
+  private readonly blockCaps: BlockCaps;
   private readonly onError: ((message: string) => void) | undefined;
   private readonly kinds: string[] = [];
 
@@ -233,6 +251,7 @@ export class Renderer {
   private readonly fxGpu: FxGpu;
   private readonly waterGpu: WaterGpu;
   private readonly overlays: OverlayGpu;
+  private readonly spriteGpu: SpriteGpu;
 
   private readonly mips: MipGenerator;
   private readonly materialSampler: GPUSampler;
@@ -307,13 +326,16 @@ export class Renderer {
       samples: options.samples === 1 ? 1 : 4,
       compactHdr: options.compactHdr ?? false,
       compressTextures: options.compressTextures ?? false,
+      depthStreams: options.depthStreams ?? true,
+      passTiming: options.passTiming ?? false,
     };
     const blockFormat = this.options.compressTextures ? pickBlockFormat(device.features) : null;
-    if (blockFormat !== null) {
-      // 后台线程用到才起（第一张贴图来的时候）
-      const spawn = (): TexWorkerLike => new Worker(new URL('./texworker.ts', import.meta.url), { type: 'module' }) as unknown as TexWorkerLike;
-      this.textureCompressor = new TextureCompressor(blockFormat, spawn, defaultWorkerCount(globalThis.navigator?.hardwareConcurrency), true);
-    }
+    // 后台线程用到才起（第一张贴图来的时候）
+    const spawn = (): TexWorkerLike => new Worker(new URL('./texworker.ts', import.meta.url), { type: 'module' }) as unknown as TexWorkerLike;
+    if (blockFormat !== null) this.textureCompressor = new TextureCompressor(blockFormat, spawn, defaultWorkerCount(globalThis.navigator?.hardwareConcurrency), true);
+    // KTX2 贴图的转码用同一种线程；开了贴图压缩就共用那几个，没开的另起（第一张 KTX2 贴图来的时候才有线程）
+    this.ktx2Workers = this.textureCompressor ?? new TextureCompressor('bc7', spawn, defaultWorkerCount(globalThis.navigator?.hardwareConcurrency), false);
+    this.blockCaps = { astc: device.features.has('texture-compression-astc'), bc: device.features.has('texture-compression-bc') };
     this.targetFormats = pickTargetFormats(this.options, device.features.has('rg11b10ufloat-renderable'));
     this.particles = new ParticleSystem(this.options.maxParticles);
     for (const k of ['toon', 'ground', 'pbr', 'pbr3', 'ribbon', 'particle', 'mark', 'overlay']) this.registerKind(k);
@@ -399,8 +421,10 @@ export class Renderer {
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    const frameData = new Float32Array(FRAME_FLOATS);
     this.uniforms = {
-      frameData: new Float32Array(FRAME_FLOATS),
+      frameData,
+      lightCells: new Uint32Array(frameData.buffer, FRAME.lightCells * 4, LIGHT_GRID_CELLS),
       frameBuffer,
       shadowFrameBuffer,
       postData: new Float32Array(POST_FLOATS),
@@ -412,6 +436,7 @@ export class Renderer {
     };
     this.overlays = new OverlayGpu(gpu, this.pipes.layouts, this.linearSampler, overlayBuffer, this.warmCounter, this.labels, this.shapes, this.ui);
     this.createOverlayGroup();
+    this.spriteGpu = new SpriteGpu(device, this.pipes.layouts, this.warmCounter, this.sprites);
 
     this.createInstanceBuffers();
     this.createJointBuffer();
@@ -419,19 +444,41 @@ export class Renderer {
     this.defaultMaterial = this.createMaterial({ name: 'default' });
 
     if (device.features.has('timestamp-query')) {
-      this.querySet = device.createQuerySet({ type: 'timestamp', count: 2 });
+      // 只量整帧：两个时间戳（第一遍的开头、最后一遍的结尾）。按遍量（passTiming）：每遍一对，最多 MAX_TIMED_PASSES 遍
+      const count = this.options.passTiming ? MAX_TIMED_PASSES * 2 : 2;
+      this.querySet = device.createQuerySet({ type: 'timestamp', count });
       this.queryResolve = device.createBuffer({
-        size: 16,
+        size: count * 8,
         usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
       });
-      this.queryRead = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      this.queryRead = device.createBuffer({ size: count * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     }
   }
 
   /** 建渲染器并预编译固定管线（后处理、特效）。网格管线在第一次用到时异步编译，见 ready() */
   static async create(gpu: GpuContext, options: RendererOptions = {}): Promise<Renderer> {
-    const r = new Renderer(gpu, options);
+    // 量帧时间的工具（tools/shot/perf.mjs --options）在页面载入之前放一份 window.__rendererOptions：盖在调用方给的选项上面，
+    // 不改游戏的代码就能拿同一个场景对比两套选项（多重采样开和关……）。正常打开时没有这个变量，什么都不变
+    const over = (globalThis as { __rendererOptions?: Partial<RendererOptions> }).__rendererOptions;
+    let opts = over !== undefined && over !== null && typeof over === 'object' ? { ...options, ...over } : options;
+    // 画质档：创建时定的那两样（采样数、紧凑格式）由档位给，调用方明写了的以调用方为准
+    let quality: QualityController | null = null;
+    const w = (globalThis as { window?: WindowLike }).window;
+    if (opts.quality !== undefined && w !== undefined) {
+      const level = opts.quality;
+      const given = opts.qualityParams ?? null;
+      // 点名的档位当成 q=<档> 的覆盖；别的覆盖（sr= rt= dr=）照认
+      const params = level === 'auto' ? given : { get: (name: string): string | null => (name === 'q' ? level : given?.get(name) ?? null) };
+      quality = createQuality(w, params, opts.qualityProfiles !== undefined ? { profiles: opts.qualityProfiles } : {});
+      opts = { ...quality.options, ...opts };
+    }
+    const r = new Renderer(gpu, opts);
+    r.qualityControl = quality;
     await r.pipes.createFixedPipelines();
+    // 量帧时间的工具（tools/shot/perf.mjs）每帧读 window.__stats()：页面自己没给的话，第一个建出来的渲染器替它给——
+    // 任何用这个引擎的页面（包括已经上线的）都量得到渲染器的读数。只读，不影响画面
+    const g = globalThis as { window?: unknown; __stats?: () => RenderStats };
+    if (g.window !== undefined && g.__stats === undefined) g.__stats = () => r.stats;
     return r;
   }
 
@@ -447,6 +494,15 @@ export class Renderer {
   }
 
   async createTexture(data: TextureData): Promise<Texture> {
+    // KTX2（资产工具的 --ktx2 出的）：后台线程里按设备支持的格式转码，直接传块；不走解图、现压那一路
+    if (data.mimeType === 'image/ktx2' || isKtx2(data.bytes)) {
+      const r = await this.ktx2Workers.transcodeKtx2(data.bytes, this.blockCaps);
+      if (r === null || r.format === undefined) throw new Error(`KTX2 贴图 ${data.name} 转不出来：${this.ktx2Workers.stats.lastFailure ?? '后台线程没起来'}`);
+      const srgb = data.srgb;
+      const texture = r.format === 'rgba8' ? uploadRgbaLevels(this.device, r.levels, srgb, data.name) : uploadBlocks(this.device, r.levels, r.format, srgb, data.name);
+      this.warmCounter.noteUpload(data.name, blockBytes(r.levels));
+      return { texture, view: texture.createView() };
+    }
     const c = this.textureCompressor;
     if (c !== null) {
       const packed = this.uploadPacked(await c.encodeImage(data.bytes, data.mimeType, data.srgb), data.srgb, data.name);
@@ -509,9 +565,11 @@ export class Renderer {
     });
     device.queue.writeBuffer(indexBuffer, 0, data.indices as Uint32Array<ArrayBuffer>);
     let skinBuffer: GPUBuffer | null = null;
+    let skinData: ArrayBuffer | null = null;
     let jointCount = 0;
     if (data.joints && data.weights) {
       const skin = packSkin(data);
+      skinData = skin;
       skinBuffer = device.createBuffer({
         label: `${data.name} skin`,
         size: Math.max(skin.byteLength, SKIN_STRIDE),
@@ -532,6 +590,23 @@ export class Renderer {
       const key = `${combo.kind}:${combo.skinned ? 1 : 0}:${combo.mask ? 1 : 0}:${combo.doubleSided ? 1 : 0}`;
       if (!this.combos.has(key)) this.combos.set(key, combo);
     }
+    // 阴影遍、外壳描边遍用的精简顶点（settings 的 depthStreams；并不掉多少时 depthStream 返回 null）
+    let depth: Mesh['depth'] = null;
+    if (this.options.depthStreams) {
+      const d = depthStream(vertices, skinData, data.indices as Uint32Array);
+      if (d !== null) {
+        const dv = device.createBuffer({ label: `${data.name} depth vertices`, size: d.vertices.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(dv, 0, d.vertices as Float32Array<ArrayBuffer>);
+        const di = device.createBuffer({ label: `${data.name} depth indices`, size: d.indices.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(di, 0, d.indices as Uint32Array<ArrayBuffer>);
+        let ds: GPUBuffer | null = null;
+        if (d.skin !== null) {
+          ds = device.createBuffer({ label: `${data.name} depth skin`, size: Math.max(d.skin.byteLength, SKIN_STRIDE), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+          device.queue.writeBuffer(ds, 0, d.skin);
+        }
+        depth = { vertexBuffer: dv, skinBuffer: ds, indexBuffer: di, vertexCount: d.count };
+      }
+    }
     return new Mesh(
       data.name,
       vertexBuffer,
@@ -542,6 +617,7 @@ export class Renderer {
       data.positions.length / 3,
       data.indices.length,
       jointCount,
+      depth,
     );
   }
 
@@ -1149,6 +1225,7 @@ export class Renderer {
     // 贴图标签按画布像素画：像素比 = 画布像素 ÷ CSS 像素
     if (cw > 0) this.labels.ratio = Math.round((Math.max(1, canvas.width) / cw) * 1000) / 1000;
     this.shapes.ratio = this.labels.ratio;
+    this.sprites.ratio = this.labels.ratio;
     this.ui.ratio = this.labels.ratio;
     if (this.targets && this.targets.width === w && this.targets.height === h) return;
     if (this.targets) for (const t of this.targets.textures) t.destroy();
@@ -1212,6 +1289,13 @@ export class Renderer {
     const pipes = this.pipes;
     const fxGpu = this.fxGpu;
     const overlays = this.overlays;
+    // 画质档（RendererOptions.quality）：按档位和上一帧的帧间隔调 3D 的分辨率、阴影、后处理——在定渲染目标的尺寸之前
+    if (this.qualityControl !== null) {
+      this.clientSize();
+      const frameMs = this.lastRenderAt >= 0 ? t0 - this.lastRenderAt : undefined;
+      if (this.clientW > 0 && this.clientH > 0) this.qualityControl.frame(this, this.clientW, this.clientH, frameMs);
+    }
+    this.lastRenderAt = t0;
     this.syncSize();
     const targets = this.targets!;
     if (!pipes.compositePipeline || !pipes.finalPipeline) return;
@@ -1303,6 +1387,7 @@ export class Renderer {
     const waterGpu = this.waterGpu;
     const waterPipe = waterGpu.prepare(time);
 
+    const spriteCount = this.spriteGpu.sync();
     const labels = overlays.syncLabels();
     const shapes = overlays.syncShapes();
     const uiT0 = performance.now();
@@ -1331,6 +1416,7 @@ export class Renderer {
     stats.floatGlyphs = text.count;
     stats.bars = this.bars.count;
     stats.labels = labels;
+    stats.sprites = spriteCount;
     // 热身的读数：上一次 render 以来（含这一帧里刚建的）
     this.warmCounter.endFrame();
 
@@ -1338,8 +1424,18 @@ export class Renderer {
     const encoder = device.createCommandEncoder({ label: 'frame' });
     const timing = this.querySet && !this.queryBusy ? this.querySet : null;
     let firstPass = true;
-    const stamp = (isLast: boolean): GPURenderPassTimestampWrites | undefined => {
+    // 按遍量时：这一帧第 i 个带时间戳的遍叫什么（读回来时按名字加起来）
+    const passNames: string[] = [];
+    const perPass = timing !== null && this.options.passTiming;
+    const stamp = (isLast: boolean, name: string): GPURenderPassTimestampWrites | undefined => {
       if (!timing) return undefined;
+      if (perPass) {
+        // 每遍一对；超出的遍不量（最后一遍总要量：它的结尾是整帧的结尾）
+        if (passNames.length >= MAX_TIMED_PASSES - 1 && !isLast) return undefined;
+        const i = passNames.length;
+        passNames.push(name);
+        return { querySet: timing, beginningOfPassWriteIndex: i * 2, endOfPassWriteIndex: i * 2 + 1 };
+      }
       const w: GPURenderPassTimestampWrites = { querySet: timing };
       if (firstPass) w.beginningOfPassWriteIndex = 0;
       if (isLast) w.endOfPassWriteIndex = 1;
@@ -1350,7 +1446,7 @@ export class Renderer {
 
     // 1. 阴影遍
     if (shadowOn) {
-      const ts = stamp(false);
+      const ts = stamp(false, 'shadow');
       const pass = encoder.beginRenderPass({
         label: 'shadow',
         colorAttachments: [],
@@ -1373,7 +1469,7 @@ export class Renderer {
     // 2. 主遍
     {
       const bg = this.background ?? this.fog.color;
-      const ts = stamp(false);
+      const ts = stamp(false, 'main');
       // 4 采样：画在多重采样的目标上、画完解析到 hdr / gbuf，多重采样的那两张不留；1 采样：直接画在 hdr / gbuf 上（msaaColor / msaaGbuf 就是它们）
       const multi = this.targetFormats.samples > 1;
       const pass = encoder.beginRenderPass({
@@ -1445,7 +1541,7 @@ export class Renderer {
 
     // 3. 合成遍：边缘检测墨线 + 特效
     {
-      const ts = stamp(false);
+      const ts = stamp(false, 'composite');
       const pass = encoder.beginRenderPass({
         label: 'composite',
         colorAttachments: [{ view: targets.composite, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
@@ -1456,6 +1552,15 @@ export class Renderer {
       pass.setPipeline(pipes.compositePipeline);
       pass.draw(3);
       stats.drawCalls++;
+      // 图片精灵：在带状特效和粒子下面
+      if (spriteCount > 0 && pipes.spritePipeline && this.spriteGpu.group && this.spriteGpu.buffer) {
+        pass.setPipeline(pipes.spritePipeline);
+        pass.setBindGroup(1, targets.fxGroup);
+        pass.setBindGroup(2, this.spriteGpu.group);
+        pass.setVertexBuffer(0, this.spriteGpu.buffer);
+        pass.draw(4, spriteCount);
+        stats.drawCalls++;
+      }
       if (ribbonVertices > 0 && pipes.ribbonPipeline) {
         pass.setPipeline(pipes.ribbonPipeline);
         pass.setBindGroup(1, targets.fxGroup);
@@ -1479,9 +1584,11 @@ export class Renderer {
     if (this.bloomActive) {
       const levels = targets.bloom;
       const blit = (target: GPUTextureView, pipeline: GPURenderPipeline, source: GPUBindGroup, load: boolean): void => {
+        const ts = perPass ? stamp(false, 'bloom') : undefined;
         const pass = encoder.beginRenderPass({
           label: 'bloom',
           colorAttachments: [{ view: target, loadOp: load ? 'load' : 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
+          ...(ts ? { timestampWrites: ts } : {}),
         });
         pass.setPipeline(pipeline);
         pass.setBindGroup(0, source);
@@ -1496,9 +1603,11 @@ export class Renderer {
 
     // 4b. 屏幕扭曲：有扭曲精灵的帧才画（半分辨率的偏移缓冲，一次绘制）
     if (distortOn) {
+      const ts = perPass ? stamp(false, 'distort') : undefined;
       const pass = encoder.beginRenderPass({
         label: 'distort',
         colorAttachments: [{ view: targets.distort, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }],
+        ...(ts ? { timestampWrites: ts } : {}),
       });
       pass.setPipeline(pipes.distortPipeline!);
       pass.setBindGroup(0, this.frameMainGroup);
@@ -1510,7 +1619,7 @@ export class Renderer {
 
     // 5. 最终遍
     {
-      const ts = stamp(true);
+      const ts = stamp(true, 'final');
       const pass = encoder.beginRenderPass({
         label: 'final',
         colorAttachments: [
@@ -1572,28 +1681,54 @@ export class Renderer {
     this.ui.stats.cpuMs = uiMs;
 
     if (timing && this.queryResolve && this.queryRead) {
-      encoder.resolveQuerySet(timing, 0, 2, this.queryResolve, 0);
-      encoder.copyBufferToBuffer(this.queryResolve, 0, this.queryRead, 0, 16);
+      const queries = perPass ? passNames.length * 2 : 2;
+      encoder.resolveQuerySet(timing, 0, queries, this.queryResolve, 0);
+      encoder.copyBufferToBuffer(this.queryResolve, 0, this.queryRead, 0, queries * 8);
     }
     device.queue.submit([encoder.finish()]);
-    if (timing && this.queryRead) this.readTiming(this.queryRead);
+    if (timing && this.queryRead) this.readTiming(this.queryRead, perPass ? passNames : null);
     if (this.options.debug) {
       void device.popErrorScope().then((e) => {
         if (e) this.reportError(`帧验证错误：${e.message}`);
       });
     }
+    this.qualityControl?.rendered(this);
     stats.cpuMs = performance.now() - t0;
   }
 
-  private readTiming(buffer: GPUBuffer): void {
+  /** 画质档现在是哪一档、3D 的像素比是多少（RendererOptions.quality 给了才有；调试的读数上标出来用） */
+  get quality(): { level: string; source: string; ratio: number | null; label: string } | null {
+    const q = this.qualityControl;
+    return q === null ? null : { level: q.profile.level, source: q.profile.source, ratio: q.ratio, label: q.label() };
+  }
+
+  /** passes：按遍量时这一帧各遍的名字（第 i 遍的时间戳在第 2i、2i+1 个）；只量整帧时为 null（时间戳在第 0、1 个） */
+  private readTiming(buffer: GPUBuffer, passes: string[] | null): void {
     this.queryBusy = true;
-    buffer.mapAsync(GPUMapMode.READ).then(
+    const count = passes === null ? 2 : passes.length * 2;
+    buffer.mapAsync(GPUMapMode.READ, 0, count * 8).then(
       () => {
-        const t = new BigInt64Array(buffer.getMappedRange());
-        const ns = Number(t[1]! - t[0]!);
+        const t = new BigInt64Array(buffer.getMappedRange(0, count * 8));
+        const ns = Number(t[count - 1]! - t[0]!);
+        let perPass: Record<string, number> | null = null;
+        if (passes !== null) {
+          // 一遍的时间 = 它的结尾 − 上一遍的结尾（第一遍从自己的开头算）。不用"结尾 − 自己的开头"：分块渲染的显卡（手机）上，
+          // 各遍开头的时间戳在命令被读到时就写了、都挤在帧的开头，只有结尾的时间戳等这一遍真的画完才写（Pixel 9a 上量过）。
+          // 这样各遍加起来正好是整帧；上一遍收尾的活（多重采样的解析、写回）会算在下一遍头上
+          perPass = {};
+          let prev = t[0]!;
+          for (let i = 0; i < passes.length; i++) {
+            const end = t[i * 2 + 1]!;
+            const d = Number(end - prev);
+            // 个别驱动偶尔给出倒着的一对：那一遍这一次不算
+            if (d >= 0 && d < 1e9) perPass[passes[i]!] = (perPass[passes[i]!] ?? 0) + d / 1e6;
+            if (end > prev) prev = end;
+          }
+        }
         buffer.unmap();
         this.queryBusy = false;
         if (ns > 0 && ns < 1e9) {
+          if (perPass !== null) this.stats.gpuPassMs = perPass;
           const ms = ns / 1e6;
           this.gpuMsSmooth = this.gpuMsSmooth === null ? ms : this.gpuMsSmooth * 0.9 + ms * 0.1;
           this.stats.gpuMs = this.gpuMsSmooth;

@@ -12,6 +12,9 @@
 //     "sheetClips": { "Idle": "idle_sword", "Run": "run_sword", "Attack1": "sword_combo_1", "Death": "death" }
 //                                                             （可选）接触表上放哪几段：槽名 → 片段名。不写用 DEFAULT_SHEET_CLIPS；
 //                                                             单个角色要换（首领用重兵器那套）在它的 meta.json 里写同名的键
+//     "ktx2": true                                            （可选）这个游戏的角色（char-rig、chars）和道具（prop）的贴图缺省压成 KTX2（ktx2.ts；
+//                                                             也可以写 { "block": 4, ... }）。单个角色在 meta.json 里写 "ktx2": false 不压，
+//                                                             命令行的 --no-ktx2 也不压
 //   }
 //
 // 路径都相对宿主仓库的根，用 / 分隔，不许是绝对路径、不许出根（..）。认不出的键报错（多半是拼错了）。
@@ -20,6 +23,8 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ClipData, SkeletonData } from '@dream/format';
 import type { HumanoidRig, RigExtras } from '@dream/anim';
+import { parseKtx2 } from './ktx2';
+import type { Ktx2Options } from './ktx2';
 import { repoRoot } from './paths';
 
 /** 宿主配置的文件名（在宿主仓库的根上） */
@@ -42,6 +47,8 @@ export interface HostConfig {
   clipLibrary: string;
   /** 接触表上放哪几段（槽名 → 片段名）；没写用 DEFAULT_SHEET_CLIPS */
   sheetClips?: SheetClips;
+  /** 角色和道具的贴图缺省压成 KTX2（选项见 ktx2.ts）；没写 = 不压 */
+  ktx2?: Ktx2Options;
 }
 
 /** 接触表的片段：槽名（Idle / Run / Fight / Attack1 / Death）→ 代码片段名，按写的顺序排 */
@@ -74,7 +81,7 @@ export function sheetClipsFor(meta: Record<string, unknown> | undefined, metaWhe
 }
 
 const REQUIRED = ['name', 'clipKind', 'charactersDir', 'propsDir', 'generatedBy', 'clipLibrary'] as const;
-const OPTIONAL = ['propsBake', 'sheetClips'] as const;
+const OPTIONAL = ['propsBake', 'sheetClips', 'ktx2'] as const;
 const PATHS = new Set<string>(['charactersDir', 'propsDir', 'clipLibrary']);
 
 /** 查一份宿主配置（JSON.parse 的结果）。不对就抛错，说清楚是哪个键、该怎么写 */
@@ -105,6 +112,8 @@ export function parseHostConfig(raw: unknown, file = HOST_CONFIG_FILE): HostConf
   if (bake !== undefined) cfg.propsBake = bake;
   const sheet = parseSheetClips(o.sheetClips, file);
   if (sheet !== undefined) cfg.sheetClips = sheet;
+  const ktx2 = parseKtx2(o.ktx2, file);
+  if (ktx2 !== undefined) cfg.ktx2 = ktx2;
   return cfg;
 }
 
@@ -132,6 +141,19 @@ let cached: HostConfig | undefined;
 export function hostConfig(): HostConfig {
   cached ??= readHostConfig();
   return cached;
+}
+
+/** 宿主配置里的 KTX2 缺省（没有宿主配置文件时——引擎单独检出——就是不压） */
+export function hostKtx2(): Ktx2Options | undefined {
+  return existsSync(join(repoRoot, HOST_CONFIG_FILE)) ? hostConfig().ktx2 : undefined;
+}
+
+/**
+ * 这个角色的贴图压不压 KTX2：它的 meta.json 写了 ktx2（true / false / 选项）用它的，没写用宿主配置的。
+ * host 是取宿主缺省的函数（测试里给替身：结果不该跟着跑测试的那个仓库的配置变）
+ */
+export function ktx2For(meta: Record<string, unknown> | undefined, metaWhere = 'meta.json', host: () => Ktx2Options | undefined = hostKtx2): Ktx2Options | undefined {
+  return meta?.ktx2 !== undefined ? parseKtx2(meta.ktx2, metaWhere) : host();
 }
 
 /** 宿主仓库里的一个路径（配置里的相对路径 → 绝对路径） */

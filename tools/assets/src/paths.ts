@@ -1,4 +1,5 @@
 // 宿主仓库内的固定路径，以及 .wxm 读写。
+import { reorderModel } from './reorder';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,8 +22,12 @@ export function firstExisting(candidates: string[]): string | undefined {
   return candidates.find((p) => existsSync(p));
 }
 
-export function writeModel(file: string, model: ModelData): number {
-  const bytes = encodeModel(model);
+/**
+ * 写一个 .wxm，返回字节数。写之前把三角形和顶点重排一遍（reorder.ts：画面不变，显卡省时间）；
+ * reorder: false 不排（对照用，或者别处按顶点编号存了数据的时候）
+ */
+export function writeModel(file: string, model: ModelData, options: { reorder?: boolean } = {}): number {
+  const bytes = encodeModel(options.reorder === false ? model : reorderModel(model));
   ensureDir(dirname(file));
   writeFileSync(file, bytes);
   return bytes.byteLength;

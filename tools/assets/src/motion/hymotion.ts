@@ -34,6 +34,7 @@ import {
   qConj,
   qDot,
   qFromBasis,
+  qFromTo,
   qMul,
   qNormalize,
   qRotate,
@@ -47,6 +48,7 @@ import {
   blendToPose,
   contactPoints,
   crossfadeLoop,
+  followGround,
   liftPerFrame,
   lowestPoint,
   type BlendReport,
@@ -271,6 +273,65 @@ export function rotateMotion(m: HyMotion, yaw: number): HyMotion {
   };
 }
 
+/**
+ * 估"上"的方向（视频里采的动作用：镜头带俯仰、歪了的时候，估出来的人整个跟着歪几度，走动时还会顺着斜面爬高）。
+ * 依据：踩实了的脚都在同一个平面（地面）上。取每只脚"不怎么动、也没有比另一只脚高出一截"的那些帧的脚踝位置，
+ * 最小二乘拟合 y = a·x + b·z + c，法线 (−a, 1, −b) 就是"上"。人只在一个方向上走动时另一个方向的斜率定不出来：
+ * 给 a、b 加一点往 0 拉的力（相当于每个方向上至少要有十几厘米的散布才算数），定不出来的那个方向就当它是平的。
+ * （试过用脚底的朝向估：单目估计的脚总是往下勾十来度，估出来的"歪"大了一倍，不能用。）
+ * 踩实的帧太少（不到 6 个）返回 null。tilt 是它和 +Y 的夹角（度）
+ */
+export function estimateUp(m: HyMotion): { up: Vec3; tilt: number; frames: number } | null {
+  const names = (v: string | string[] | undefined): string[] => (v === undefined ? [] : Array.isArray(v) ? v : [v]);
+  const feet = (['foot_l', 'foot_r'] as const).map((k) => names(m.rig.map[k]).map((n) => m.rig.jointNames.indexOf(n)).find((j) => j >= 0) ?? -1);
+  if (feet.some((j) => j < 0)) return null;
+  const world = m.rotations.map((row, f) => fkChain(m.rig.parents, row, m.pelvis[f]!, m.offsets));
+  const pts: Vec3[] = [];
+  for (const [k, j] of feet.entries()) {
+    const other = feet[1 - k]!;
+    for (let f = 0; f < m.frames; f++) {
+      const f0 = Math.max(0, f - 1), f1 = Math.min(m.frames - 1, f + 1);
+      const a = world[f0]!.pos[j]!, b = world[f1]!.pos[j]!;
+      const speed = (Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) * m.fps) / (f1 - f0 || 1);
+      const p = world[f]!.pos[j]!;
+      if (speed < 0.2 && p[1] < world[f]!.pos[other]![1] + 0.08) pts.push(p);
+    }
+  }
+  if (pts.length < 6) return null;
+  // 去掉均值之后解 2 × 2 的正规方程（带岭回归项）
+  const mean = [0, 1, 2].map((k) => pts.reduce((s2, p) => s2 + p[k]!, 0) / pts.length);
+  let sxx = 0, szz = 0, sxz = 0, sxy = 0, szy = 0;
+  for (const p of pts) {
+    const x = p[0] - mean[0]!, y = p[1] - mean[1]!, z = p[2] - mean[2]!;
+    sxx += x * x;
+    szz += z * z;
+    sxz += x * z;
+    sxy += x * y;
+    szy += z * y;
+  }
+  const ridge = pts.length * 0.12 * 0.12;
+  const A = sxx + ridge, B = sxz, C = szz + ridge;
+  const det = A * C - B * B;
+  const a = (sxy * C - szy * B) / det, b = (szy * A - sxy * B) / det;
+  const l = Math.hypot(a, 1, b);
+  const up: Vec3 = [-a / l, 1 / l, -b / l];
+  return { up, tilt: (Math.acos(Math.max(-1, Math.min(1, up[1]))) * 180) / Math.PI, frames: pts.length };
+}
+
+/** 整段转一下，让 up 这个方向变成 +Y（以第 0 帧的骨盆为轴心） */
+export function levelMotion(m: HyMotion, up: Vec3): HyMotion {
+  const q = qFromTo(up, [0, 1, 0]);
+  const pivot = m.pelvis[0]!;
+  return {
+    ...m,
+    rotations: m.rotations.map((row) => row.map((r, j) => (j === 0 ? qNormalize(qMul(q, r)) : r))),
+    pelvis: m.pelvis.map((p) => {
+      const d = qRotate(q, [p[0] - pivot[0], p[1] - pivot[1], p[2] - pivot[2]]);
+      return [pivot[0] + d[0], pivot[1] + d[1], pivot[2] + d[2]];
+    }),
+  };
+}
+
 /** 以哪一刻的朝向为"正前方"：开头、结尾、全片平均，或某一秒（例如出招的那一刻） */
 export type FaceMode = 'start' | 'end' | 'mean' | number;
 
@@ -348,9 +409,10 @@ export interface ImportOptions {
   root?: 'detrend' | 'strip' | 'keep';
   /**
    * 贴地：true（缺省）= 整段按全片最低的脚 / 膝平移一个常数；false = 不贴；
-   * 'per-frame' = 逐帧贴地（陷进地面的帧把髋抬上来，只抬不压、前后抹平，见 post.ts 的 liftPerFrame）
+   * 'per-frame' = 逐帧贴地（陷进地面的帧把髋抬上来，只抬不压、前后抹平，见 post.ts 的 liftPerFrame）；
+   * 'follow' = 跟着地面走（视频里采的动作：先按前后半秒里踩地的高度把慢慢的飘、沉挪回去，再逐帧贴地；见 post.ts 的 followGround）
    */
-  ground?: boolean | 'per-frame';
+  ground?: boolean | 'per-frame' | 'follow';
   /** 标成循环片段：loopMode 'blend'（缺省）末尾 loopBlend 秒渐变回第 0 帧；'crossfade' 首尾各取 loopBlend 秒交叉淡化（片段短这么多） */
   loop?: boolean;
   loopBlend?: number;
@@ -373,8 +435,10 @@ export interface ImportReport {
   lowestMax: number;
   /** 最低接触点是膝盖的帧数（跪姿） */
   kneeFrames: number;
-  /** 逐帧贴地抬了多少（只在 ground = 'per-frame' 时有） */
+  /** 逐帧贴地抬了多少（只在 ground = 'per-frame' / 'follow' 时有） */
   lift?: LiftReport;
+  /** 跟着地面走时挪得最多的那一帧挪了多少（米；只在 ground = 'follow' 时有） */
+  follow?: number;
   blendIn?: BlendReport;
   blendOut?: BlendReport;
 }
@@ -420,7 +484,14 @@ export function importMotion(m: HyMotion, target: SkeletonData, options: ImportO
   let groundShift = 0;
   let lows = lowestContacts(target, clip, times);
   let lift: LiftReport | undefined;
-  if (options.ground === 'per-frame') {
+  let follow: number | undefined;
+  if (options.ground === 'follow') {
+    const fr = followGround(target, clip);
+    follow = fr.follow.max;
+    const r = liftPerFrame(target, fr.clip);
+    clip = r.clip;
+    lift = r.lift;
+  } else if (options.ground === 'per-frame') {
     const r = liftPerFrame(target, clip);
     clip = r.clip;
     lift = r.lift;
@@ -455,6 +526,7 @@ export function importMotion(m: HyMotion, target: SkeletonData, options: ImportO
       lowestMax: Math.max(...lows.map((l) => l.y)),
       kneeFrames: lows.filter((l) => l.knee).length,
       ...(lift ? { lift } : {}),
+      ...(follow !== undefined ? { follow } : {}),
       ...(blendIn ? { blendIn } : {}),
       ...(blendOut ? { blendOut } : {}),
     },

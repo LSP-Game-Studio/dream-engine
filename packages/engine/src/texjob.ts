@@ -2,6 +2,7 @@
 // 这里是纯逻辑：解图、缓存、时钟都由调用方给（Worker 里是 createImageBitmap + OffscreenCanvas、IndexedDB；测试给替身）。
 import { encodeMipChain, usesAlpha } from './texcodec';
 import type { BlockFormat, EncodedLevel } from './texcodec';
+import type { BlockCaps, Ktx2Image, Ktx2Target } from './ktx2';
 
 /** 编码器改了、同样的输入编出来的块不一样了就加一：旧的缓存不再认 */
 export const CODEC_VERSION = 1;
@@ -18,6 +19,11 @@ export interface TexJob {
   pixels?: Uint8Array;
   width?: number;
   height?: number;
+  /**
+   * bytes 是一张 KTX2（ktx2.ts）：不解图、不压，按设备支持的格式转码。给了这一项，format / srgb / cache 不起作用，
+   * 结果的 format 是实际转成的格式
+   */
+  ktx2?: BlockCaps;
 }
 
 export interface TexResult {
@@ -31,6 +37,9 @@ export interface TexResult {
   alpha: boolean;
   /** 是从本地缓存取的（没有重新压） */
   cached: boolean;
+  /** 只有 KTX2 转码的活有：转成了哪种格式（'rgba8' 时 levels 里是像素）、文件说自己是不是 sRGB */
+  format?: Ktx2Target;
+  srgb?: boolean;
   levels: EncodedLevel[];
   /** 这个活在线程里花了多少毫秒 */
   ms: number;
@@ -50,6 +59,8 @@ export interface TexEnv {
   cacheGet(key: string): Promise<CachedTex | null>;
   cachePut(key: string, value: CachedTex): Promise<void>;
   now(): number;
+  /** 转一张 KTX2（环境里有转码器才给；texworker.ts 第一次用到时才载 vendor/basis 的那个模块） */
+  transcode?(bytes: Uint8Array, caps: BlockCaps): Promise<Ktx2Image>;
 }
 
 /** 字节串的指纹：两个不同起点的 FNV-1a（合起来 64 位）。只用来当缓存的键，不防人为构造的碰撞 */
@@ -77,6 +88,12 @@ const fail = (id: number, reason: string, ms: number): TexResult => ({ id, ok: f
 export async function runJob(job: TexJob, env: TexEnv): Promise<TexResult> {
   const t0 = env.now();
   try {
+    if (job.ktx2 !== undefined) {
+      if (job.bytes === undefined) return fail(job.id, 'KTX2 的活没有给文件字节', env.now() - t0);
+      if (env.transcode === undefined) return fail(job.id, '这个环境里没有 KTX2 转码器', env.now() - t0);
+      const img = await env.transcode(job.bytes, job.ktx2);
+      return { id: job.id, ok: true, width: img.width, height: img.height, alpha: img.alpha, cached: false, format: img.format, srgb: img.srgb, levels: img.levels, ms: env.now() - t0 };
+    }
     const key = job.cache ? cacheKey(job) : '';
     if (job.cache) {
       const hit = await env.cacheGet(key).catch(() => null);

@@ -12,9 +12,12 @@ packages/engine    WebGPU renderer                               knows no game r
 packages/anim      skeleton, clips, IK, pose language, feedback   no DOM, no GPU
 packages/ui        UI tree, layout, hit-testing, gestures         no DOM, no GPU
 packages/procgen   procedural geometry, mannequin, validation     outputs format data only
+packages/i18n      text lookup by source string, language choice  no DOM, no GPU
 tools/shot         headless screenshots and storyboards
 tools/assets       GLB → .wxm, re-rigging, LODs, portraits, contact sheets (Node only)
-apps/gallery       test pages: pbr, crowd, feedback, model, texcodec, ui
+tools/i18n         extract translatable strings, check tables, probe a page for untranslated text
+tools/comfy        ComfyUI driver: client, model registry, doctor, image/sound generation (plain JS, no deps)
+apps/gallery       test pages: pbr, crowd, feedback, model, texcodec, ui, sprites
 ```
 
 Packages export `src/*.ts` directly. Nothing is compiled or published. Import generic moves and procgen tools by subpath: `@dream/anim/moves/locomotion`, `@dream/procgen/<file>`.
@@ -49,12 +52,108 @@ node tools/shot/shot.mjs --app gallery --path "/?page=pbr&bare=1&t=1" --out tool
 
 For performance claims, read `renderer.stats` (CPU ms, GPU ms, draw calls, instances, triangles) or the gallery's own readouts (`?page=crowd`, `?page=feedback&n=1000`). Say which machine and resolution the numbers came from, and do not quote numbers you did not measure.
 
+To measure frame time over a few seconds, use `tools/shot/perf.mjs`. It writes a JSON reading (frame interval percentiles, late frames, `cpuMs`, `gpuMs`, draw calls, triangles, canvas size) to `tools/shot/out/perf/<label>.json` and prints a one-line summary:
+
+```sh
+node tools/shot/perf.mjs --app gallery --path "/?page=crowd&n=300&bare=1" --label crowd300
+node tools/shot/perf.mjs --app gallery --path "/?page=crowd&n=300&bare=1&passes=1" --device --rotate landscape --label crowd300-phone
+```
+
+- Headless numbers are good for CPU time only. Frame pacing and GPU time must come from a real device.
+- `--device` runs the page in Chrome on an Android phone connected over USB (USB debugging on, `adb` on PATH; `tools/shot/device.mjs` explains the setup). `shot.mjs --device` takes the screenshot there. The tools open their own tab and close it.
+- **A phone's GPU scales its clock with load**, so GPU milliseconds do not shrink in proportion to the work removed. On devices where the clock is readable the reading includes `gpuClock` and `gpuAtTopMs` (time scaled to the top frequency). Compare `gpuAtTopMs`, not `gpuMs`, between two variants.
+- `RendererOptions.passTiming` (gallery: `passes=1`) splits GPU time per pass into `stats.gpuPassMs`. A pass's time is measured from the end of the previous pass, because tile-based GPUs write the begin timestamps early; work that finishes a pass (an MSAA resolve) is charged to the next one.
+- `--profile` records a CPU profile while sampling and reports, for the late frames only, which functions the main thread spent its time in and how busy it was inside each one (`longFrames` in the reading; the `.cpuprofile` is saved next to it). Use it when `cpuMs` is small but the frame interval has spikes: a late frame whose `busyMs` is far below its length was not spent in JavaScript (a GPU frame that missed vsync, or the browser waiting on the GPU process). `--eval` can wrap `GPUDevice.prototype` methods to log resource creation with timestamps and `--after` can return the log, to line events up with `longFrames.spans`.
+- Phones heat up. `--cool <°C>` waits for the battery to cool before sampling; the reading records battery temperature and the system thermal status before and after.
+- The gallery pages share URL switches for this (`samples=1`, `compact=1`, `ratio=`, `compress=1`, `passes=1`; see `rendererOptions` in `apps/gallery/src/main.ts`).
+
 ## What a game page must provide
 
 - `window.__ready = true` once the first frames are drawn.
 - `window.__error = '<reason>'` on failure. Pass `onError` to `Renderer.create` and route it there.
 - `window.__game.tick` and `window.__game.step(n)` if storyboards are wanted.
+- `window.__stats` (a function returning `renderer.stats`) is what `perf.mjs` reads every frame. `Renderer.create` sets it for the first renderer on a page that has not set its own, so a game gets it for free.
 - Freeze parameters of its own (a seed, a tick to stop at) so screenshots of gameplay are repeatable.
+
+## Phones and tablets: the quality profile
+
+A renderer created with defaults (4x MSAA, full rgba16float targets, pixel ratio up to 2, 2048 shadows with 3x3 taps) is too heavy for a phone GPU, whatever the scene. `packages/engine/src/quality.ts` picks a profile per device and applies it; `governor.ts` adds dynamic resolution.
+
+The one-line way is to let the renderer run it:
+
+```ts
+const r = await Renderer.create(gpu, { quality: 'auto', qualityParams: new URLSearchParams(location.search), onError });
+```
+
+`r.quality` then reports the level, how it was chosen and the current scene ratio. Measured on a Pixel 9a (Mali, landscape, GPU ms at the top clock) with nothing else changed in the games: a 100-enemy crowd 20.5 → 8.8 (44 → 59 fps), a 600-unit battle 14.6 → 7.5 (48 → 59 fps), a 2,600-triangle PBR scene with ambient occlusion 11.8 → 3.2.
+
+A game that wants to own the timing (its own settings screen, its own render scale) uses the controller directly:
+
+```ts
+import { createQuality } from '@dream/engine';
+const q = createQuality(window, new URLSearchParams(location.search));   // detect device + pick low | mid | high
+const r = await Renderer.create(gpu, { ...q.options, onError });          // samples / compactHdr: creation time only
+q.frame(r, canvas.clientWidth, canvas.clientHeight, frameMs);             // every frame, before r.render
+q.rendered(r);                                                            // every frame, after r.render (GPU time for the governor)
+```
+
+- Desktop picks `high`, which is inert: `q.options` is `{}` and `q.frame` never writes to the renderer, so the pixels are the same as without it. Phones get `low`, tablets `mid` (coarse pointer; short side under 600 CSS px = phone).
+- A profile only lowers what the game set (pixel ratio, shadow size and taps, bloom, AO, SSR, volumetric) and restores it when the level goes back up. The vignette is left alone at every level: it costs next to nothing and some games use it as the edge of what the player can see. A game can change individual numbers of a level with `qualityProfiles` (e.g. `{ low: { scenePixelBudget: 0.9e6 } }`). Values the game changes later are picked up as its new intent. The outline stays the game's unless a profile override sets it (`createQuality(w, params, { profiles: { low: { outline: 'none' } } })`).
+- URL overrides passed through `params`: `q=low|mid|high|auto`, `sr=<ratio>`, `rt=compact|full`, `dr=0`. The gallery's `crowd` and `pbr` pages take the same (`q` absent = off) and print the profile and scene ratio in their status line.
+- Phone numbers must be measured on a phone with `tools/shot/perf.mjs --device`. Headless runs on a desktop say nothing about phone GPU time.
+
+## 2D and 2.5D games: image sprites
+
+`renderer.sprites` (`packages/engine/src/sprites.ts`) draws RGBA images inside the scene: board tiles, cards, character art.
+
+- Fill the atlas by key: `sprites.image(key, bitmap)` for a loaded image, `sprites.paint(key, w, h, draw)` to paint one with a 2D canvas. The same key again replaces the content. `release(key)` frees the slot. The atlas grows 1024 → 2048 → 4096; an image that still does not fit returns `null`, is counted in `sprites.rejected` and logged once.
+- Draw with layers: `const layer = sprites.layer(order, { space })`, then every frame `layer.begin()` and `layer.put(image, { x, y, w, h, anchorX, anchorY, angle, flipX, opacity, tint, flash, add, uv })`. Layers draw by `order`, instances in the order put. `space: 'plane'` (default) lays quads in a world plane, by default the ground seen from above: plane (x, y) = world (x, 0, −y), +x right and +y up on screen. `space: 'billboard'` faces the camera around a world anchor and is hidden behind nearer scene geometry.
+- `camera.fit2d(x, y, viewHeight)` points the camera straight down so that `viewHeight` world units fill the canvas height; with `viewHeight` = the canvas height in CSS pixels, one world unit is one CSS pixel. `camera.screenTo2d` and `camera.toScreen2d` convert between pixels and plane coordinates.
+- Sprites draw in the composite pass, under ribbons, beams and particles and under the final-pass overlays (float text, labels, UI). Bright sprites (`tint` above 1, `add: 1`) reach the bloom. A frame without sprites renders the same pixels as before.
+- The default post-processing is tuned for ink-wash 3D scenes and will change an image's colours. For art that must come out as authored, set `outline.mode = 'none'`, `post.tonemap = 'soft'`, `post.palette = 0`, `post.paper = 0`, `post.contrast = 1`, `post.saturation = 1`, `post.vignette = 0`, `fog.opacity = 0`, and `renderer.background` for the clear colour. Values up to 0.75 (linear) then pass through unchanged.
+- Gallery: `?page=sprites` (`t=` freezes, `n=` adds that many moving sprites for timing).
+
+## Languages
+
+Games are written in one language (Chinese today) and translated without changing the source text. `@dream/i18n` (`packages/i18n`) looks a sentence up by its source string:
+
+```ts
+import { pickLanguage, setLanguage, t, language, missing } from '@dream/i18n';
+import en from '../../../locales/en.json';
+
+const lang = pickLanguage({ search: location.search, stored: localStorage.getItem('lsp-lang'), preferred: navigator.languages, supported: ['zh', 'en'], fallback: 'en' });
+setLanguage(lang, { en });                          // before anything is drawn
+window.__i18n = { language, missing };              // lets tools/i18n/probe.mjs read what was not translated
+label.text = t('攻击力 +{n}', { n: 3 });            // source language: returned as is; otherwise the table's translation
+```
+
+- Call `t()` where the text is shown, never at module load (`const TITLE = t('标题')` at top level freezes the language of that moment). Data tables (items, cards, moves) keep plain source strings; the code that displays them calls `t(item.name)`.
+- Variables are `{name}`; do not build the sentence with a template literal, because the assembled string is not in the table. A translation can pick a word by count: `{n|turn|turns}`.
+- The language comes from `?lang=`, then the stored choice, then the browser's preferences, then the fallback. The portal passes its own language as `?lang=`.
+- Give the player a switch on the title screen or in the settings. Label it with `languageName(<the other language>)` (each language in its own script: "English", "中文"; not translated, and `probe.mjs` does not count these names as untranslated text). On press, store the choice under `lsp-lang` and `location.replace(languageUrl(location.href, chosen))`: the address must change too, because `?lang=` outranks the stored choice and a page opened from the portal carries it. Reloading is the simple way (tables, per-language layout and glyph atlases all start over); put the switch where a reload loses nothing, or save first.
+- Mark what is translatable so the tools can see it: a `t('…')` call, or a line `// i18n: strings` in a data file (every source-language string in it is translatable). Text for developers needs no translation: anything inside `new Error(…)`, `console.*`, `assert*` or a call listed in `"i18n": { "devCalls": […] }` of the host `package.json`; a line ending in `// i18n-ignore`; a whole file with `// i18n: dev`.
+- Run from the host root:
+
+```sh
+node engine/tools/i18n/extract.mjs        # collect source strings into locales/<lang>.json (keeps existing translations)
+node engine/tools/i18n/check.mjs          # unhandled source-language strings, untranslated entries, lost {variables}; exit 1 if any
+node engine/tools/i18n/probe.mjs --lang en --path "/?seed=7&at=30"   # open the page in that language and list source-language text that still reached the screen
+```
+
+- `check.mjs` is static and cannot see a sentence assembled at run time or a `t(variable)` that was never wrapped; `probe.mjs` catches those on the page: it records text drawn to 2D canvases (all engine text goes through one), text in the DOM, and the page's `missing()` list. A language is done when both pass on every screen the game has, and the source-language build still renders the same pixels.
+- Translated text has a different length. Look at the screenshots `probe.mjs` saves; a table that passes the checks can still overflow a button.
+- Game-specific strings that live outside the code (content YAML) are exported by the game into a JSON array and listed under `"i18n": { "extra": […] }`.
+
+## Build version
+
+Every game build carries one version string, so a playtester can say exactly which build they played.
+
+- The round lives in the game repo's root `package.json` as `"round": "m2"` (letters, digits and dots; no hyphen). `BUILD_ROUND` in the environment overrides it. Bump it when a new playtest round starts; nothing else needs editing.
+- The id is `<round>-<short hash>`, plus `-dirty` when the working tree had uncommitted changes. The label people see is `<round> · <short hash>` (`*` when dirty); the dev server shows `dev · <round>`.
+- Add `buildInfo()` from `@dream/buildinfo` to the game's Vite plugins. It defines the compile-time constant `__BUILD__` (a `BuildInfo` object), writes `build.json` into the build output, and serves `/build.json` in dev.
+- Call `mountBuildBadge(__BUILD__, { corner })` from `@dream/buildinfo/badge` once at startup. It sets `window.__BUILD__` and shows a small corner badge that copies the id when clicked. The badge is a DOM node outside the game's own UI layout; pick a corner the HUD does not use. On touch screens (coarse pointer) it is smaller and display-only by default, so where a phone layout leaves no free corner it never takes a tap meant for a game control (`touch: 'button'` makes it clickable there too). With `?bare=1` in the URL it is not shown, so screenshot comparisons stay clean.
+- A game that already prints a version somewhere (title, pause screen) reads it from `__BUILD__`, so every place shows the same string.
+- Do not deploy a build without a valid `build.json`, and do not deploy a dirty build unless you mean to.
 
 ## Finding the host repo
 
@@ -68,11 +167,16 @@ Run from the host repo root:
 pnpm --filter @dream/assets-tool exec tsx src/cli.ts <command>
 ```
 
-- `convert`, `char-import`, `char-rig`, `char-lod`, `chars`, `portraits`, `motion-import` produce data; `verify`, `inspect --json`, `render`, `strip` let you check it. Details are in `tools/assets/README.md`.
+- `convert`, `prop`, `char-import`, `char-rig`, `char-lod`, `chars`, `portraits`, `motion-import` produce data; `verify`, `inspect --json`, `render`, `strip` let you check it. Details are in `tools/assets/README.md`.
 - Per-game paths and names come from `dream.assets.json` at the host root. Unknown or missing keys are errors.
+- Generated props, weapons and buildings go through `prop`, not `convert`: it reduces them to a triangle budget (`--triangles`), sizes and pads their textures and reorders triangles for the GPU. Generated meshes put all their shape into geometry (6k–30k triangles for a prop); budgets and the phone measurements behind them are in `tools/assets/README.md` under "静态道具". `writeModel` (`tools/assets/src/paths.ts`) reorders triangles and vertices of every `.wxm` it writes (`reorder.ts`): same triangles, but on a Mali phone a scene of unordered generated meshes cost 30 % more GPU time, and a crowd of unordered 12k-triangle characters four times more. `inspect` prints each mesh's vertex transform ratio (ordered meshes are below 1.3, decimator output is above 3), `verify` reminds you about unordered meshes, and `reorder <a.wxm ...>` fixes a file that was written some other way.
+- Textures can ship as KTX2 instead of WebP: `--ktx2` on `convert` / `prop` / `char-rig`, `"ktx2": true` in a character's `meta.json`, or `ktx2 <a.wxm ...>` for existing files. The engine transcodes them on the device to ASTC (phones) or BC7 (desktop) in milliseconds, so nothing is decoded and re-compressed after download. On a Pixel 9a one scene's texture uploads went from 214.8 MB (WebP, uncompressed) or 73.5 MB (compressed on the device, 7.2 s to first frame) to 51.9 MB with 3.7 s to first frame; the model files grow by about a third (14.6 → 19.8 MB; textures alone by 60 %). Pick the block size by art style: 6x6 (default) for photographic PBR textures seen up close, `{ "block": 8 }` for flat-colour toon characters seen from a top-down camera, whose WebP files are so small that 6x6 would triple them. A game-wide default goes in `dream.assets.json` (`"ktx2": { "block": 8 }`). A game that reads a model texture's pixels itself (`createImageBitmap`) cannot read KTX2: leave that texture as WebP or move the edit into the asset pipeline. Details and numbers are in `tools/assets/README.md` under "贴图压成 KTX2".
+- Normal maps: red points towards +u, green towards +v (down the image). PBR materials use them; a toon material uses one too when it is given `normalTexture` (off otherwise: no change for existing materials). A model material with only a normal texture is uploaded as toon; `ormTexture`, `roughness` or `metallic` make it PBR. Toon characters opt in with `normalMap: true` in `meta.json`; tune with `material.setNormalStrength` (about 0.5 keeps cel bands from breaking up on cloth).
 - After generating or re-rigging a character, open its contact sheet (`<id>.png`, `<id>.lods.png`) before using it. Broken generations are visible there and nowhere earlier.
 - Conventions: right-handed, Y up, metres, characters face +Z with feet at y = 0. A sword's grip is at the origin with the blade along +Y; a gun's barrel points along +X.
 
 ## Writing motion
 
-Motions are code, not files. Use `ClipBuilder` from `packages/anim/src/author.ts`: `key(time, pose, options)`, `marker(name, time)`, `build()`. Vectors are right / up / forward in the character's frame, angles in degrees. Check arm reach and joint limits with `packages/anim/src/anatomy.ts`. Preview with the asset tool's `strip` command or a gallery page, and look at the result.
+A motion can also start from a video (a real performance, or a clip from a video generation model used as a motion template): ComfyUI's SAM 3D Body nodes estimate the pose per frame and export a GLB, and `motion-import <that.glb> <out.json|out.wxm> --render <character>` retargets it like the text-to-motion sources, levelling a tilted camera and pinning the feet back to the ground by default. The steps, what makes a video usable and the known limits are in `tools/assets/README.md` under "从视频里采动作". To watch a clip in the real renderer: `?page=model&src=<character.wxm>&clip=<out.wxm>&weapon=<weapon.wxm>` in the gallery.
+
+Otherwise motions are code, not files. Use `ClipBuilder` from `packages/anim/src/author.ts`: `key(time, pose, options)`, `marker(name, time)`, `build()`. Vectors are right / up / forward in the character's frame, angles in degrees. Check arm reach and joint limits with `packages/anim/src/anatomy.ts`. Preview with the asset tool's `strip` command or a gallery page, and look at the result.

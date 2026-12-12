@@ -37,13 +37,15 @@ AI 代理没法在编辑器里拖东西，也没法瞄一眼视口。它能做�
 | 包 | 内容 | 约束 |
 |---|---|---|
 | `@dream/format` | 网格、骨架、动画、材质的数据格式和 `.wxm` 容器 | 与渲染器无关 |
-| `@dream/engine` | WebGPU 渲染器。两条着色的路（卡通和物理），另有阴影、水面、粒子和拖尾、地面标记、飘字、血条、界面层、后处理、BC7 / ASTC 贴图压缩 | 不知道游戏规则 |
+| `@dream/engine` | WebGPU 渲染器。两条着色的路（卡通和物理），另有阴影、水面、粒子和拖尾、图片精灵（2D / 2.5D 的游戏）、地面标记、飘字、血条、界面层、后处理、BC7 / ASTC 贴图压缩 | 不知道游戏规则 |
 | `@dream/anim` | 标准人形骨架、片段采样与混合、IK、弹簧链、姿势描述语言、重定向（Mixamo、Unreal、SMPL-H、SOMA）、播放器、程序化反馈、人群共享的姿势库、通用动作 | 不依赖 DOM / GPU |
 | `@dream/ui` | 界面树、布局、命中测试、手势，产出绘制清单 | 不依赖 DOM / GPU |
 | `@dream/procgen` | 程序化几何的工具箱、人台、网格校验 | 只产出 `format` 数据 |
 | `tools/shot` | 截图自检和分镜 | 输出写在宿主仓库的 `tools/shot/out/` |
 | `tools/assets` | 资产管线：GLB → `.wxm`、生成角色的减面与重绑、细节层级、头像、动作导入、接触表（[说明](tools/assets/README.md)） | 只在 Node 里跑 |
-| `apps/gallery` | 测试页：`pbr`、`crowd`、`feedback`、`model`、`texcodec`、`ui` | |
+| `tools/buildinfo` | 构建版本号：轮次 + 提交拼成一个版本号；一个 Vite 插件（注入 `__BUILD__`、写 `build.json`）和一个点了能复制的角标 | 纯 JS，没有依赖 |
+| `tools/comfy` | ComfyUI 的驱动：HTTP 客户端、模型注册表（显存档位、许可栏）、`doctor` 自检、文生图 / 图像编辑 / 去背 / 音效 / 配乐，每个产物一份生成记录（[它的 README](tools/comfy/README.md)，英文） | 纯 JS，没有依赖；在工作区外也能跑 |
+| `apps/gallery` | 测试页：`pbr`、`crowd`、`feedback`、`model`、`texcodec`、`ui`、`sprites` | |
 
 包以源码形式互相引用（`exports` 指向 `src/`），没有构建步骤，也不发布到 npm。
 
@@ -109,7 +111,7 @@ gun.setMatrix(模型矩阵 × player.socket('weapon_r'));                   // �
 
 **代理怎么检查结果**。生成模型不能信，声音它又听不见。所以每一步都留下它读得了的东西：每个角色一张接触表（静止姿势三面、骨架、待机 / 跑 / 出招 / 倒地的抽帧）、每组细节层级一张对比图、导入的动作一张分镜、音频的频谱图和量出来的起音与响度，以及每个素材旁边的 `meta.json`：提示词、种子、挑了第几个、为什么。"肩上多长出一对胳膊"这类坏模型，是在接触表上发现的，概念图上看不出来。
 
-ComfyUI 的驱动目前还在各个游戏的仓库里，计划把通用的那一份搬进来。
+这些驱动里通用的那一部分现在在这个仓库的 [`tools/comfy`](tools/comfy/README.md)：HTTP 客户端、带显存档位和许可栏的模型注册表、环境自检（`doctor`），以及文生图、图像编辑、去背、音效、配乐五种能力，每个产物旁边写一份生成记录。图生 3D、绑骨、动作和视频还在各个游戏的仓库里。
 
 ## 上手
 
@@ -136,6 +138,19 @@ pnpm install
 - 游戏仓库记的是引擎的某一个提交。换机器：`git clone --recurse-submodules`，或者克隆之后 `git submodule update --init`。
 - 脚本要找"宿主仓库的根"（`.cache/`、`apps/`、`tools/shot/out/` 都在游戏那边）时，往上取最外面那个带 `pnpm-workspace.yaml` 的目录，不要按"往上几级"数。
 - 用资产管线的游戏在仓库根上放一份 `dream.assets.json`（写法见 `tools/assets/README.md`）。
+
+**手机和平板**：让引擎按设备选画质档（low / mid / high），掉帧时再降渲染分辨率：
+
+```ts
+const q = createQuality(window, new URLSearchParams(location.search));
+const r = await Renderer.create(gpu, { ...q.options, onError });
+// 每帧：
+q.frame(r, canvas.clientWidth, canvas.clientHeight, frameMs);   // render 之前
+r.render(time);
+q.rendered(r);                                                  // render 之后
+```
+
+桌面上它什么都不做，画面不变。手机上主遍不做多重采样、用紧凑的渲染目标，3D 约 0.6M 像素，阴影图小一号，不开泛光、AO、SSR、体积光。地址参数 `?q=low|mid|high`、`sr=`、`rt=`、`dr=0` 可以盖。手机的帧时间要在手机上量：`node tools/shot/perf.mjs --device …`（见 `AGENTS.md`）。
 
 **什么放这里，什么留在游戏里**：这里只放不认识任何一个游戏的内容、多个游戏都用得上的东西。哪些动作、叫什么名字、手里拿什么；建筑套件、道具、景物；规则内核——都留在游戏里。
 

@@ -5,10 +5,12 @@
 //       ground=stone 地面换成三向投影的石板（法线贴图 + 粗糙度贴图）  ao=0.8 开屏幕空间的环境遮蔽
 //       sky=1 把环境贴图画成天空  vol=1 体积光（另立一排柱子挡光）
 //       ssr=1 屏幕空间反射：地面变成湿的（光滑、会映出上面的球）；数是强度
+//       q=auto|low|mid|high 画质档（不给 = 不用，和原来一样；另认 sr= rt= dr=，见 main.ts 的 pageQuality）：状态行写档和此刻的 3D 像素比
 import { Renderer, attachCameraControls, buildEnvMap, createFrameLoop, createGpuContext, normalFromHeight, packOrm, skyEnv, studioEnv, targetBytesPerPixel } from '@dream/engine';
 import { MeshBuilder, addBox, addSphere, planeMesh } from '@dream/engine/testkit';
 import type { MeshData, Rgba, Vec3 } from '@dream/format';
 import { mat4 } from 'wgpu-matrix';
+import { pageQuality, rendererOptions } from '../main';
 import type { PageContext } from '../main';
 
 export const title = '引擎 · PBR';
@@ -18,16 +20,18 @@ const WHITE: Rgba = [1, 1, 1, 1];
 
 export async function run(ctx: PageContext): Promise<void> {
   const { params } = ctx;
+  const quality = pageQuality(params);
   const gpu = await createGpuContext(ctx.canvas);
   // samples=1：主遍不做多重采样（最终遍 FXAA）；compact=1：HDR 的中间目标用 rg11b10ufloat。对照显存和画面用
   const r = await Renderer.create(gpu, {
-    samples: ctx.params.get('samples') === '1' ? 1 : 4,
-    compactHdr: ctx.params.get('compact') === '1',
+    ...rendererOptions(ctx.params),
+    ...quality?.options,
     onError: (m) => {
       window.__error = m;
       ctx.setMessage(m);
     },
   });
+  window.__stats = () => r.stats;
   (window as unknown as { __targets?: unknown }).__targets = { ...r.targetFormats, bytesPerPixel: targetBytesPerPixel(r.targetFormats) };
 
   // 写实的画面：不描边、不做水墨的调色
@@ -154,11 +158,20 @@ export async function run(ctx: PageContext): Promise<void> {
   r.lights.add({ position: [-3.6, 1.1, 1.8], color: [1.0, 0.55, 0.2], intensity: 3, radius: 5 });
 
   await r.ready();
+  // 画质档：每帧 render 之前套（窗口变了、动态分辨率改了比例都在这里跟上），状态行写档和 3D 像素比
+  // frameMs 不给（冻结时）= 不喂动态分辨率
+  let lastNow = 0;
+  const render = (time: number, frame: number, frameMs?: number): void => {
+    quality?.frame(r, ctx.canvas.clientWidth, ctx.canvas.clientHeight, frameMs);
+    r.render(time);
+    quality?.rendered(r);
+    if (quality !== null && frame % 30 === 0) ctx.setMessage(`画质 ${quality.label()}`);
+  };
   const frozen = params.get('t');
   if (frozen !== null) {
-    r.render(Number(frozen));
+    render(Number(frozen), 0);
     requestAnimationFrame(() => {
-      r.render(Number(frozen));
+      render(Number(frozen), 0);
       window.__ready = true;
     });
     return;
@@ -166,7 +179,9 @@ export async function run(ctx: PageContext): Promise<void> {
   attachCameraControls(ctx.canvas, cam);
   const loop = createFrameLoop((clock) => {
     r.updateFx(clock.fxDt);
-    r.render(clock.fxTime);
+    const now = performance.now();
+    render(clock.fxTime, clock.frame, lastNow > 0 ? now - lastNow : undefined);
+    lastNow = now;
     if (clock.frame === 3) window.__ready = true;
   });
   loop.start();

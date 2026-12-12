@@ -1,4 +1,6 @@
 // GPU 资源：网格顶点打包与上传、贴图解码与 mip 生成。
+import { blockSizeOf } from './ktx2';
+import type { GpuBlockFormat } from './ktx2';
 import type { MeshData, TextureData } from '@dream/format';
 import { BLOCK_BYTES } from './texcodec';
 import type { BlockFormat, EncodedLevel } from './texcodec';
@@ -93,6 +95,69 @@ export function packSkin(mesh: MeshData): ArrayBuffer {
     }
   }
   return buf;
+}
+
+/**
+ * 阴影遍和外壳描边遍用的那一份精简顶点（"深度流"）：这两遍只读位置、描边法线和蒙皮，
+ * 把这几样逐位相同的顶点并成一个（留第一个的整条记录），索引跟着换。平面着色的程序化网格（方块拼的兵、房子：
+ * 每个面各有自己的四个顶点）并完只剩三分之一上下；贴图接缝上重复的顶点同理。三角形的集合、每个角的位置都不变，画出来逐像素相同。
+ * 并完还剩七成五以上的不值得多存一份：返回 null。
+ * vertices = packVertices 的产出，skin = packSkin 的产出（静态网格给 null）。
+ */
+export function depthStream(vertices: Float32Array, skin: ArrayBuffer | null, indices: Uint32Array): { vertices: Float32Array; skin: ArrayBuffer | null; indices: Uint32Array; count: number } | null {
+  const n = vertices.length / VERTEX_FLOATS;
+  if (n === 0) return null;
+  const vw = new Uint32Array(vertices.buffer, vertices.byteOffset, vertices.length);
+  const SKIN_WORDS = SKIN_STRIDE / 4;
+  const sw = skin ? new Uint32Array(skin) : null;
+  // 开放寻址的哈希表：槽里记"并到哪个顶点"的原编号 + 1（0 = 空）
+  let cap = 16;
+  while (cap < n * 2) cap *= 2;
+  const table = new Uint32Array(cap);
+  const remap = new Uint32Array(n);
+  const first: number[] = [];
+  const same = (a: number, b: number): boolean => {
+    const oa = a * VERTEX_FLOATS;
+    const ob = b * VERTEX_FLOATS;
+    if (vw[oa] !== vw[ob] || vw[oa + 1] !== vw[ob + 1] || vw[oa + 2] !== vw[ob + 2]) return false;
+    if (vw[oa + 6] !== vw[ob + 6] || vw[oa + 7] !== vw[ob + 7] || vw[oa + 8] !== vw[ob + 8]) return false;
+    if (sw) for (let k = 0; k < SKIN_WORDS; k++) if (sw[a * SKIN_WORDS + k] !== sw[b * SKIN_WORDS + k]) return false;
+    return true;
+  };
+  for (let v = 0; v < n; v++) {
+    const o = v * VERTEX_FLOATS;
+    let h = (Math.imul(vw[o]!, 73856093) ^ Math.imul(vw[o + 1]!, 19349663) ^ Math.imul(vw[o + 2]!, 83492791)) >>> 0;
+    if (sw) h = (h ^ Math.imul(sw[v * SKIN_WORDS]!, 2654435761)) >>> 0;
+    let slot = h & (cap - 1);
+    for (;;) {
+      const e = table[slot]!;
+      if (e === 0) {
+        table[slot] = v + 1;
+        remap[v] = first.length;
+        first.push(v);
+        break;
+      }
+      if (same(e - 1, v)) {
+        remap[v] = remap[e - 1]!;
+        break;
+      }
+      slot = (slot + 1) & (cap - 1);
+    }
+  }
+  const count = first.length;
+  if (count > n * 0.75) return null;
+  const outV = new Float32Array(count * VERTEX_FLOATS);
+  for (let i = 0; i < count; i++) outV.set(vertices.subarray(first[i]! * VERTEX_FLOATS, first[i]! * VERTEX_FLOATS + VERTEX_FLOATS), i * VERTEX_FLOATS);
+  let outS: ArrayBuffer | null = null;
+  if (skin) {
+    outS = new ArrayBuffer(count * SKIN_STRIDE);
+    const src = new Uint8Array(skin);
+    const dst = new Uint8Array(outS);
+    for (let i = 0; i < count; i++) dst.set(src.subarray(first[i]! * SKIN_STRIDE, first[i]! * SKIN_STRIDE + SKIN_STRIDE), i * SKIN_STRIDE);
+  }
+  const outI = new Uint32Array(indices.length);
+  for (let i = 0; i < indices.length; i++) outI[i] = remap[indices[i]!]!;
+  return { vertices: outV, skin: outS, indices: outI, count };
 }
 
 /** 网格里关节下标的最大值 + 1（校验调色板长度用） */
@@ -207,9 +272,11 @@ export function uploadPixels(
   return texture;
 }
 
-/** 块压缩的贴图格式名：桌面 BC7，手机 ASTC 4×4；颜色贴图用 sRGB 的那一种 */
-export function blockTextureFormat(format: BlockFormat, srgb: boolean): GPUTextureFormat {
+/** 块压缩的贴图格式名：桌面 BC7，手机 ASTC（4×4；从 KTX2 转出来的还有 6×6、8×8）；颜色贴图用 sRGB 的那一种 */
+export function blockTextureFormat(format: GpuBlockFormat, srgb: boolean): GPUTextureFormat {
   if (format === 'bc7') return srgb ? 'bc7-rgba-unorm-srgb' : 'bc7-rgba-unorm';
+  if (format === 'astc6x6') return srgb ? 'astc-6x6-unorm-srgb' : 'astc-6x6-unorm';
+  if (format === 'astc8x8') return srgb ? 'astc-8x8-unorm-srgb' : 'astc-8x8-unorm';
   return srgb ? 'astc-4x4-unorm-srgb' : 'astc-4x4-unorm';
 }
 
@@ -220,8 +287,9 @@ export function blockBytes(levels: readonly EncodedLevel[]): number {
   return n;
 }
 
-/** 把压好的 mip 链（texcodec.ts 的 encodeMipChain）传成一张压缩贴图。第 0 级的宽高得是 4 的倍数 */
-export function uploadBlocks(device: GPUDevice, levels: readonly EncodedLevel[], format: BlockFormat, srgb: boolean, label: string): GPUTexture {
+/** 把压好的 mip 链（texcodec.ts 的 encodeMipChain，或者 KTX2 转出来的）传成一张压缩贴图。第 0 级的宽高得是块大小的整数倍 */
+export function uploadBlocks(device: GPUDevice, levels: readonly EncodedLevel[], format: GpuBlockFormat, srgb: boolean, label: string): GPUTexture {
+  const B = blockSizeOf(format);
   const top = levels[0]!;
   const texture = device.createTexture({
     label,
@@ -232,9 +300,26 @@ export function uploadBlocks(device: GPUDevice, levels: readonly EncodedLevel[],
   });
   for (let i = 0; i < levels.length; i++) {
     const l = levels[i]!;
-    const bw = Math.ceil(l.width / 4), bh = Math.ceil(l.height / 4);
-    // 小于一块的那几级：写的范围按整块算（显卡里这一级实际就是一整块）
-    device.queue.writeTexture({ texture, mipLevel: i }, l.blocks as Uint8Array<ArrayBuffer>, { bytesPerRow: bw * BLOCK_BYTES, rowsPerImage: bh }, [bw * 4, bh * 4]);
+    const bw = Math.ceil(l.width / B), bh = Math.ceil(l.height / B);
+    // 不是整块的那几级：写的范围按整块算（显卡里这一级实际就是这么多整块）
+    device.queue.writeTexture({ texture, mipLevel: i }, l.blocks as Uint8Array<ArrayBuffer>, { bytesPerRow: bw * BLOCK_BYTES, rowsPerImage: bh }, [bw * B, bh * B]);
+  }
+  return texture;
+}
+
+/** 一条 RGBA8 的 mip 链（KTX2 在不支持块格式的设备上转出来的）传成一张不压缩的贴图 */
+export function uploadRgbaLevels(device: GPUDevice, levels: readonly EncodedLevel[], srgb: boolean, label: string): GPUTexture {
+  const top = levels[0]!;
+  const texture = device.createTexture({
+    label,
+    size: [top.width, top.height],
+    format: srgb ? 'rgba8unorm-srgb' : 'rgba8unorm',
+    mipLevelCount: levels.length,
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  for (let i = 0; i < levels.length; i++) {
+    const l = levels[i]!;
+    device.queue.writeTexture({ texture, mipLevel: i }, l.blocks as Uint8Array<ArrayBuffer>, { bytesPerRow: l.width * 4, rowsPerImage: l.height }, [l.width, l.height]);
   }
   return texture;
 }

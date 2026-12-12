@@ -264,12 +264,13 @@ describe('命令行的写法', () => {
     expect(() => poseRefFromJson(json, std, 5, 0.2)).toThrow(/没有第 5 秒/);
   });
 
-  it('--ground clip|per-frame|none，--no-ground 盖过它', () => {
+  it('--ground clip|per-frame|follow|none，--no-ground 盖过它', () => {
     const f = (m: Record<string, string>) => (k: string): string | undefined => m[k];
     expect(groundOf(f({}))).toBe(true);
     expect(groundOf(f({ ground: 'per-frame' }))).toBe('per-frame');
     expect(groundOf(f({ ground: 'none' }))).toBe(false);
     expect(groundOf(f({ ground: 'per-frame', 'no-ground': 'true' }))).toBe(false);
-    expect(() => groundOf(f({ ground: 'frame' }))).toThrow(/clip \/ per-frame \/ none/);
+    expect(groundOf(f({ ground: 'follow' }))).toBe('follow');
+    expect(() => groundOf(f({ ground: 'frame' }))).toThrow(/clip \/ per-frame \/ follow \/ none/);
   });
 });

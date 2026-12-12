@@ -2,7 +2,7 @@
 // 贴图一律转成 PNG 内嵌，避免查看器不认 webp 扩展。
 import { Document, NodeIO, type Node } from '@gltf-transform/core';
 import type { ModelData } from '@dream/format';
-import sharp from 'sharp';
+import { texturePng } from './textures';
 
 export async function modelToGlb(model: ModelData): Promise<Uint8Array> {
   const doc = new Document();
@@ -10,7 +10,7 @@ export async function modelToGlb(model: ModelData): Promise<Uint8Array> {
   const scene = doc.createScene(model.name);
 
   const textures = await Promise.all(
-    model.textures.map(async (t) => doc.createTexture(t.name).setMimeType('image/png').setImage(new Uint8Array(await sharp(t.bytes).png().toBuffer()))),
+    model.textures.map(async (t) => doc.createTexture(t.name).setMimeType('image/png').setImage(await texturePng(t.bytes))),
   );
   const materials = model.materials.map((m) => {
     const mat = doc

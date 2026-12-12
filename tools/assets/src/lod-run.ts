@@ -4,7 +4,7 @@ import { basename, join } from 'node:path';
 import type { ModelData } from '@dream/format';
 import { buildLod, lodPath, lodSpecs, parseLodSpec } from './lod';
 import type { LodLevelSpec, LodResult } from './lod';
-import { hostConfig, parseSheetClips } from './host';
+import { hostConfig, ktx2For, parseSheetClips } from './host';
 import { cacheDir, readModel, repoRoot, writeModel } from './paths';
 
 export interface CharLodOptions {
@@ -95,17 +95,20 @@ export async function runChars(o: CharsOptions): Promise<void> {
       const cloth = parseCloth(meta.cloth, metaPath);
       const sheetClips = o.render ? parseSheetClips(meta.sheetClips, metaPath) : undefined;
       const triangles = typeof meta.triangles === 'number' ? meta.triangles : undefined;
+      const ktx2 = ktx2For(meta, metaPath);
       await runCharRig(join(srcRoot, id, 'model.glb'), dst, {
         name: typeof meta.id === 'string' ? meta.id : id,
         height: typeof meta.height === 'number' ? meta.height : 1.75,
         maxTexture: typeof meta.maxTexture === 'number' ? meta.maxTexture : 1024,
         ...(meta.pbr === true ? { pbr: true } : {}),
+        ...(meta.normalMap === true ? { normalMap: true } : {}),
         ...(typeof meta.weldNormals === 'boolean' ? { weldNormals: meta.weldNormals } : {}),
         render: o.render,
         attachments: parseAttachments(meta.attachments, metaPath),
         ...(cloth ? { cloth } : {}),
         ...(triangles !== undefined ? { triangles } : {}),
         ...(sheetClips ? { sheetClips } : {}),
+        ...(ktx2 ? { ktx2: { ...ktx2, cacheDir: join(cacheDir, 'ktx2') } } : {}),
       });
       console.log(`${id}：重绑 → ${dst}`);
     }

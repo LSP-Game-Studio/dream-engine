@@ -1,5 +1,6 @@
 // .wxm 的摘要：给人看的文本，和给 manifest 用的结构化数据。
 import type { ModelData, Vec3 } from '@dream/format';
+import { transformRatio } from './reorder';
 import { textureSize } from './textures';
 
 export interface ModelSummary {
@@ -11,7 +12,8 @@ export interface ModelSummary {
   /** 包围盒高度（米）：max.y − min.y */
   height: number;
   bounds: { min: Vec3; max: Vec3 };
-  meshes: { name: string; tris: number; verts: number; submeshes: number; attributes: string[] }[];
+  /** transformRatio：顶点变换比（reorder.ts；排过的在 1.3 以下） */
+  meshes: { name: string; tris: number; verts: number; submeshes: number; attributes: string[]; transformRatio: number }[];
   materials: { name: string; alphaMode: string; doubleSided: boolean; outline: boolean; unlit: boolean; texture: number | null; normal: number | null; orm: number | null; baseColor: number[] }[];
   textures: { name: string; mimeType: string; width: number; height: number; bytes: number }[];
   clips: { name: string; duration: number; loop: boolean; tracks: number; keys: number; markers: { name: string; time: number }[] }[];
@@ -46,6 +48,7 @@ export async function summarize(model: ModelData): Promise<ModelSummary> {
       verts: m.positions.length / 3,
       submeshes: m.submeshes.length,
       attributes: ['positions', 'normals', ...(['uvs', 'colors', 'outlineNormals', 'ao', 'joints', 'weights'] as const).filter((k) => m[k] !== undefined)],
+      transformRatio: Math.round(transformRatio(m.indices) * 100) / 100,
     })),
     materials: model.materials.map((m) => ({
       name: m.name,
@@ -78,7 +81,7 @@ export function formatSummary(s: ModelSummary, fileBytes?: number): string {
   lines.push(`${s.name}  [${s.source}]${fileBytes !== undefined ? `  ${(fileBytes / 1024).toFixed(1)} KB` : ''}`);
   lines.push(`  三角形 ${s.tris}  顶点 ${s.verts}  关节 ${s.joints}  高 ${s.height.toFixed(3)} m`);
   lines.push(`  包围盒 min (${v(s.bounds.min)})  max (${v(s.bounds.max)})`);
-  for (const m of s.meshes) lines.push(`  网格 ${m.name}: ${m.tris} 三角形, ${m.verts} 顶点, ${m.submeshes} 个 submesh, 属性 ${m.attributes.join('/')}`);
+  for (const m of s.meshes) lines.push(`  网格 ${m.name}: ${m.tris} 三角形, ${m.verts} 顶点, ${m.submeshes} 个 submesh, 属性 ${m.attributes.join('/')}, 顶点变换比 ${m.transformRatio.toFixed(2)}`);
   s.materials.forEach((m, i) => lines.push(`  材质 #${i} ${m.name}: ${m.alphaMode}${m.doubleSided ? ' 双面' : ''}${m.outline ? ' 描边' : ''}${m.unlit ? ' 无光照' : ''} 底色 (${v(m.baseColor)}) 贴图 ${m.texture ?? '无'}${m.normal !== null ? ` 法线 ${m.normal}` : ''}${m.orm !== null ? ` 遮蔽粗糙金属 ${m.orm}` : ''}`));
   s.textures.forEach((t, i) => lines.push(`  贴图 #${i} ${t.name}: ${t.width}×${t.height} ${t.mimeType} ${(t.bytes / 1024).toFixed(1)} KB`));
   if (s.sockets.length) lines.push(`  挂点 ${s.sockets.map((k) => `${k.name}→${k.joint}`).join(', ')}`);

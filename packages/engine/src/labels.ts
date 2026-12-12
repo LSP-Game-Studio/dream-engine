@@ -2,6 +2,11 @@
 // 每个标签是一张小图：调用方用 2D 画布画（按 CSS 像素画，这里乘上画布的像素比），按"键"缓存在一张图集里；
 // 每帧把要画的标签放进各自的一层（锚点是世界坐标，偏移是 CSS 像素），渲染器在最终遍一次实例化画完，大小不随距离变。
 // 图集满了：丢掉最近两帧没用到的、把还在用的重新排一遍（重画）；还放不下就把图集加大一档（最大 maxSize），再放不下这一个不画。
+// 留着不用的（retain，界面层打开；2026-12 换屏卡顿）：release(键) 不丢，只是解钉、记进"最近最少用"的队里，
+//   再取同一个键直接拿回来（不画、不传）。放不下新的时依次：①按最近最少用挤掉留着的、把它的格子还给架子（活着的不动）；
+//   ②整层空出来的架子合并、切开给别的高度用；③图集加大一档——新画布把旧画布原样拷过去（位置不变、不重画），
+//   渲染器在显卡上把旧贴图拷进新贴图，只传新画的那几块；④还不行才重排（重画全部活着的，最后的办法）。
+//   内存的上限就是图集本身（maxSize 的边长）：留着的只占图集里的空地，不另外开画布。
 // 这里不碰 GPU：图集的像素在 2D 画布上（OffscreenCanvas，没有就用 DOM 画布），渲染器只把变了的那一块传上去。
 // Node 里（测试）没有画布：标签照样分配格子、记实例，只是不画像素。
 import { LABEL_INSTANCE_FLOATS } from './shaders';
@@ -36,6 +41,8 @@ export class LabelSprite {
   /** @internal（界面层追加）占着哪一层架子、占了多宽（含缝；拿空当时可能比 pw + 缝 宽）：丢掉时把这一段还给架子 */
   shelf: Shelf | null = null;
   slotW = 0;
+  /** @internal（retain）放下了、没人用：像素还在图集里，再取同一个键直接拿回来；地方不够时先挤掉它 */
+  released = false;
 
   /** @internal */
   constructor(
@@ -190,12 +197,24 @@ export class LabelSystem {
   /** 住进空当的次数、一共画过的像素数（读数） */
   slotReuses = 0;
   paintedPixels = 0;
+  /**
+   * （2026-12 换屏卡顿，界面层打开）release 的不丢、留在图集里等再用；放不下时先挤掉最久没用的留着的，
+   * 再加大图集（拷旧像素、不重画），重排只是最后的办法。缺省关：头顶标签照旧
+   */
+  retain = false;
+  /** 一共画过几张、挤掉过几张留着的、拿回过几张留着的（不用重画）、加大过几次（读数） */
+  paints = 0;
+  evictions = 0;
+  hits = 0;
+  grows = 0;
 
   private surface: Surface | null | undefined;
   private sizePx: number;
   private shelves: Shelf[] = [];
   private bottom = 0;
   private readonly sprites = new Map<string, LabelSprite>();
+  /** retain 时留着的（放下了、没人用），按放下的先后（最久没用的在前） */
+  private readonly idle = new Map<string, LabelSprite>();
   private readonly layers: LabelLayer[] = [];
   private frame = 1;
   private data = new Float32Array(64 * LABEL_INSTANCE_FLOATS);
@@ -259,25 +278,37 @@ export class LabelSystem {
     let s = this.sprites.get(key);
     if (s !== undefined && s.ratio === this.ratio && s.width === w && s.height === h) {
       s.used = this.frame;
+      if (s.released) {
+        // 留着的拿回来：像素还在图集里，不画、不传
+        s.released = false;
+        this.idle.delete(key);
+        this.hits++;
+      }
       return s;
     }
     if (s !== undefined) {
       // 像素比换了（渲染分辨率调过）或大小变了：旧的作废（那一格等下次重排时收回），换一格重画
       s.dead = true;
+      s.released = false;
+      this.idle.delete(key);
       this.sprites.delete(key);
-      this.release(s);
+      this.freeSlot(s);
     }
     s = new LabelSprite(key, w, h, draw);
     s.used = this.frame;
     if (!this.place(s)) {
-      this.repack();
-      if (!this.place(s)) {
-        if (this.sizePx * 2 > this.maxSize) return null;
-        this.sizePx *= 2;
-        this.surface = undefined;
-        this.version++;
+      if (this.retain) {
+        if (!this.makeRoom(s)) return null;
+      } else {
         this.repack();
-        if (!this.place(s)) return null;
+        if (!this.place(s)) {
+          if (this.sizePx * 2 > this.maxSize) return null;
+          this.sizePx *= 2;
+          this.surface = undefined;
+          this.version++;
+          this.repack();
+          if (!this.place(s)) return null;
+        }
       }
     }
     this.sprites.set(key, s);
@@ -285,18 +316,113 @@ export class LabelSystem {
     return s;
   }
 
-  /** （界面层追加）丢掉一个：之后取同一个键要重画；它的格子在下一次重排时收回 */
+  /** （retain）放不下 s：挤掉留着的（最久没用的先）→ 加大图集（拷旧像素）→ 重排（最后的办法）。放下了返回 true */
+  private makeRoom(s: LabelSprite): boolean {
+    // Map 边遍历边删是安全的：删掉的不会再遍历到
+    for (const old of this.idle.values()) {
+      this.evict(old);
+      if (this.place(s)) return true;
+    }
+    while (this.grow()) if (this.place(s)) return true;
+    this.repack();
+    return this.place(s);
+  }
+
+  /** 挤掉一个留着的：作废、格子还给架子 */
+  private evict(s: LabelSprite): void {
+    s.dead = true;
+    s.released = false;
+    this.idle.delete(s.key);
+    this.sprites.delete(s.key);
+    this.freeSlot(s);
+    this.evictions++;
+  }
+
+  /**
+   * （retain）图集加大一档：新画布把旧画布原样拷到左上角，已有的位置不变、不重画。
+   * 渲染器看到 version 变了、又没整张脏（damageFull），就在显卡上把旧贴图拷进新贴图。到上限了返回 false
+   */
+  private grow(): boolean {
+    const next = this.sizePx * 2;
+    if (next > this.maxSize) return false;
+    const old = this.surface;
+    this.sizePx = next;
+    this.surface = undefined;
+    this.version++;
+    this.grows++;
+    if (old !== undefined && old !== null) {
+      const s = this.painter();
+      if (s !== null) {
+        s.g.save();
+        s.g.globalCompositeOperation = 'copy';
+        s.g.drawImage(old.canvas, 0, 0);
+        s.g.restore();
+      }
+    }
+    this.dirty = true;
+    return true;
+  }
+
+  /**
+   * （界面层追加）还没画过东西时把图集定成 size 边长（不超过 maxSize、不缩小）：高像素比的屏一开头就给够，
+   * 头几屏不用加大。画过东西以后调用不起作用（返回 false）
+   */
+  reserve(size: number): boolean {
+    const next = Math.min(this.maxSize, size);
+    if (next <= this.sizePx || this.sprites.size > 0 || this.bottom > 0) return false;
+    this.sizePx = next;
+    this.surface = undefined;
+    this.version++;
+    return true;
+  }
+
+  /** （界面层追加）丢掉一个：之后取同一个键要重画；它的格子还给架子（reuseSlots 时）或等下一次重排时收回 */
   drop(key: string): void {
     const s = this.sprites.get(key);
     if (s === undefined) return;
     s.dead = true;
     s.pinned = false;
+    s.released = false;
+    this.idle.delete(key);
     this.sprites.delete(key);
-    this.release(s);
+    this.freeSlot(s);
+  }
+
+  /**
+   * （界面层追加）不再用了：retain 时解钉、留在图集里（最近放下的排在最后），再取同一个键不用重画；地方不够时才挤掉。
+   * 没开 retain 等于 drop
+   */
+  release(key: string): void {
+    if (!this.retain) {
+      this.drop(key);
+      return;
+    }
+    const s = this.sprites.get(key);
+    if (s === undefined) return;
+    s.pinned = false;
+    s.released = true;
+    this.idle.delete(key);
+    this.idle.set(key, s);
+  }
+
+  /** （界面层追加）把留着的全部挤掉（像素比换了：留着的都是旧像素比画的，用不上了） */
+  evictIdle(): void {
+    for (const s of this.idle.values()) this.evict(s);
+  }
+
+  /** 这个键（同样大小、当前像素比）在图集里：现在取它不用画 */
+  has(key: string, w: number, h: number): boolean {
+    const s = this.sprites.get(key);
+    return s !== undefined && s.ratio === this.ratio && s.width === w && s.height === h;
+  }
+
+  /** 留着（放下了、没人用）的有几个 */
+  get idleCount(): number {
+    return this.idle.size;
   }
 
   /** 把一个标签占的那一段还给它的架子（reuseSlots 时）：和左右的空当合并；挨着架子末尾的直接退回去 */
-  private release(s: LabelSprite): void {
+  private freeSlot(s: LabelSprite): void {
     const sh = s.shelf;
     s.shelf = null;
     if (!this.reuseSlots || sh === null || s.slotW <= 0) return;
@@ -324,6 +450,7 @@ export class LabelSystem {
   clear(): void {
     for (const s of this.sprites.values()) s.dead = true;
     this.sprites.clear();
+    this.idle.clear();
     this.shelves = [];
     this.bottom = 0;
     this.dirty = true;
@@ -442,12 +569,14 @@ export class LabelSystem {
       if (sh.h < ph || sh.h > ph * 1.5 + 4 || sh.x + pw + GAP > size) continue;
       if (best === null || sh.h < best.h) best = sh;
     }
-    if (best === null) {
-      if (this.bottom + ph + GAP > size) return false;
+    if (best === null && this.bottom + ph + GAP <= size) {
       best = { y: this.bottom, h: ph, x: 0, free: [] };
       this.bottom += ph + GAP;
       this.shelves.push(best);
     }
+    // （retain）底下没地方了：整层空出来的架子合并、末尾的退回去，再找一层够高的空架子切开用
+    if (best === null && this.retain) best = this.emptyShelf(ph);
+    if (best === null) return false;
     s.ax = best.x;
     s.ay = best.y;
     s.pw = pw;
@@ -460,15 +589,56 @@ export class LabelSystem {
     return true;
   }
 
-  /** 丢掉最近两帧没用到的，剩下的从头排一遍、重画 */
+  /**
+   * （retain）给高 ph 的一格找一层空架子：先把相邻的整层空架子并成一层、末尾的空架子退回去（底下又有地方了），
+   * 再挑够高的里最矮的一层；比要的高出一截就切开，剩下的还是一层空架子。没有返回 null
+   */
+  private emptyShelf(ph: number): Shelf | null {
+    const list = this.shelves;
+    // 架子按 y 排着（新开的在底下，切开的插在原来那层后面）
+    for (let i = 0; i + 1 < list.length; ) {
+      const a = list[i]!;
+      const b = list[i + 1]!;
+      if (a.x === 0 && b.x === 0 && a.y + a.h + GAP === b.y) {
+        a.h += GAP + b.h;
+        list.splice(i + 1, 1);
+      } else i++;
+    }
+    while (list.length > 0 && list[list.length - 1]!.x === 0) this.bottom = list.pop()!.y;
+    if (this.bottom + ph + GAP <= this.sizePx) {
+      const sh: Shelf = { y: this.bottom, h: ph, x: 0, free: [] };
+      this.bottom += ph + GAP;
+      list.push(sh);
+      return sh;
+    }
+    let best = -1;
+    for (let i = 0; i < list.length; i++) {
+      const sh = list[i]!;
+      if (sh.x === 0 && sh.h >= ph && (best < 0 || sh.h < list[best]!.h)) best = i;
+    }
+    if (best < 0) return null;
+    const sh = list[best]!;
+    const rest = sh.h - ph - GAP;
+    if (rest >= 4) {
+      list.splice(best + 1, 0, { y: sh.y + ph + GAP, h: rest, x: 0, free: [] });
+      sh.h = ph;
+    }
+    return sh;
+  }
+
+  /** 丢掉最近两帧没用到的（retain 时留着的也丢），剩下的从头排一遍、重画 */
   private repack(): void {
     this.repacks++;
     const keep: LabelSprite[] = [];
     for (const s of this.sprites.values()) {
       s.shelf = null;
-      if ((s.used >= this.frame - 1 || s.pinned) && s.ratio === this.ratio) keep.push(s);
-      else s.dead = true;
+      if ((s.used >= this.frame - 1 || s.pinned) && s.ratio === this.ratio && !s.released) keep.push(s);
+      else {
+        s.dead = true;
+        s.released = false;
+      }
     }
+    this.idle.clear();
     this.sprites.clear();
     this.shelves = [];
     this.bottom = 0;
@@ -493,22 +663,31 @@ export class LabelSystem {
   }
 
   private paint(s: LabelSprite): void {
+    this.paints++;
     this.paintedPixels += s.pw * s.ph;
-    if (this.trackRects && !this.damageFull) this.damageRects.push({ x0: s.ax, y0: s.ay, x1: s.ax + s.pw, y1: s.ay + s.ph });
+    // retain 时连外面一圈一个像素一起清、一起传：格子常常是挤掉别人腾出来的，缝里可能还有旧字的边，
+    // 线性采样摸得到这一圈（缝是 2，这一圈碰不到隔壁的像素）。没开 retain 照旧只清、只传自己那一块
+    const ring = this.retain ? 1 : 0;
+    const size = this.sizePx;
+    const x0 = Math.max(0, s.ax - ring);
+    const y0 = Math.max(0, s.ay - ring);
+    const x1 = Math.min(size, s.ax + s.pw + ring);
+    const y1 = Math.min(size, s.ay + s.ph + ring);
+    if (this.trackRects && !this.damageFull) this.damageRects.push({ x0, y0, x1, y1 });
     const d = this.damage;
-    if (d === null) this.damage = { x0: s.ax, y0: s.ay, x1: s.ax + s.pw, y1: s.ay + s.ph };
+    if (d === null) this.damage = { x0, y0, x1, y1 };
     else {
-      d.x0 = Math.min(d.x0, s.ax);
-      d.y0 = Math.min(d.y0, s.ay);
-      d.x1 = Math.max(d.x1, s.ax + s.pw);
-      d.y1 = Math.max(d.y1, s.ay + s.ph);
+      d.x0 = Math.min(d.x0, x0);
+      d.y0 = Math.min(d.y0, y0);
+      d.x1 = Math.max(d.x1, x1);
+      d.y1 = Math.max(d.y1, y1);
     }
     this.dirty = true;
     const surface = this.painter();
     if (surface === null) return;
     const g = surface.g;
     g.save();
-    g.clearRect(s.ax, s.ay, s.pw, s.ph);
+    g.clearRect(x0, y0, x1 - x0, y1 - y0);
     g.beginPath();
     g.rect(s.ax, s.ay, s.pw, s.ph);
     g.clip();

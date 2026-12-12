@@ -71,6 +71,34 @@ export class TopDownCamera {
     mat4.inverse(this.viewProj, this.invViewProj);
   }
 
+  /**
+   * 2D 取景：相机正对着地面（y = planeY）往下看，让平面上以 (x, y) 为中心、高 viewHeight 个世界单位的一块正好铺满画面的高
+   * （宽 = 高 × 宽高比）。平面坐标和图片精灵缺省的平面一致：平面 (x, y) = 世界 (x, planeY, −y)，+x 朝屏幕右，+y 朝屏幕上。
+   * 平面垂直于视线，所以平面上的东西没有透视、处处等比；离开平面的（朝相机的图、粒子）仍有一点透视，
+   * 想要更平就先把 fov 调小再调这个。near / far 取到平面前后各 depth（缺省 = viewHeight）。震屏照常能用
+   */
+  fit2d(x: number, y: number, viewHeight: number, opts: { planeY?: number; depth?: number } = {}): void {
+    const planeY = opts.planeY ?? 0;
+    const depth = opts.depth ?? viewHeight;
+    this.pitch = Math.PI / 2;
+    this.yaw = 0;
+    this.target = [x, planeY, -y];
+    this.distance = viewHeight / (2 * Math.tan(this.fov / 2));
+    this.near = Math.max(this.distance * 0.02, this.distance - depth);
+    this.far = this.distance + depth;
+  }
+
+  /** 屏幕像素 → fit2d 的平面坐标 (x, y)（+y 朝屏幕上）。相机不朝下时返回 null */
+  screenTo2d(px: number, py: number, width: number, height: number, planeY = 0): [number, number] | null {
+    const p = this.screenToGround(px, py, width, height, planeY);
+    return p === null ? null : [p[0], -p[2]];
+  }
+
+  /** fit2d 的平面坐标 → 屏幕像素（左上为原点，y 朝下） */
+  toScreen2d(x: number, y: number, width: number, height: number, planeY = 0): ScreenPoint {
+    return this.worldToScreen([x, planeY, -y], width, height);
+  }
+
   /** 屏幕像素 → 世界空间射线 */
   screenToRay(px: number, py: number, width: number, height: number): Ray {
     const nx = (px / width) * 2 - 1;

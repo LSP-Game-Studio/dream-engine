@@ -1,0 +1,19 @@
+{
+  "name": "@dream/comfy",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "dream-comfy": "./cli.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.mjs"
+    }
+  },
+  "scripts": {
+    "typecheck": "node --check index.mjs && node --check client.mjs && node --check registry.mjs && node --check graphs.mjs && node --check doctor.mjs && node --check png.mjs && node --check cli.mjs"
+  }
+}

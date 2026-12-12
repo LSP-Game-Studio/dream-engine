@@ -165,20 +165,29 @@ export class OverlayGpu {
     const sys = ui.atlas;
     if (this.uiPaintTexture === null || this.uiPaintVersion !== sys.version) {
       this.uiPaintVersion = sys.version;
-      this.uiPaintTexture?.destroy();
+      const old = this.uiPaintTexture;
       this.uiPaintTexture = device.createTexture({
         label: 'ui-paints',
         size: [sys.size, sys.size],
         format: 'rgba8unorm',
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
       });
       this.uiGroupStale = true;
-      // 新贴图是空的：画过的全部重传
-      if (sys.cached > 0) {
+      if (old !== null && !sys.damageFull && sys.cached > 0) {
+        // 图集加大了、位置没变（labels 的 grow：画布是拷过去的）：在显卡上把旧贴图拷到新贴图的左上角，
+        // 不经 CPU、不重传；这一帧新画的那几块下面照常传（排在拷贝后面）
+        const w = Math.min(old.width, sys.size);
+        const h = Math.min(old.height, sys.size);
+        const enc = device.createCommandEncoder({ label: 'ui-paints-grow' });
+        enc.copyTextureToTexture({ texture: old }, { texture: this.uiPaintTexture }, [w, h]);
+        device.queue.submit([enc.finish()]);
+      } else if (sys.cached > 0) {
+        // 重排过（位置全变了）或者没有旧贴图：画过的全部重传
         sys.damageRects.length = 0;
         sys.damageRects.push({ x0: 0, y0: 0, x1: sys.size, y1: sys.size });
         sys.damageFull = true;
       }
+      old?.destroy();
     }
     // 只传画过的那几块（图集复用空出来的格子以后，画的地方是零散的几块，不是一个大框）
     const source = sys.canvas;

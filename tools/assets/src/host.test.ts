@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { parseHostConfig, readHostConfig } from './host';
+import { ktx2For, parseHostConfig, readHostConfig } from './host';
 import { hostRoot } from './root';
 
 const good = {
@@ -18,6 +18,17 @@ describe('宿主配置', () => {
   it('合法的配置原样读出；propsBake 可选', () => {
     expect(parseHostConfig(good)).toEqual(good);
     expect(parseHostConfig({ ...good, propsBake: 'pnpm bake' }).propsBake).toBe('pnpm bake');
+  });
+
+  it('ktx2 可选：整个游戏的缺省；角色的 meta.json 写了就用它自己的（false 也算写了）', () => {
+    expect(parseHostConfig(good).ktx2).toBeUndefined();
+    expect(parseHostConfig({ ...good, ktx2: true }).ktx2).toEqual({});
+    expect(parseHostConfig({ ...good, ktx2: { block: 4 } }).ktx2).toEqual({ block: 4 });
+    expect(() => parseHostConfig({ ...good, ktx2: { block: 5 } }, 'x.json')).toThrow(/x\.json：ktx2\.block/);
+    expect(ktx2For({}, 'm', () => ({ block: 6 }))).toEqual({ block: 6 });
+    expect(ktx2For({ ktx2: false }, 'm', () => ({ block: 6 }))).toBeUndefined();
+    expect(ktx2For({ ktx2: { block: 4 } }, 'm', () => ({}))).toEqual({ block: 4 });
+    expect(ktx2For(undefined, 'm', () => undefined)).toBeUndefined();
   });
 
   it('sheetClips 可选：按写的顺序读成 [槽, 片段]；写错了报错', () => {

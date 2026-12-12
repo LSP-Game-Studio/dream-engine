@@ -17,3 +17,7 @@
 *.glb filter=lfs diff=lfs merge=lfs -text
 *.bin filter=lfs diff=lfs merge=lfs -text
 *.wasm filter=lfs diff=lfs merge=lfs -text
+
+# 带进来的第三方 WebAssembly（vendor/）直接入库，不走 LFS：游戏的构建检出引擎子模块时不拉 LFS，
+# 拿到的是指针文件的话要到运行时才坏（KTX2 贴图转不出来）
+**/vendor/**/*.wasm -filter -diff -merge -text

@@ -1019,6 +1019,8 @@ export interface OrbitSlot {
   arc: number;
   swingX: number;
   swingZ: number;
+  /** 挥的时候举多高（米，0 = 平着挥） */
+  lift: number;
   /** 后坐：沿枪管往后的位移（米） */
   kick: Spring;
   /** 输出：世界位置、朝向（yaw）、抬头（后坐时枪口上扬，弧度）、伸出的程度 0..1 */
@@ -1070,6 +1072,7 @@ function createSlot(): OrbitSlot {
     arc: 0,
     swingX: 0,
     swingZ: 0,
+    lift: 0,
     kick: createSpring(),
     x: 0,
     y: 0,
@@ -1104,14 +1107,17 @@ export function clearAim(o: Orbit, i: number): void {
 /**
  * 近战的一下：伸到 (x, z) 再收回来，duration 秒（缺省 0.3）。arc = 0 直刺；arc ≠ 0 是绕主人扫过的一刀，
  * 扫过的角度是 arc（弧度，正负决定方向），中间经过目标。
+ * lift > 0 是"举起来再砸下去"：前两成的时间举到 lift 米高（兵器往后仰），接着砸到贴地（往前栽），落地的那一刻正好伸到头，
+ * 然后收回来。lift = 0（缺省）和原来一样平着挥。arc 和 lift 可以一起用（斜着劈下来）。
  */
-export function swingSlot(o: Orbit, i: number, x: number, z: number, duration = 0.3, arc = 0): void {
+export function swingSlot(o: Orbit, i: number, x: number, z: number, duration = 0.3, arc = 0, lift = 0): void {
   const s = o.slots[i];
   if (!s) return;
   s.swinging = true;
   s.swingT = 0;
   s.swingDur = Math.max(0.05, duration);
   s.arc = arc;
+  s.lift = Math.max(0, lift);
   s.swingX = x;
   s.swingZ = z;
 }
@@ -1124,6 +1130,10 @@ export function kickSlot(o: Orbit, i: number, strength = 1): void {
 }
 
 /** 挥出去的程度：前 35% 快速伸出，之后慢慢收回 */
+/** 举起来的挥：举到头的时刻、砸到底的时刻（占整个挥的比例；砸到底 = swingReach 伸到头） */
+const SWING_RAISE = 0.2;
+const SWING_HIT = 0.35;
+
 function swingReach(u: number): number {
   return u < 0.35 ? easeOut(u / 0.35) : 1 - smooth((u - 0.35) / 0.65);
 }
@@ -1170,6 +1180,8 @@ export function stepOrbit(o: Orbit, ownerX: number, ownerY: number, ownerZ: numb
     let wantFacing = s.angle;
     if (s.hasAim) wantFacing = Math.atan2(s.aimX - px, s.aimZ - pz);
     s.reach = 0;
+    let liftY = 0;
+    let liftPitch = 0;
     if (s.swinging) {
       s.swingT += Math.max(0, dt);
       const u = Math.min(1, s.swingT / s.swingDur);
@@ -1194,6 +1206,24 @@ export function stepOrbit(o: Orbit, ownerX: number, ownerY: number, ownerZ: numb
         pz = ownerZ + rr * Math.cos(a);
         wantFacing = a;
       }
+      if (s.lift > 0) {
+        // 举（0 → SWING_RAISE）、砸（→ SWING_HIT，落到贴地）、收
+        const low = -(o.height - 0.12);
+        if (u < SWING_RAISE) {
+          const k = easeOut(u / SWING_RAISE);
+          liftY = s.lift * k;
+          liftPitch = 0.7 * k;
+        } else if (u < SWING_HIT) {
+          const k = (u - SWING_RAISE) / (SWING_HIT - SWING_RAISE);
+          const kk = k * k;
+          liftY = s.lift + (low - s.lift) * kk;
+          liftPitch = 0.7 - 1.7 * kk;
+        } else {
+          const k = smooth((u - SWING_HIT) / (1 - SWING_HIT));
+          liftY = low * (1 - k);
+          liftPitch = -1.0 * (1 - k);
+        }
+      }
       if (u >= 1) s.swinging = false;
     }
     const fTmp = SCRATCH_SPRING;
@@ -1208,9 +1238,9 @@ export function stepOrbit(o: Orbit, ownerX: number, ownerY: number, ownerZ: numb
     const fz = Math.cos(s.facing);
     s.x = px - fx * k;
     s.z = pz - fz * k;
-    s.y = ownerY + o.height + o.bob * Math.sin(TAU * 0.7 * o.time + i * 1.3);
+    s.y = ownerY + o.height + o.bob * Math.sin(TAU * 0.7 * o.time + i * 1.3) + liftY;
     s.yaw = s.facing;
-    s.pitch = clampNum(k * 2.5, -0.5, 0.8);
+    s.pitch = clampNum(k * 2.5, -0.5, 0.8) + liftPitch;
   }
 }
 

@@ -62,6 +62,11 @@ export interface ConvertOptions {
   unlit?: boolean;
   /** 留下法线贴图和遮蔽 / 粗糙度 / 金属度贴图，连同粗糙度、金属度的系数写进材质（缺省不留：只要底色） */
   pbr?: boolean;
+  /**
+   * 不按物理参数画、但留下法线贴图（卡通画法的材质带法线贴图：引擎的卡通着色见了就用，色阶里出得来衣褶和甲片的边）。
+   * pbr 时本来就留，这一项不用写
+   */
+  normalMap?: boolean;
   /** 是否计算 outlineNormals，缺省 true（百万面的原始模型先关掉，减面后再算） */
   outlineNormals?: boolean;
   /** 是否保留顶点色，缺省 true */
@@ -565,7 +570,9 @@ function convertMaterial(mat: Material | null, textureIndex: (t: Texture, role?:
     out.metallic = mat.getMetallicFactor();
     if (mat.getEmissiveTexture()) report.droppedTextures.push(`${mat.getName()}:emissive`);
   } else {
-    for (const [label, t] of [['normal', mat.getNormalTexture()], ['metallicRoughness', mat.getMetallicRoughnessTexture()], ['occlusion', mat.getOcclusionTexture()], ['emissive', mat.getEmissiveTexture()]] as const) {
+    const normal = mat.getNormalTexture();
+    if (options.normalMap && normal) out.normalTexture = textureIndex(normal, 'normal');
+    for (const [label, t] of [['normal', options.normalMap ? null : normal], ['metallicRoughness', mat.getMetallicRoughnessTexture()], ['occlusion', mat.getOcclusionTexture()], ['emissive', mat.getEmissiveTexture()]] as const) {
       if (t) report.droppedTextures.push(`${mat.getName()}:${label}`);
     }
   }

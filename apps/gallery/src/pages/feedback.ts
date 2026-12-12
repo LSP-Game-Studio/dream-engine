@@ -34,6 +34,7 @@ import {
 import type { DeathStyle, FeedbackBody, GaitStyle } from '@dream/anim';
 import type { MeshData, Rgba } from '@dream/format';
 import { mat4 } from 'wgpu-matrix';
+import { rendererOptions } from '../main';
 import type { PageContext } from '../main';
 
 export const title = '引擎 · 程序化反馈（走法、受击、生死、绕身兵器、拾取）';
@@ -116,11 +117,13 @@ export async function run(ctx: PageContext): Promise<void> {
   const { params } = ctx;
   const gpu = await createGpuContext(ctx.canvas);
   const r = await Renderer.create(gpu, {
+    ...rendererOptions(ctx.params),
     onError: (m) => {
       window.__error = m;
       ctx.setMessage(m);
     },
   });
+  window.__stats = () => r.stats;
   r.post.paper = 0;
   r.fog.opacity = 0;
   const groundMat = r.createMaterial({ name: 'ground', kind: 'ground', baseColor: [0.55, 0.52, 0.46, 1] });

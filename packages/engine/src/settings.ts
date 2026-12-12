@@ -1,5 +1,6 @@
 // 渲染器的设置项：描边方式、材质种类、灯光 / 卡通明暗 / 描边 / 阴影 / 雾 / 后处理 / 泛光的参数和它们的缺省值、建渲染器时的选项，
 // 以及渲染目标用的几种格式。只有类型、常量和缺省值，不碰 GPU。
+import type { QualityTweak } from './quality';
 import type { Vec3 } from '@dream/format';
 import { hexToSrgb } from './color';
 import type { MeshKind } from './shaders';
@@ -299,11 +300,34 @@ export interface RendererOptions {
    */
   compactHdr?: boolean;
   /**
+   * 阴影遍和外壳描边遍用一份精简的顶点（缺省开）。这两遍只读位置、描边法线和蒙皮：建网格时把这几样完全相同的顶点并成一个，
+   * 另存一份顶点和索引（并完还剩七成五以上的网格不存）。平面着色的程序化网格每个面各有自己的顶点，并完只剩三分之一上下。
+   * 画出来逐像素相同（三角形和每个角的位置都没变）；多占一点显存。false = 不建，这两遍照旧用完整的顶点（对照用）
+   */
+  depthStreams?: boolean;
+  /**
    * 模型的贴图（createTexture / createTextureFromPixelsAsync）压成显卡的块格式再上传：桌面 BC7、手机 ASTC 4×4，显存是 RGBA8 的四分之一。
    * 下载的还是原来的图片；解图和压缩在后台线程里做（texcompress.ts），压好的记在本地（IndexedDB），下次启动直接取。
    * 设备两种格式都不支持、后台线程起不来、图的尺寸不是 4 的倍数时那张贴图照老路不压，画面一样。缺省 false
    */
   compressTextures?: boolean;
+  /**
+   * 显卡帧时间按遍拆开量（stats.gpuPassMs：阴影、主遍、合成、泛光、扭曲、最终各多少毫秒）。要设备支持 timestamp-query。
+   * 查"显卡的时间花在哪一遍"时开；画面不变，每遍多写两个时间戳。缺省 false（只量整帧）
+   */
+  passTiming?: boolean;
+  /**
+   * 画质档由渲染器自己管（quality.ts）：'auto' 按设备选——手机低档、平板中档、桌面高档（高档什么都不改，画面和不写这一项逐像素相同）；
+   * 也可以直接点名 'low' | 'mid' | 'high'。低、中档：主遍不做多重采样、紧凑的渲染目标、3D 的分辨率按像素预算封顶并跟着帧时间调、
+   * 阴影降档、关泛光和合成遍里逐像素的那几样（环境遮蔽、屏幕空间反射、体积光）——都只往下调游戏自己设的值。
+   * 写了它之后 samples / compactHdr 不用再给（给了以调用方的为准）。不写 = 不管画质，和原来一样。
+   * 要自己掌握时机的游戏不写这一项，直接用 createQuality（见 quality.ts 的文件头）
+   */
+  quality?: 'auto' | 'low' | 'mid' | 'high';
+  /** quality 的地址参数覆盖（q= sr= rt= dr=，见 quality.ts 的 qualityOverrides）：一般传 new URLSearchParams(location.search)。不给 = 不认覆盖 */
+  qualityParams?: { get(name: string): string | null };
+  /** quality 各档里这个游戏要改的地方（见 quality.ts 的 QualityTweak）：比如低档的像素预算给大一点 { low: { scenePixelBudget: 0.9e6 } } */
+  qualityProfiles?: Partial<Record<'low' | 'mid' | 'high', QualityTweak>>;
 }
 
 // ---- 缺省值（Renderer 的 light / toon / outline / shadow / fog / post 的初值）：每次调用给一份新的，各个渲染器互不影响 ----

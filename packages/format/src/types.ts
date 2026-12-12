@@ -84,7 +84,7 @@ export interface MaterialData {
 
 export interface TextureData {
   name: string;
-  /** 'image/png' | 'image/webp' | 'image/jpeg' */
+  /** 'image/png' | 'image/webp' | 'image/jpeg' | 'image/ktx2'（Basis Universal 压的，引擎在设备上转成显卡的块格式） */
   mimeType: string;
   /** 编码后的图片文件字节 */
   bytes: Uint8Array;

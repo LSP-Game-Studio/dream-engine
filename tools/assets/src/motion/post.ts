@@ -181,6 +181,47 @@ export function liftPerFrame(target: SkeletonData, clip: ClipData, probes = grou
   return { clip: { ...clip, tracks: clip.tracks.map((t) => (t === track ? { ...t, t: { times, values } } : t)) }, lift: { max, frames } };
 }
 
+// ───────────────────────── 跟着地面走 ─────────────────────────
+
+/** 跟着地面走时看多宽的一段（前后各这么多秒）：比一次腾空长，比慢慢的漂移短 */
+export const FOLLOW_WINDOW = 0.5;
+
+/**
+ * 跟着地面走（视频里采的动作用）：单目估计的前后位移不准，转正之后人会慢慢"飘起来"或者"沉下去"几厘米到二十几厘米。
+ * 每一帧的最低接触点（脚底、膝盖前沿）在前后 FOLLOW_WINDOW 秒里取中位数、再抹平，当成"这一刻地面在哪"，整个人按它挪回去。
+ * 取中位数是为了留住腾空：一次跳起在窗口里只占一小半，中位数还是踩在地上的那些帧的高度。
+ * 之后还陷进地面的帧再走 liftPerFrame。max 是挪得最多的那一帧挪了多少（米）
+ */
+export function followGround(target: SkeletonData, clip: ClipData, probes = contactPoints(target)): { clip: ClipData; follow: { max: number } } {
+  const hips = hipsIndex(target);
+  const track = clip.tracks.find((t) => t.joint === hips);
+  if (!track?.t || track.t.times.length < 2) return { clip, follow: { max: 0 } };
+  const times = track.t.times;
+  const lows = lowestPerFrame(target, clip, probes).map((l) => l.y);
+  const n = times.length;
+  const dt = (times[n - 1]! - times[0]!) / (n - 1);
+  const w = Math.max(1, Math.round(FOLLOW_WINDOW / dt));
+  const window = (f: number, half: number): number[] => {
+    const out: number[] = [];
+    for (let k = Math.max(0, f - half); k <= Math.min(n - 1, f + half); k++) out.push(k);
+    return out;
+  };
+  const med = new Float64Array(n);
+  for (let f = 0; f < n; f++) {
+    const v = window(f, w).map((k) => lows[k]!).sort((a, b) => a - b);
+    med[f] = v[v.length >> 1]!;
+  }
+  const values = new Float32Array(track.t.values);
+  let max = 0;
+  for (let f = 0; f < n; f++) {
+    const ks = window(f, Math.max(1, w >> 1));
+    const ground = ks.reduce((s, k) => s + med[k]!, 0) / ks.length;
+    values[f * 3 + 1] = values[f * 3 + 1]! - ground;
+    max = Math.max(max, Math.abs(ground));
+  }
+  return { clip: { ...clip, tracks: clip.tracks.map((t) => (t === track ? { ...t, t: { times, values } } : t)) }, follow: { max } };
+}
+
 // ───────────────────────── 循环 ─────────────────────────
 
 /** 循环的窗口（帧数）：缺省 0.25 秒，最多全片的 1/3，至少 1 帧 */

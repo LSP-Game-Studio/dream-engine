@@ -6,6 +6,9 @@ export interface RenderStats {
   gpuMs: number | null;
   /** 最近一次读回来的 GPU 帧时间的原始值（gpuMs 是平滑过的，量 99 分位和最慢一帧要用这个）；还没读到为 null */
   gpuSampleMs: number | null;
+  /** 最近一次读回来的各遍的显卡时间（毫秒）：shadow / main / composite / bloom / distort / final，那一帧没跑的遍没有这一项。
+   *  一遍的时间按"它的结尾 − 上一遍的结尾"算，各遍加起来是整帧；上一遍收尾的活（多重采样的解析）算在下一遍头上。创建选项 passTiming 开着才有，否则为 null */
+  gpuPassMs: Record<string, number> | null;
   /** 到现在读回来过多少次 GPU 帧时间（读回是异步的，不是每帧都有；压测页靠它知道 gpuSampleMs 是不是新的一个） */
   gpuSamples: number;
   drawCalls: number;
@@ -25,6 +28,8 @@ export interface RenderStats {
   bars: number;
   /** 这一帧画的贴图标签数（头顶的名字、状态字、台词气泡……交给显卡画的那些） */
   labels: number;
+  /** 这一帧画的图片精灵数（sprites.ts） */
+  sprites: number;
   /** 这一帧生效的点光盏数 */
   pointLights: number;
   /** 这一帧画了剪影的实例数（登记过、在画面里的；被挡住多少由深度测试决定） */
@@ -78,6 +83,7 @@ export function createRenderStats(): RenderStats {
     cpuMs: 0,
     gpuMs: null,
     gpuSampleMs: null,
+    gpuPassMs: null,
     gpuSamples: 0,
     drawCalls: 0,
     shadowDraws: 0,
@@ -90,6 +96,7 @@ export function createRenderStats(): RenderStats {
     floatGlyphs: 0,
     bars: 0,
     labels: 0,
+    sprites: 0,
     pointLights: 0,
     silhouettes: 0,
     silhouettesOver: 0,

@@ -6,19 +6,24 @@ import { basename, dirname, join, resolve } from 'node:path';
 import type { ClipMarker, SkeletonData } from '@dream/format';
 import { buildHumanoid } from '@dream/anim';
 import { cacheDir, ensureDir, readModel, repoRoot } from '../paths';
-import { driftOf, faceForward, importMotion, parseHyMotion, rotateMotion, trimMotion, type FaceMode, type HyMotion, type ImportOptions } from './hymotion';
+import { driftOf, estimateUp, faceForward, importMotion, levelMotion, parseHyMotion, rotateMotion, trimMotion, type FaceMode, type HyMotion, type ImportOptions } from './hymotion';
 import { isKimodoNpz, parseKimodo } from './kimodo';
+import { isGlb, parseSam3dGlb } from './mhr';
 import { clipFromJson, writeMotion, type ClipJson } from './output';
 import type { PoseRef } from './post';
 import { writeMotionSheet } from './sheet';
 
-export const MOTION_HELP = `  motion-import <in.npz> <out.json|out.wxm> [--name <片段名>] [--fps 30] [--trim <起>:<止>] [--loop] [--loop-blend 0.25] [--loop-mode blend|crossfade]
-                [--root detrend|strip|keep] [--in-place] [--ground clip|per-frame|none] [--no-ground] [--face start|end|mean|none|<秒>] [--yaw <度>] [--fingers]
+export const MOTION_HELP = `  motion-import <in.npz|in.glb> <out.json|out.wxm> [--name <片段名>] [--fps 30] [--trim <起>:<止>] [--loop] [--loop-blend 0.25] [--loop-mode blend|crossfade]
+                [--root detrend|strip|keep] [--in-place] [--ground clip|per-frame|follow|none] [--no-ground] [--face start|end|mean|none|<秒>] [--yaw <度>] [--fingers]
                 [--blend-in <片段.json>@<秒|end>:<时长>] [--blend-out <片段.json>@<秒|end>:<时长>]
                 [--markers windup_end=0.3,hit=0.4,recover_end=0.8] [--append]
-                [--render [<角色>]] [--frames 8] [--sheet <png>] [--text <提示词>] [--seed <种子>]
+                [--render [<角色>]] [--frames 8] [--sheet <png>] [--text <提示词>] [--seed <种子>] [--level auto|none]
       文生动作的 .npz → 标准骨架上的片段，当动作初稿。两种来源自动认：HY-Motion（本机 ComfyUI，HYMotionSaveNPZ 存的）
       和 Kimodo（kimodo-gen 存的；提示词和种子读同目录或 <名字>_example/ 里的 meta.json，也可以用 --text / --seed 给）。
+      也收视频里采出来的动作：ComfyUI 的 SAM 3D Body（SAM3DBody_Predict → BuildPoseFile，选 glb / body_mesh、camera_translation = centered）
+      导出的 .glb（写法和限制见 src/motion/mhr.ts）；帧率跟视频走，--fps 可以重采样，片段名缺省 vid_<文件名>。
+      视频的镜头带俯仰时人会跟着歪：缺省按踩实的脚估出地面的方向再转正（--level none 不转）；贴地缺省用 --ground follow
+      （单目估的前后位移不准，人会慢慢飘起来或沉下去：按前后半秒里踩地的高度挪回去，跳起来的那几帧留着，然后逐帧贴地）。
       --name 缺省 hy_<文件名前缀>（Kimodo 是 km_<文件名>）；--trim 按秒裁（裁完再算其余的）；--loop 标成循环、末尾 loop-blend 秒渐变回开头；
       --root 是髋的水平位移（缺省 detrend 去掉首尾之间的匀速位移，--in-place = strip 原地，keep 原样）；
       --loop-mode crossfade：首尾各取 loop-blend 秒交叉淡化（循环点是原动作里相邻的两帧，晃得大也不"缩"；片段短 loop-blend 秒），缺省 blend 是末尾渐变回第 0 帧；
@@ -54,7 +59,7 @@ export function parseMarkers(text: string): ClipMarker[] {
 
 /** NPZ 文件名（stagger_20261116_191106333_99590275_000.npz）→ 片段名 hy_stagger；Kimodo 的给 prefix = 'km' */
 export function clipNameOf(file: string, prefix = 'hy'): string {
-  let base = basename(file).replace(/\.npz$/i, '').replace(/_\d{8}_\d+_[0-9a-f]+_\d{3}$/i, '');
+  let base = basename(file).replace(/\.(npz|glb)$/i, '').replace(/_\d{8}_\d+_[0-9a-f]+_\d{3}$/i, '');
   // Kimodo 的 --save_example_dir：<名字>_example/motion.npz，名字在目录上
   if (base === 'motion') base = basename(dirname(resolve(file))).replace(/_example(_\d+)?$/i, '');
   return `${prefix}_${base.toLowerCase().replace(/[^a-z0-9_]+/g, '_')}`;
@@ -141,8 +146,9 @@ export function groundOf(flag: (k: string) => string | undefined): ImportOptions
   const g = flag('ground') ?? 'clip';
   if (g === 'clip') return true;
   if (g === 'per-frame') return 'per-frame';
+  if (g === 'follow') return 'follow';
   if (g === 'none') return false;
-  throw new Error(`--ground 要是 clip / per-frame / none（实际 ${g}）`);
+  throw new Error(`--ground 要是 clip / per-frame / follow / none（实际 ${g}）`);
 }
 
 function loopModeOf(mode: string): 'blend' | 'crossfade' {
@@ -152,20 +158,37 @@ function loopModeOf(mode: string): 'blend' | 'crossfade' {
 
 export async function runMotionImport(src: string, dst: string, flag: (k: string) => string | undefined): Promise<void> {
   const bytes = new Uint8Array(readFileSync(src));
-  const kimodo = isKimodoNpz(bytes);
+  // 三种来源：视频里采的（SAM 3D Body 导出的 GLB）、Kimodo 的 NPZ、HY-Motion 的 NPZ
+  const video = isGlb(bytes);
+  const kimodo = !video && isKimodoNpz(bytes);
+  const generator = video ? 'SAM-3D-Body' : kimodo ? 'Kimodo' : 'HY-Motion-1.0';
   let m: HyMotion;
-  if (kimodo) {
+  if (video) {
+    m = await parseSam3dGlb(bytes, { text: flag('text') ?? `视频里采的动作（${basename(src)}）`, seed: flag('seed') !== undefined ? Number(flag('seed')) : 0 });
+  } else if (kimodo) {
     const meta = kimodoMeta(src);
     m = parseKimodo(bytes, { text: flag('text') ?? meta.text, seed: flag('seed') !== undefined ? Number(flag('seed')) : meta.seed });
   } else {
     m = parseHyMotion(bytes);
   }
   const full = (m.frames - 1) / m.fps;
-  console.log(`${basename(src)}（${kimodo ? 'Kimodo' : 'HY-Motion'}）：${m.frames} 帧 @${m.fps}fps（${full.toFixed(2)} 秒），种子 ${m.seed}`);
+  console.log(`${basename(src)}（${video ? 'SAM 3D Body' : kimodo ? 'Kimodo' : 'HY-Motion'}）：${m.frames} 帧 @${m.fps}fps（${full.toFixed(2)} 秒），种子 ${m.seed}`);
   console.log(`  提示词：${m.text}`);
   console.log(`  FK 自检：反推的骨长重算关节位置，最大偏差 ${(m.fkError * 1000).toFixed(3)} 毫米`);
   if (m.fkError > 0.002) console.warn(`  警告：FK 偏差超过 2 毫米——NPZ 的旋转约定可能和这里读的不一样`);
 
+  // 视频里采的：镜头带俯仰时人跟着歪，按踩实的脚估出"上"再转正（--level none 不转；NPZ 的两种来源本来就是正的，缺省不动）
+  const level = flag('level') ?? (video ? 'auto' : 'none');
+  if (level !== 'none' && level !== 'auto') throw new Error(`--level 要是 auto / none（实际 ${level}）`);
+  if (level === 'auto') {
+    const est = estimateUp(m);
+    if (est === null) console.log('  转正：踩实的帧太少，没估出地面的方向，没有转');
+    else if (est.tilt > 25) console.warn(`  转正：估出来歪了 ${est.tilt.toFixed(1)}°，大得不像是镜头的俯仰，没有转（--level none 不再提示）`);
+    else {
+      m = levelMotion(m, est.up);
+      console.log(`  转正：按 ${est.frames} 个踩实的脚印估出整体歪了 ${est.tilt.toFixed(1)}°，已经转正`);
+    }
+  }
   const trim = flag('trim');
   if (trim) {
     const [a, b] = trim.split(':').map((s) => (s === '' ? undefined : Number(s)));
@@ -187,12 +210,13 @@ export async function runMotionImport(src: string, dst: string, flag: (k: string
   if (flag('loop-mode') && flag('loop') !== 'true') console.warn('  注意：--loop-mode 只在 --loop 时起作用');
   const root = flag('in-place') === 'true' ? 'strip' : ((flag('root') ?? 'detrend') as ImportOptions['root']);
   if (!['detrend', 'strip', 'keep'].includes(root!)) throw new Error(`--root 要是 detrend / strip / keep（实际 ${root}）`);
-  const name = flag('name') ?? clipNameOf(src, kimodo ? 'km' : 'hy');
+  const name = flag('name') ?? clipNameOf(src, video ? 'vid' : kimodo ? 'km' : 'hy');
   const options: ImportOptions = {
     name,
     fps: Number(flag('fps') ?? m.fps),
     root,
-    ground: groundOf(flag),
+    // 视频里采的缺省跟着地面走（单目估的前后位移不准，人会慢慢飘起来）
+    ground: video && flag('ground') === undefined && flag('no-ground') !== 'true' ? 'follow' : groundOf(flag),
     loop: flag('loop') === 'true',
     ...(flag('loop-blend') ? { loopBlend: Number(flag('loop-blend')) } : {}),
     ...(flag('loop-mode') ? { loopMode: loopModeOf(flag('loop-mode')!) } : {}),
@@ -214,6 +238,7 @@ export async function runMotionImport(src: string, dst: string, flag: (k: string
       `贴地挪了 ${(report.groundShift * 100).toFixed(1)} 厘米，每帧最低接触点 ${(report.lowestMin * 100).toFixed(1)}..${(report.lowestMax * 100).toFixed(1)} 厘米` +
       `${report.kneeFrames ? `（${report.kneeFrames} 帧最低的是膝盖）` : ''}`,
   );
+  if (report.follow !== undefined) console.log(`  跟着地面走：最多挪了 ${(report.follow * 100).toFixed(1)} 厘米`);
   if (report.lift) console.log(`  逐帧贴地：${report.lift.frames} 帧抬过，最多 ${(report.lift.max * 100).toFixed(1)} 厘米`);
   for (const [label, b, ref] of [['开头', report.blendIn, blendIn], ['结尾', report.blendOut, blendOut]] as const) {
     if (!b || !ref) continue;
@@ -226,7 +251,7 @@ export async function runMotionImport(src: string, dst: string, flag: (k: string
     if (Math.abs(b.yaw) > 30) console.warn(`  注意：${label}和参考姿势的朝向差 ${b.yaw.toFixed(0)}°，渐变的那几帧人会原地转过去——换 --face / --yaw 或拉长渐变`);
   }
   if (Math.abs(report.groundShift) > 0.05) console.warn(`  注意：贴地挪了 ${(report.groundShift * 100).toFixed(1)} 厘米，比例换算可能偏了`);
-  const names = writeMotion(dst, clip, std, { text: m.text, seed: m.seed, source: basename(src), generator: kimodo ? 'Kimodo' : 'HY-Motion-1.0' }, flag('append') === 'true');
+  const names = writeMotion(dst, clip, std, { text: m.text, seed: m.seed, source: basename(src), generator }, flag('append') === 'true');
   console.log(`  写出 ${dst}${names.length > 1 ? `（共 ${names.length} 个片段：${names.join('、')}）` : ''}`);
 
   const render = flag('render');

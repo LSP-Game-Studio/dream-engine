@@ -8,12 +8,15 @@
 //   陈列页的简写：--page pbr --query t=1,outline=hull   → --path "/?page=pbr&bare=1&t=1&outline=hull"，缺省输出 tools/shot/out/<页>.png
 //     （Windows 上 pnpm 经 cmd 转发参数，地址里的 & 会被 cmd 当成命令分隔符；--query 里用逗号分隔就不用操心引号）
 //   可选：--path "/?scene=x"  --size 1600x900  --wait-ms 500  --timeout-ms 30000  --headed
+//   真机：--device 在 USB 上的安卓手机的 Chrome 里打开（见 device.mjs；--size 不起作用，画多大由手机定）
+//         --rotate landscape|portrait 锁屏幕朝向（用完放回去）  --screen 截整块屏幕（含系统栏和地址栏）而不只是页面
 //
 // 约定：页面在首帧画完后设置 window.__ready = true；失败时设置 window.__error = '原因'。
-import { existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { openBrowser } from './browser.mjs';
+import { screencap } from './device.mjs';
 import { configLoaderOf, hostRoot } from './root.mjs';
-import puppeteer from 'puppeteer-core';
 import { createServer } from 'vite';
 
 const root = hostRoot();
@@ -32,22 +35,6 @@ function parseArgs(argv) {
     }
   }
   return args;
-}
-
-function findBrowser() {
-  const candidates = [
-    process.env.CHROME_PATH,
-    'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium-browser',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  ].filter(Boolean);
-  const found = candidates.find((p) => existsSync(p));
-  if (!found) throw new Error('找不到 Chrome 或 Edge，请设置环境变量 CHROME_PATH');
-  return found;
 }
 
 const args = parseArgs(process.argv.slice(2));
@@ -73,39 +60,28 @@ if (!args.url && !existsSync(join(root, 'apps', args.app, 'index.html'))) {
 }
 mkdirSync(dirname(out), { recursive: true });
 
-// --url 给了完整地址就直接打开它（构建产物的预览服务器、已部署的站点），不起 Vite
-let server = null;
-let url = args.url;
-if (!url) {
-  server = await createServer({
-    root: join(root, 'apps', args.app),
-    logLevel: 'error',
-    server: { port: 0, host: '127.0.0.1' },
-    ...configLoaderOf(join(root, 'apps', args.app)),
-  });
-  await server.listen();
-  const address = server.httpServer.address();
-  url = `http://127.0.0.1:${address.port}${args.path}`;
-}
-
-const browser = await puppeteer.launch({
-  executablePath: findBrowser(),
-  headless: args.headed !== 'true',
-  args: [
-    '--enable-unsafe-webgpu',
-    '--enable-features=Vulkan',
-    '--ignore-gpu-blocklist',
-    '--use-angle=d3d11',
-    '--disable-gpu-sandbox',
-    `--window-size=${width},${height}`,
-  ],
-  defaultViewport: { width, height, deviceScaleFactor: scaleFactor, ...(phoneShot ? { isMobile: true, hasTouch: true, isLandscape: true } : {}) },
-});
-
-const result = { url, out, ready: false, error: null, console: [] };
+const device = args.device === 'true';
+const result = { url: args.url ?? null, out, ready: false, error: null, console: [] };
 let exitCode = 0;
+let server = null;
+let target = null;
 try {
-  const page = await browser.newPage();
+  target = await openBrowser({ device, rotate: args.rotate, width, height, scaleFactor, mobile: phoneShot, headed: args.headed === 'true' });
+  if (target.device) result.device = target.device;
+  // --url 给了完整地址就直接打开它（构建产物的预览服务器、已部署的站点），不起 Vite
+  let url = args.url;
+  if (!url) {
+    server = await createServer({
+      root: join(root, 'apps', args.app),
+      logLevel: 'error',
+      server: { port: 0, host: '127.0.0.1' },
+      ...configLoaderOf(join(root, 'apps', args.app)),
+    });
+    await server.listen();
+    url = `${target.origin(server.httpServer.address().port)}${args.path}`;
+  }
+  result.url = url;
+  const page = target.page;
   page.on('console', (m) => {
     // puppeteer 报警告的类型是 'warn'（老版本是 'warning'）：两个都收
     if (m.type() === 'error' || m.type() === 'warn' || m.type() === 'warning') result.console.push(`[${m.type()}] ${m.text()}`);
@@ -119,13 +95,14 @@ try {
   result.error = await page.evaluate('window.__error ?? null');
   const waitMs = Number(args['wait-ms']);
   if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
-  await page.screenshot({ path: out });
+  if (device && args.screen === 'true') writeFileSync(out, screencap());
+  else await page.screenshot({ path: out });
   if (!result.ready) exitCode = 2;
 } catch (e) {
   result.error = String(e);
   exitCode = 1;
 } finally {
-  await browser.close();
+  await target?.close().catch(() => {});
   await server?.close();
 }
 console.log(JSON.stringify(result, null, 2));

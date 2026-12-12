@@ -2,6 +2,7 @@
 // 线程起不来、坏了、这张图压不了（尺寸不是 4 的倍数……）都返回 null：调用方退回不压缩的老路，画面一样只是多占显存。
 // 这里不碰 GPU（格式名和上传在 resources.ts）；线程由调用方给的 spawn 起，测试里给替身。
 import type { BlockFormat } from './texcodec';
+import type { BlockCaps } from './ktx2';
 import type { TexJob, TexResult } from './texjob';
 
 /** 用到的 Worker 的那几样（浏览器的 Worker 满足） */
@@ -75,6 +76,12 @@ export class TextureCompressor {
   encodePixels(pixels: Uint8Array, width: number, height: number, srgb: boolean): Promise<TexResult | null> {
     const copy = pixels.slice();
     return this.submit({ id: 0, format: this.format, srgb, cache: this.cache, pixels: copy, width, height }, [copy.buffer]);
+  }
+
+  /** 一张 KTX2（ktx2.ts）→ 按设备支持的格式转码；结果的 format 是实际转成的格式。null = 没转成 */
+  transcodeKtx2(bytes: Uint8Array, caps: BlockCaps): Promise<TexResult | null> {
+    const copy = bytes.slice();
+    return this.submit({ id: 0, format: this.format, srgb: false, cache: false, bytes: copy, ktx2: caps }, [copy.buffer]);
   }
 
   /** 关掉所有线程；还在排队、在干的活都返回 null */

@@ -1,6 +1,7 @@
 // 贴图重编码：限制最长边、凑成 2 的幂、转 webp / png。
 import type { TextureData } from '@dream/format';
 import sharp from 'sharp';
+import { decodeKtx2, isKtx2, ktx2Header } from './ktx2';
 
 export interface TextureOptions {
   /** 最长边上限，缺省 1024 */
@@ -65,7 +66,7 @@ export async function encodeTexture(
   if (w !== sw || h !== sh) pipeline = pipeline.resize(w, h, { fit: 'fill', kernel: 'lanczos3' });
   // 没用到的 alpha 通道直接去掉，省一个通道也省得下游误判成镂空材质
   if (hasAlpha && (!usesAlpha || role !== 'color')) pipeline = pipeline.removeAlpha();
-  // 法线贴图：glTF 约定绿通道朝贴图的上方（−v），引擎的着色器按屏幕导数搭切线架，绿朝 +v：翻过来
+  // 法线贴图：glTF 约定绿通道朝贴图的上方（−v），引擎的约定是红朝 +u、绿朝 +v（format 的 MaterialData.normalTexture）：绿翻过来
   if (role === 'normal') pipeline = pipeline.toColourspace('srgb').linear([1, -1, 1], [0, 255, 0]);
   let bytes: Buffer;
   let mimeType: string;
@@ -85,14 +86,50 @@ export async function encodeTexture(
   };
 }
 
-/** 解码成 RGBA8（离线渲染、取色用） */
+/**
+ * 已经编好的贴图缩到最长边不超过 cap（2 的幂），格式不变地重编一遍（webp：法线近无损，小图无损，别的有损 quality）。
+ * 已经不大于 cap 的原样返回。法线贴图的通道不动（convert 时已经翻成引擎的约定）
+ */
+export async function shrinkTexture(texture: TextureData, cap: number, role: TextureRole = 'color', quality = 90): Promise<TextureData> {
+  const meta = await sharp(Buffer.from(texture.bytes), { failOn: 'none' }).metadata();
+  const sw = meta.width ?? 0, sh = meta.height ?? 0;
+  if (Math.max(sw, sh) <= cap) return texture;
+  const w = potFloor(sw, cap), h = potFloor(sh, cap);
+  const img = sharp(Buffer.from(texture.bytes), { failOn: 'none' }).resize(w, h, { fit: 'fill', kernel: 'lanczos3' });
+  let bytes: Buffer;
+  let mimeType = texture.mimeType;
+  if (texture.mimeType === 'image/png') bytes = await img.png({ compressionLevel: 9 }).toBuffer();
+  else {
+    const lossless = Math.max(w, h) <= 256;
+    bytes = await img.webp(lossless ? { lossless: true, effort: 6 } : role === 'normal' ? { nearLossless: true, quality: 60, effort: 6 } : { quality, alphaQuality: 100, effort: 6 }).toBuffer();
+    mimeType = 'image/webp';
+  }
+  return { ...texture, mimeType, bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice() };
+}
+
+/** 解码成 RGBA8（离线渲染、取色用）。KTX2 的（ktx2.ts）解第 0 级 */
 export async function decodeTextureRgba(bytes: Uint8Array): Promise<{ width: number; height: number; data: Uint8Array }> {
+  if (isKtx2(bytes)) {
+    const k = await decodeKtx2(bytes);
+    return { width: k.width, height: k.height, data: k.data };
+  }
   const { data, info } = await sharp(bytes, { failOn: 'none' }).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
   return { width: info.width, height: info.height, data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) };
 }
 
 /** 读出图片尺寸（inspect 用） */
 export async function textureSize(bytes: Uint8Array): Promise<{ width: number; height: number }> {
+  if (isKtx2(bytes)) {
+    const h = ktx2Header(bytes);
+    return { width: h.width, height: h.height };
+  }
   const meta = await sharp(bytes, { failOn: 'none' }).metadata();
   return { width: meta.width ?? 0, height: meta.height ?? 0 };
+}
+
+/** 贴图转成 PNG 文件的字节（导出给别的工具看；KTX2 的先解开） */
+export async function texturePng(bytes: Uint8Array): Promise<Uint8Array> {
+  if (!isKtx2(bytes)) return new Uint8Array(await sharp(bytes, { failOn: 'none' }).png().toBuffer());
+  const k = await decodeKtx2(bytes);
+  return new Uint8Array(await sharp(Buffer.from(k.data), { raw: { width: k.width, height: k.height, channels: 4 } }).png().toBuffer());
 }

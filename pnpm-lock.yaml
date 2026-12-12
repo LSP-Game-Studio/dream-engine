@@ -72,6 +72,8 @@ importers:
 
   packages/format: {}
 
+  packages/i18n: {}
+
   packages/procgen:
     dependencies:
       '@dream/format':
@@ -103,6 +105,16 @@ importers:
       sharp:
         specifier: ^0.35.5
         version: 0.35.6(@types/node@26.6.11)
+
+  tools/buildinfo: {}
+
+  tools/comfy: {}
+
+  tools/i18n:
+    dependencies:
+      vite:
+        specifier: ^8.3.8
+        version: 8.4.0(@types/node@26.6.11)(esbuild@0.28.2)(tsx@4.23.15)
 
   tools/shot:
     dependencies:

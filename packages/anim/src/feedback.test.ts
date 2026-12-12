@@ -471,3 +471,43 @@ describe('拾取物', () => {
     expect(m.done).toBe(true);
   });
 });
+
+describe('绕身的兵器：举起来再砸下去（lift）', () => {
+  it('前两成举到 lift 那么高，砸到底的时候贴地、正好伸到目标，然后回到原来的高度；lift = 0 时高度不变', () => {
+    const o = createOrbit(1, { radius: 1, height: 0.9, bob: 0 });
+    stepOrbit(o, 0, 0, 0, 1, 1 / 60);
+    const base = o.slots[0]!.y;
+    swingSlot(o, 0, 0, 3, 0.4, 0, 1.2);
+    let top = -Infinity;
+    let low = Infinity;
+    let lowAt = 0;
+    let pitchAtLow = 0;
+    for (let i = 1; i <= 24; i++) {
+      stepOrbit(o, 0, 0, 0, 1, 0.4 / 24);
+      const s = o.slots[0]!;
+      top = Math.max(top, s.y);
+      if (s.y < low) {
+        low = s.y;
+        lowAt = i / 24;
+        pitchAtLow = s.pitch;
+      }
+    }
+    expect(top).toBeGreaterThan(base + 1.0);
+    expect(low).toBeLessThan(0.2);
+    expect(low).toBeGreaterThan(0);
+    expect(lowAt).toBeGreaterThan(0.3);
+    expect(lowAt).toBeLessThan(0.45);
+    expect(pitchAtLow).toBeLessThan(-0.5); // 往前栽
+    stepOrbit(o, 0, 0, 0, 1, 1 / 60);
+    expect(o.slots[0]!.swinging).toBe(false);
+    expect(o.slots[0]!.y).toBeCloseTo(base, 3);
+
+    const flat = createOrbit(1, { radius: 1, height: 0.9, bob: 0 });
+    stepOrbit(flat, 0, 0, 0, 1, 1 / 60);
+    swingSlot(flat, 0, 0, 3, 0.4);
+    for (let i = 0; i < 24; i++) {
+      stepOrbit(flat, 0, 0, 0, 1, 0.4 / 24);
+      expect(flat.slots[0]!.y).toBeCloseTo(base, 6);
+    }
+  });
+});

@@ -102,6 +102,89 @@ describe('贴图标签（Node 里没有画布：只分格子、记实例）', ()
     expect(sys.sprite('huge', 200, 10, noop)).toBeNull();
   });
 
+  describe('留着不用的（retain，界面层的用法）', () => {
+    // 64 × 64 的图集、不许加大；一格 18 × 10（加缝 20 × 12）：一层三格、五层，一共十五格
+    const make = (max = 64): LabelSystem => {
+      const sys = new LabelSystem(64);
+      sys.maxSize = max;
+      sys.retain = true;
+      sys.reuseSlots = true;
+      sys.trackRects = true;
+      return sys;
+    };
+    const fill = (sys: LabelSystem, n: number) =>
+      Array.from({ length: n }, (_, i) => {
+        const s = sys.sprite(`k${i}`, 18, 10, noop)!;
+        s.pinned = true;
+        return s;
+      });
+
+    it('release 之后再取同一个键：同一张、不画；过了很多帧也一样（不挤掉）', () => {
+      const sys = make();
+      const [a] = fill(sys, 1);
+      sys.release('k0');
+      expect([a!.pinned, a!.dead, sys.idleCount]).toEqual([false, false, 1]);
+      for (let i = 0; i < 10; i++) sys.build();
+      const paints = sys.paints;
+      expect(sys.sprite('k0', 18, 10, noop)).toBe(a);
+      expect([sys.paints - paints, sys.hits, sys.idleCount]).toEqual([0, 1, 0]);
+    });
+
+    it('满了：先挤掉最久没用的留着的、腾出来的格子并起来给新的；活着的一个不动；不加大、不重排', () => {
+      const sys = make();
+      const all = fill(sys, 15);
+      // 先放下 k1、k0（同一层相邻的两格），再放下最下面一层的 k14，然后 k14 又拿回去、再放下：它变成最近用过的
+      sys.release('k1');
+      sys.release('k0');
+      sys.release('k14');
+      sys.sprite('k14', 18, 10, noop);
+      sys.release('k14');
+      // 38 宽要 40：先挤 k1（腾出 20，不够），再挤 k0（和 k1 的并成 40，够了），k14 还留着
+      const w = sys.sprite('w', 38, 10, noop)!;
+      expect([w.ax, w.ay]).toEqual([0, 0]);
+      expect([sys.evictions, all[0]!.dead, all[1]!.dead, all[14]!.dead]).toEqual([2, true, true, false]);
+      expect(all.slice(2).every((s) => !s.dead)).toBe(true);
+      expect([sys.size, sys.repacks, sys.grows, sys.idleCount]).toEqual([64, 0, 0, 1]);
+    });
+
+    it('整层空出来的架子：相邻的并成一层给更高的用（低的一层装不下高的）', () => {
+      const sys = make();
+      fill(sys, 15);
+      for (let i = 0; i < 6; i++) sys.release(`k${i}`);
+      // 高 20：没有这么高的架子、底下也没地方；挤掉头两层的六张后两层并起来（10 + 缝 2 + 10 = 22）
+      const tall = sys.sprite('tall', 50, 20, noop)!;
+      expect(tall).not.toBeNull();
+      expect([tall.ax, tall.ay, sys.evictions, sys.repacks, sys.grows]).toEqual([0, 0, 6, 0, 0]);
+    });
+
+    it('钉住的从不挤掉：全是活着的、到了上限放不下就不画（不重排掉谁）', () => {
+      const sys = make();
+      const all = fill(sys, 15);
+      expect(sys.sprite('extra', 18, 10, noop)).toBeNull();
+      expect(all.every((s) => !s.dead)).toBe(true);
+      expect(sys.evictions).toBe(0);
+    });
+
+    it('留着的挤光了还放不下：加大一档，旧的位置不变、不重画，只记新画的那一块', () => {
+      const sys = make(128);
+      const all = fill(sys, 15);
+      const pos = all.map((s) => [s.ax, s.ay]);
+      sys.release('k3');
+      sys.damageRects.length = 0;
+      const paints = sys.paints;
+      const big = sys.sprite('big', 60, 30, noop)!;
+      expect(big).not.toBeNull();
+      expect([sys.size, sys.version, sys.grows, sys.repacks, sys.damageFull]).toEqual([128, 1, 1, 0, false]);
+      // 先挤了留着的 k3（没用），再加大
+      expect(sys.evictions).toBe(1);
+      expect(sys.paints - paints).toBe(1);
+      expect(all.filter((s) => !s.dead).map((s) => [s.ax, s.ay])).toEqual(pos.filter((_, i) => i !== 3));
+      // 新开在底下那一层的最左边：外面一圈贴着图集左边的那一截不出界
+      expect([big.ax, big.ay]).toEqual([0, 60]);
+      expect(sys.damageRects).toEqual([{ x0: 0, y0: 59, x1: 61, y1: 91 }]);
+    });
+  });
+
   it('量字：Node 里按字号乘字数估', () => {
     const sys = new LabelSystem(64);
     expect(sys.measure('700 18px serif', '降服')).toBe(36);

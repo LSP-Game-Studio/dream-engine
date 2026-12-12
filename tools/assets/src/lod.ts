@@ -20,7 +20,7 @@ import type { SimplifyOptions } from './simplify';
  * 减到目标：先按接缝减（UV 接缝、道具的硬边两侧各自保留，贴图不错位）；生成的模型 UV 岛很碎，减到一定程度就卡住，
  * 卡在目标的 1.1 倍以上时再用 Permissive 从这一份接着减（允许跨接缝折叠，接缝处的贴图会抹一点——远处的小人看不出）
  */
-async function reduce(mesh: MeshData, src: Uint32Array, o: SimplifyOptions, extra: NewVerts | null): Promise<{ indices: Uint32Array; permissive: boolean }> {
+export async function reduce(mesh: MeshData, src: Uint32Array, o: SimplifyOptions, extra: NewVerts | null): Promise<{ indices: Uint32Array; permissive: boolean }> {
   const first = await simplifyIndices(mesh, src, o);
   if (first.indices.length / 3 <= o.targetTriangles * 1.1) return { indices: first.indices, permissive: false };
   const second = await simplifyIndices(mesh, first.indices, { ...o, flags: [...(o.flags ?? []), 'Permissive'] });
@@ -185,7 +185,7 @@ export function standardDetailMetric(mesh: MeshData, skeleton: SkeletonData, kHe
   return metric;
 }
 
-function extentOf(positions: Float32Array, indices: Uint32Array): Vec3 {
+export function extentOf(positions: Float32Array, indices: Uint32Array): Vec3 {
   const min: Vec3 = [Infinity, Infinity, Infinity];
   const max: Vec3 = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < indices.length; i++) {

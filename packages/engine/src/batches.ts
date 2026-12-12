@@ -291,18 +291,21 @@ export class BatchSet {
     this.drawPipeline = null;
     this.drawMaterial = null;
     this.drawMesh = null;
+    this.drawDepth = false;
     switch (which) {
       case 'shadow':
-        for (let i = 0; i < list.length; i++) this.drawBatch(list[i]!, list[i]!.shadowPipe.pipeline, list[i]!.shadowCount, list[i]!.shadowStart);
+        // 精简顶点（Mesh.depth）：镂空材质的阴影要采贴图的 alpha、得用完整顶点的 uv，别的都用精简的
+        for (let i = 0; i < list.length; i++) this.drawBatch(list[i]!, list[i]!.shadowPipe.pipeline, list[i]!.shadowCount, list[i]!.shadowStart, !list[i]!.material.mask);
         break;
       case 'outline':
         for (let i = 0; i < list.length; i++) {
           const b = list[i]!;
           if (!(b.material.outline && (mode === 'hull' || b.hull))) continue;
-          this.drawBatch(b, b.outlinePipe.pipeline, b.mainCount, b.mainStart);
-          this.drawBatch(b, b.outlinePipe.pipeline, b.lateCount, b.lateStart);
-          this.drawBatch(b, b.outlinePipe.pipeline, b.fadeCount, b.fadeStart);
-          this.drawBatch(b, b.outlinePipe.pipeline, b.topCount, b.topStart);
+          // 外壳描边只读位置和描边法线：用精简顶点
+          this.drawBatch(b, b.outlinePipe.pipeline, b.mainCount, b.mainStart, true);
+          this.drawBatch(b, b.outlinePipe.pipeline, b.lateCount, b.lateStart, true);
+          this.drawBatch(b, b.outlinePipe.pipeline, b.fadeCount, b.fadeStart, true);
+          this.drawBatch(b, b.outlinePipe.pipeline, b.topCount, b.topStart, true);
         }
         break;
       case 'main':
@@ -341,9 +344,10 @@ export class BatchSet {
   private drawPipeline: GPURenderPipeline | null = null;
   private drawMaterial: Material | null = null;
   private drawMesh: Mesh | null = null;
+  private drawDepth = false;
 
   /** 画一个批次的一列实例（count 个，可见表里从 start 起） */
-  private drawBatch(b: Batch, pipeline: GPURenderPipeline | null, count: number, start: number): void {
+  private drawBatch(b: Batch, pipeline: GPURenderPipeline | null, count: number, start: number, slim = false): void {
     if (count === 0 || !pipeline) return;
     const pass = this.drawPass!;
     if (pipeline !== this.drawPipeline) {
@@ -354,11 +358,20 @@ export class BatchSet {
       pass.setBindGroup(1, b.material.bindGroup);
       this.drawMaterial = b.material;
     }
-    if (b.mesh !== this.drawMesh) {
-      pass.setVertexBuffer(0, b.mesh.vertexBuffer);
-      if (b.mesh.skinBuffer) pass.setVertexBuffer(1, b.mesh.skinBuffer);
-      pass.setIndexBuffer(b.mesh.indexBuffer, 'uint32');
+    // slim：这一遍可以用精简顶点（阴影、外壳描边）；网格有那一份才用。索引的个数和 submesh 的分段两份一样
+    const depth = slim ? b.mesh.depth : null;
+    if (b.mesh !== this.drawMesh || (depth !== null) !== this.drawDepth) {
+      if (depth !== null) {
+        pass.setVertexBuffer(0, depth.vertexBuffer);
+        if (depth.skinBuffer) pass.setVertexBuffer(1, depth.skinBuffer);
+        pass.setIndexBuffer(depth.indexBuffer, 'uint32');
+      } else {
+        pass.setVertexBuffer(0, b.mesh.vertexBuffer);
+        if (b.mesh.skinBuffer) pass.setVertexBuffer(1, b.mesh.skinBuffer);
+        pass.setIndexBuffer(b.mesh.indexBuffer, 'uint32');
+      }
       this.drawMesh = b.mesh;
+      this.drawDepth = depth !== null;
     }
     pass.drawIndexed(b.part.count, count, b.part.start, 0, start);
     this.stats.drawCalls++;
