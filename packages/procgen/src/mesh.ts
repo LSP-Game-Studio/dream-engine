@@ -21,6 +21,8 @@ export interface AoOptions {
   ground?: number | null;
   /** 额外的遮挡体（比如屋顶压在楼身上） */
   extraOccluders?: Bvh[];
+  /** 射线的起点沿法线抬多少（米）。缺省 0.012；脸、手这种几毫米的起伏要给小 */
+  bias?: number;
 }
 
 export interface BuildMeshOptions {
@@ -63,7 +65,7 @@ export function bakeAo(
   const n = positions.length / 3;
   const ao = new Float32Array(n);
   const GOLDEN = Math.PI * (3 - Math.sqrt(5));
-  const bias = 0.012;
+  const bias = options.bias ?? 0.012;
   for (let i = 0; i < n; i++) {
     const px = positions[i * 3]!;
     const py = positions[i * 3 + 1]!;

@@ -212,3 +212,49 @@ describe('时钟', () => {
     expect(c.fxTime).toBeCloseTo(0.1, 6);
   });
 });
+
+describe('受光粒子和三档颜色', () => {
+  const F = PARTICLE_INSTANCE_FLOATS;
+  it('不写新字段：受光 0、软边用缺省、芯色照旧', () => {
+    const ps = new ParticleSystem(4);
+    ps.emit({ position: [0, 0, 0], life: 1, size: 1, color: [1, 1, 1, 1] });
+    const { data } = ps.build();
+    expect(data[24]).toBe(0);
+    expect(data[25]).toBe(-1);
+    expect(data[26]).toBe(0);
+  });
+  it('中间一档：在 midAt 处正好是 colorMid，两头是 color / colorEnd', () => {
+    const ps = new ParticleSystem(4);
+    ps.emit({ position: [0, 0, 0], life: 1, size: 1, color: [0, 0, 0, 0], colorMid: [1, 0.5, 0.25, 0.8], midAt: 0.25, colorEnd: [0, 1, 0, 0] });
+    ps.update(0.125);
+    expect(ps.build().data[4]).toBeCloseTo(0.5, 5);
+    ps.update(0.125);
+    const { data } = ps.build();
+    expect(data[4]).toBeCloseTo(1, 5);
+    expect(data[7]).toBeCloseTo(0.8, 5);
+    ps.update(0.375);
+    expect(ps.build().data[5]).toBeCloseTo(0.75, 4);
+  });
+  it('芯色在 coreLife 处凉成底色，发光跟着没', () => {
+    const ps = new ParticleSystem(4);
+    ps.emit({ position: [0, 0, 0], life: 1, size: 1, color: [0.1, 0.1, 0.1, 1], core: [8, 4, 1], coreLife: 0.5, lit: 1 });
+    ps.update(0.25);
+    let d = ps.build().data;
+    expect(d[20]).toBeCloseTo(4.05, 4);
+    expect(d[26]).toBeCloseTo(0.5, 5);
+    ps.update(0.5);
+    d = ps.build().data;
+    expect(d[20]).toBeCloseTo(0.1, 5);
+    expect(d[26]).toBe(0);
+  });
+  it('sorted：由远到近排，一个不丢；不开就按池子的次序', () => {
+    const ps = new ParticleSystem(300, 5);
+    for (let i = 0; i < 300; i++) ps.emit({ position: [0, 0, ps.random() * 50], life: 1, size: 1, color: [i, 0, 0, 1] });
+    const plain = Array.from({ length: 300 }, (_, i) => ps.build([0, 0, -1]).data[i * F + 4]);
+    expect(plain).toEqual(Array.from({ length: 300 }, (_, i) => i));
+    ps.sorted = true;
+    const { data } = ps.build([0, 0, -1]);
+    for (let i = 1; i < 300; i++) expect(data[i * F + 2]!).toBeLessThanOrEqual(data[(i - 1) * F + 2]! + 50 / 500);
+    expect(new Set(Array.from({ length: 300 }, (_, i) => data[i * F + 4])).size).toBe(300);
+  });
+});

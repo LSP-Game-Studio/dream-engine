@@ -2,6 +2,8 @@
 // 特效贴图（贴图数组 + 格子表，fxatlas.ts）、地形高度图（terrain.ts，标记贴地用）。
 import { fxMips } from './fxatlas';
 import type { FxAtlas, FxTextureSet } from './fxatlas';
+import { buildFxMeshes } from './fxmesh';
+import { DECAL_INSTANCE_FLOATS, FX_MESH_INSTANCE_FLOATS } from './fxshaders';
 import type { Layouts } from './pipelines';
 import { textureBytes } from './resources';
 import { FX_CELL_FLOATS, FX_MAX_CELLS, MARK_INSTANCE_FLOATS, PARTICLE_INSTANCE_FLOATS, RIBBON_VERTEX_FLOATS } from './shaders';
@@ -169,6 +171,41 @@ export class FxGpu {
         stroke.vertexCount * RIBBON_VERTEX_FLOATS,
       );
     }
+  }
+
+  /** 投影贴花的实例缓冲（第一次用到才建） */
+  decalBuffer: GPUBuffer | null = null;
+  uploadDecals(d: { data: Float32Array; count: number }): void {
+    this.decalBuffer = this.uploadInstances('decals', this.decalBuffer, d.data, d.count, DECAL_INSTANCE_FLOATS, 256);
+  }
+
+  /** 特效网格：全部形状的顶点、索引（第一次用到才建）和实例 */
+  meshShapes: { vertices: GPUBuffer; indices: GPUBuffer; ranges: { start: number; count: number }[] } | null = null;
+  meshBuffer: GPUBuffer | null = null;
+  uploadFxMeshes(d: { data: Float32Array; count: number }): void {
+    if (this.meshShapes === null) {
+      const m = buildFxMeshes();
+      const vertices = this.device.createBuffer({ label: 'fx-mesh vertices', size: m.vertices.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+      const indices = this.device.createBuffer({ label: 'fx-mesh indices', size: m.indices.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+      this.device.queue.writeBuffer(vertices, 0, m.vertices as Float32Array<ArrayBuffer>);
+      this.device.queue.writeBuffer(indices, 0, m.indices as Uint32Array<ArrayBuffer>);
+      this.meshShapes = { vertices, indices, ranges: m.ranges };
+    }
+    this.meshBuffer = this.uploadInstances('fx-mesh', this.meshBuffer, d.data, d.count, FX_MESH_INSTANCE_FLOATS, 32);
+  }
+
+  /** 实例数据传进顶点缓冲：没有、不够大就新建一块（翻倍） */
+  private uploadInstances(label: string, buffer: GPUBuffer | null, data: Float32Array, count: number, floats: number, least: number): GPUBuffer {
+    const need = count * floats * 4;
+    let b = buffer;
+    if (b === null || b.size < need) {
+      let size = Math.max(b?.size ?? 0, least * floats * 4);
+      while (size < need) size *= 2;
+      b?.destroy();
+      b = this.device.createBuffer({ label, size, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    }
+    this.device.queue.writeBuffer(b, 0, data as Float32Array<ArrayBuffer>, 0, count * floats);
+    return b;
   }
 
   /** 地面标记的实例数据传上去（容量不够就加大）。有标记才调 */

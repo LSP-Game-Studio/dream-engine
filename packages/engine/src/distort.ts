@@ -5,7 +5,8 @@
 
 /** 同时最多几个（多了挤掉最旧的） */
 export const DISTORT_MAX = 16;
-/** 一个实例的浮点数个数：位置 3 + 半径, 环宽占半径的几成 / 强度 / 进度 / 起始半径占几成, 贴地 / 未用 ×3 */
+/** 一个实例的浮点数个数：位置 3 + 半径, 环宽占半径的几成 / 强度 / 进度 / 起始半径占几成, 贴地 / 热浪的团数（0 = 不是热浪）/ 飘了多高（占半径的几成）/ 种子。
+ *  热浪的"起始半径"那一格放的是高宽比 */
 export const DISTORT_INSTANCE_FLOATS = 12;
 
 export interface DistortOptions {
@@ -19,15 +20,34 @@ export interface DistortOptions {
   ring?: number;
   /** 偏移最大是半径的几成。缺省 0.12 */
   strength?: number;
-  /** 从出现到消失（秒）：越到后面越弱 */
+  /** 从出现到消失（秒）：越到后面越弱。Infinity = 常驻（火堆上的热浪），用返回的对象 remove() */
   life: number;
   /** 环：出现时的半径占 radius 的几成（缺省 0.15），之后先快后慢扩到 radius；团不用 */
   from?: number;
   /** true（缺省）躺在水平面上（冲击波）；false 朝相机（热浪、悬在半空的气团） */
   flat?: boolean;
+  /** 热浪：不是往外推，是按往上飘的噪声来回抖。给的数 = 横着几团（3–6）。缺省 0 = 不是热浪。热浪总是竖着朝相机，ring、flat 不用 */
+  noise?: number;
+  /** 热浪往上飘多快（米/秒）。缺省 1 */
+  rise?: number;
+  /** 热浪的高是宽的几倍（中心在 x, y, z）。缺省 1.5 */
+  height?: number;
 }
 
-interface Live {
+/** add 返回的：常驻的热浪用它挪位置、改强弱、拿掉 */
+export interface Distortion {
+  x: number;
+  y: number;
+  z: number;
+  strength: number;
+  remove(): void;
+}
+
+interface Live extends Distortion {
+  noise: number;
+  rise: number;
+  height: number;
+  seed: number;
   x: number;
   y: number;
   z: number;
@@ -46,6 +66,7 @@ export class DistortSystem {
   /** 整体的强度倍数（特效强度档：0 = 关，一个都不画） */
   scale = 1;
   private readonly live: Live[] = [];
+  private seedCounter = 1;
   private readonly data = new Float32Array(DISTORT_MAX * DISTORT_INSTANCE_FLOATS);
 
   get count(): number {
@@ -57,12 +78,14 @@ export class DistortSystem {
     return this.scale > 0 && this.live.length > 0;
   }
 
-  add(o: DistortOptions): void {
+  /** 加一个；输入不对时不收，返回 null */
+  add(o: DistortOptions): Distortion | null {
     const radius = finite(o.radius, 0);
-    const life = finite(o.life, 0);
-    if (!(radius > 0) || !(life > 0) || !Number.isFinite(o.x) || !Number.isFinite(o.y) || !Number.isFinite(o.z)) return;
-    if (this.live.length >= DISTORT_MAX) this.live.shift();
-    this.live.push({
+    const life = o.life === Infinity ? Infinity : finite(o.life, 0);
+    if (!(radius > 0) || !(life > 0) || !Number.isFinite(o.x) || !Number.isFinite(o.y) || !Number.isFinite(o.z)) return null;
+    // 满了先挤掉最旧的一次性的，都是常驻的才挤最旧的那个
+    if (this.live.length >= DISTORT_MAX) this.live.splice(Math.max(0, this.live.findIndex((l) => l.life !== Infinity)), 1);
+    const item: Live = {
       x: o.x,
       y: o.y,
       z: o.z,
@@ -73,7 +96,17 @@ export class DistortSystem {
       from: Math.min(1, Math.max(0, finite(o.from, 0.15))),
       flat: o.flat !== false,
       age: 0,
-    });
+      noise: Math.max(0, finite(o.noise, 0)),
+      rise: finite(o.rise, 1),
+      height: Math.max(0.1, finite(o.height, 1.5)),
+      seed: (this.seedCounter++ * 7.31) % 97,
+      remove: () => {
+        const i = this.live.indexOf(item);
+        if (i >= 0) this.live.splice(i, 1);
+      },
+    };
+    this.live.push(item);
+    return item;
   }
 
   update(dt: number): void {
@@ -104,11 +137,12 @@ export class DistortSystem {
       out[o + 4] = d.ring > 0 ? Math.max(0.02, Math.min(1, d.ring / d.radius)) : 0;
       out[o + 5] = d.strength;
       out[o + 6] = Math.min(1, d.age / d.life);
-      out[o + 7] = d.from;
-      out[o + 8] = d.flat ? 1 : 0;
-      out[o + 9] = 0;
-      out[o + 10] = 0;
-      out[o + 11] = 0;
+      const heat = d.noise > 0;
+      out[o + 7] = heat ? d.height : d.from;
+      out[o + 8] = d.flat && !heat ? 1 : 0;
+      out[o + 9] = d.noise;
+      out[o + 10] = heat ? (d.age * d.rise) / d.radius : 0;
+      out[o + 11] = heat ? d.seed : 0;
       n++;
     }
     return { data: out, count: n };

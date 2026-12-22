@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BeamSystem } from './beams';
+import { BeamSystem, boltPath } from './beams';
 import { TrailSystem } from './fx';
 import { RIBBON_STYLE, RIBBON_VERTEX_FLOATS } from './shaders';
 
@@ -146,5 +146,51 @@ describe('BeamSystem', () => {
     expect(out.beams).toBe(100);
     expect(out.vertexCount).toBe(600);
     expect(out.data.length).toBeGreaterThanOrEqual(600 * F);
+  });
+});
+
+describe('折线和闪电', () => {
+  const cam = [0, 10, 0];
+  it('折线：每段一个四边形，转角处两段接着，u 从 0 连到 1', () => {
+    const s = new BeamSystem();
+    const b = s.add({ color: [1, 1, 1], width: 0.2 });
+    b.path([0, 0, 0, 1, 0, 0, 1, 0, 1, 2, 0, 1]);
+    const { data, vertexCount, beams } = s.build(cam);
+    expect(beams).toBe(1);
+    expect(vertexCount).toBe(18);
+    const v = (i: number): number[] => [...data.subarray(i * RIBBON_VERTEX_FLOATS, i * RIBBON_VERTEX_FLOATS + 5)];
+    // 第一段的终点两个顶点 = 第二段的起点两个顶点
+    expect(v(2)).toEqual(v(6));
+    expect(v(5)).toEqual(v(7));
+    expect(v(0)[3]).toBe(0);
+    expect(v(17)[3]).toBeCloseTo(1);
+    b.set(0, 0, 0, 1, 0, 0);
+    expect(s.build(cam).vertexCount).toBe(6);
+  });
+  it('闪电：两头钉在端点上，同一个种子形状一样，歪得不过分', () => {
+    const p = boltPath([0, 0, 0], [10, 0, 0], 16, 0.1, 5);
+    expect([...p.subarray(0, 3)]).toEqual([0, 0, 0]);
+    expect(p[48]).toBeCloseTo(10);
+    expect(p[49]).toBeCloseTo(0);
+    expect(boltPath([0, 0, 0], [10, 0, 0], 16, 0.1, 5)).toEqual(p);
+    expect(boltPath([0, 0, 0], [10, 0, 0], 16, 0.1, 6)).not.toEqual(p);
+    for (let i = 0; i <= 16; i++) expect(Math.hypot(p[i * 3 + 1]!, p[i * 3 + 2]!)).toBeLessThan(2.6);
+    expect(Math.max(...p.filter((_, i) => i % 3 === 1).map(Math.abs))).toBeGreaterThan(0.1);
+  });
+  it('一次性的到点没；常驻的按 rate 重抖，set 挪端点', () => {
+    const s = new BeamSystem();
+    s.bolt([0, 0, 0], [4, 0, 0], { color: [1, 1, 1], width: 0.1, life: 0.2 });
+    const b = s.bolt([0, 0, 0], [4, 0, 0], { color: [1, 1, 1], width: 0.1, rate: 10, segments: 8, branches: 3 });
+    expect(b.forks).toHaveLength(3);
+    const first = [...b.points!];
+    s.update(0.05);
+    expect([...b.points!]).toEqual(first);
+    s.update(0.06);
+    expect([...b.points!]).not.toEqual(first);
+    s.update(0.2);
+    expect(s.count).toBe(1);
+    b.set(0, 1, 0, 0, 5, 0);
+    expect(b.points![b.points!.length - 2]).toBeCloseTo(5);
+    expect(s.build(cam).data.every(Number.isFinite)).toBe(true);
   });
 });

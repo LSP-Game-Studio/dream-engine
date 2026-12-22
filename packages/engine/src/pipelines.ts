@@ -3,7 +3,9 @@
 import type { GpuContext } from './gpu';
 import { VERTEX_LAYOUT_SKINNED, VERTEX_LAYOUT_STATIC } from './resources';
 import { DISTORT_INSTANCE_FLOATS } from './distort';
-import { DEPTH_FORMAT, DISTORT_FORMAT, SHADOW_FORMAT } from './settings';
+import { FX_MESH_VERTEX_FLOATS } from './fxmesh';
+import { DECAL_INSTANCE_FLOATS, DECAL_LIGHT_SHADER, DECAL_SHADER, FX_MESH_INSTANCE_FLOATS, FX_MESH_SHADER, MARK_LATE_SHADER } from './fxshaders';
+import { DECAL_LAYER_FORMAT, DEPTH_FORMAT, DISTORT_FORMAT, LOCAL_FORMAT, SHADOW_FORMAT } from './settings';
 import type { TargetFormats } from './settings';
 import {
   BAR_INSTANCE_FLOATS,
@@ -52,10 +54,14 @@ export interface Layouts {
   frameMain: GPUBindGroupLayout;
   frameShadow: GPUBindGroupLayout;
   material: GPUBindGroupLayout;
+  /** splat 材质（多层地形）的第 1 组 */
+  splat: GPUBindGroupLayout;
   instance: GPUBindGroupLayout;
   skin: GPUBindGroupLayout;
   post: GPUBindGroupLayout;
   fx: GPUBindGroupLayout;
+  /** 贴花第二遍的第 2 组：叠好的三张料 */
+  decalLayers: GPUBindGroupLayout;
   fxTex: GPUBindGroupLayout;
   /** 图片精灵的第 2 组：图集贴图 + 采样器 */
   spriteTex: GPUBindGroupLayout;
@@ -82,6 +88,13 @@ export class Pipelines {
   spritePipeline: GPURenderPipeline | null = null;
   distortPipeline: GPURenderPipeline | null = null;
   markPipeline: GPURenderPipeline | null = null;
+  /** 标记的后画版（有投影贴花的帧用）和投影贴花 */
+  markLatePipeline: GPURenderPipeline | null = null;
+  decalPipeline: GPURenderPipeline | null = null;
+  /** 贴花的第二遍：叠好的料算一次光照 */
+  decalLightPipeline: GPURenderPipeline | null = null;
+  /** 特效网格（fxmesh.ts） */
+  fxMeshPipeline: GPURenderPipeline | null = null;
   textPipeline: GPURenderPipeline | null = null;
   barPipeline: GPURenderPipeline | null = null;
   labelPipeline: GPURenderPipeline | null = null;
@@ -90,6 +103,8 @@ export class Pipelines {
   bloomPrefilterPipeline: GPURenderPipeline | null = null;
   bloomDownPipeline: GPURenderPipeline | null = null;
   bloomUpPipeline: GPURenderPipeline | null = null;
+  /** 局部曝光的三遍小图：缩小取对数、横着糊、竖着糊 */
+  readonly localPipelines: (GPURenderPipeline | null)[] = [null, null, null];
 
   private readonly device: GPUDevice;
 
@@ -119,6 +134,10 @@ export class Pipelines {
           // 点光：这一帧生效的灯、分格（每格的条目 + 下标表）。片元阶段加上实例数据一共三块存储缓冲，在规范的保底值（8）以内
           { binding: 5, visibility: F, buffer: { type: 'read-only-storage' } },
           { binding: 6, visibility: F, buffer: { type: 'read-only-storage' } },
+          // 天光（skylight.ts）。没开时绑一张 1×1×1 的
+          { binding: 7, visibility: F, texture: { sampleType: 'float', viewDimension: '3d' } },
+          // 点光投影（pointshadow.ts）。没开时绑一张 1×1 的
+          { binding: 8, visibility: F, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
         ],
       }),
       frameShadow: device.createBindGroupLayout({
@@ -134,6 +153,20 @@ export class Pipelines {
           // PBR：法线贴图、遮蔽 / 粗糙度 / 金属度贴图（没给时绑平的法线和一张白的）
           { binding: 3, visibility: F, texture: { sampleType: 'float' } },
           { binding: 4, visibility: F, texture: { sampleType: 'float' } },
+        ],
+      }),
+      splat: device.createBindGroupLayout({
+        label: 'splat',
+        entries: [
+          { binding: 0, visibility: VF, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+          { binding: 2, visibility: F, sampler: { type: 'filtering' } },
+          { binding: 3, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+          { binding: 4, visibility: F, texture: { sampleType: 'float' } },
+          { binding: 5, visibility: F, texture: { sampleType: 'float' } },
+          { binding: 6, visibility: F, texture: { sampleType: 'float' } },
+          { binding: 7, visibility: F, buffer: { type: 'uniform' } },
+          { binding: 8, visibility: F, sampler: { type: 'filtering' } },
         ],
       }),
       instance: device.createBindGroupLayout({
@@ -160,9 +193,17 @@ export class Pipelines {
         label: 'fx',
         entries: [{ binding: 0, visibility: F, texture: { sampleType: 'float' } }],
       }),
+      decalLayers: device.createBindGroupLayout({
+        label: 'decal-layers',
+        entries: [0, 1, 2].map((binding) => ({ binding, visibility: F, texture: { sampleType: 'unfilterable-float' as const } })),
+      }),
       distort: device.createBindGroupLayout({
         label: 'distort',
-        entries: [{ binding: 0, visibility: F, texture: { sampleType: 'float' } }],
+        // 最终遍读的两张小图：屏幕扭曲的偏移、局部曝光的均值
+        entries: [
+          { binding: 0, visibility: F, texture: { sampleType: 'float' } },
+          { binding: 1, visibility: F, texture: { sampleType: 'float' } },
+        ],
       }),
       overlay: device.createBindGroupLayout({
         label: 'overlay',
@@ -237,12 +278,12 @@ export class Pipelines {
     return m;
   }
 
-  private pipelineLayout(pass: MeshPass, skinned: boolean): GPUPipelineLayout {
-    const key = `${pass === 'shadow' ? 'shadow' : 'main'}:${skinned ? 1 : 0}`;
+  private pipelineLayout(pass: MeshPass, skinned: boolean, splat = false): GPUPipelineLayout {
+    const key = `${pass === 'shadow' ? 'shadow' : 'main'}:${skinned ? 1 : 0}${splat ? ':splat' : ''}`;
     let l = this.pipelineLayouts.get(key);
     if (l) return l;
     const L = this.layouts;
-    const groups = [pass === 'shadow' ? L.frameShadow : L.frameMain, L.material, L.instance];
+    const groups = [pass === 'shadow' ? L.frameShadow : L.frameMain, splat ? L.splat : L.material, L.instance];
     if (skinned) groups.push(L.skin);
     l = this.device.createPipelineLayout({ label: key, bindGroupLayouts: groups });
     this.pipelineLayouts.set(key, l);
@@ -271,7 +312,7 @@ export class Pipelines {
 
     const module = this.shaderModule(variant, meshShader({ pass, kind, skinned, mask, soft: decal, coverage: decal || F.samples > 1 ? 'a2c' : 'discard' }));
     const buffers = skinned ? VERTEX_LAYOUT_SKINNED : VERTEX_LAYOUT_STATIC;
-    const layout = this.pipelineLayout(pass, skinned);
+    const layout = this.pipelineLayout(pass, skinned, kind === 'splat');
     let desc: GPURenderPipelineDescriptor;
     if (pass === 'shadow') {
       desc = {
@@ -465,6 +506,7 @@ export class Pipelines {
                 { shaderLocation: 3, offset: 48, format: 'float32x4' },
                 { shaderLocation: 4, offset: 64, format: 'float32x4' },
                 { shaderLocation: 5, offset: 80, format: 'float32x4' },
+                { shaderLocation: 6, offset: 96, format: 'float32x4' },
               ],
             },
           ],
@@ -556,6 +598,78 @@ export class Pipelines {
       },
       (p) => (this.markPipeline = p),
     );
+    this.meshFxPipelines = () => {
+      const module = this.shaderModule('fx-mesh', FX_MESH_SHADER);
+      this.buildPipeline(
+        'fx-mesh',
+        {
+          label: 'fx-mesh',
+          layout: fxLayout,
+          vertex: {
+            module,
+            entryPoint: 'vs',
+            buffers: [
+              {
+                arrayStride: FX_MESH_VERTEX_FLOATS * 4,
+                attributes: [
+                  { shaderLocation: 0, offset: 0, format: 'float32x3' },
+                  { shaderLocation: 1, offset: 12, format: 'float32x3' },
+                  { shaderLocation: 2, offset: 24, format: 'float32x2' },
+                ],
+              },
+              {
+                arrayStride: FX_MESH_INSTANCE_FLOATS * 4,
+                stepMode: 'instance',
+                attributes: Array.from({ length: FX_MESH_INSTANCE_FLOATS / 4 }, (_, i) => ({ shaderLocation: i + 3, offset: i * 16, format: 'float32x4' as const })),
+              },
+            ],
+          },
+          fragment: { module, entryPoint: 'fs', targets: [{ format: F.composite, blend }] },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+        },
+        (p) => (this.fxMeshPipeline = p),
+      );
+    };
+    this.fxPipelines = () => {
+      // 投影贴花和标记的后画版：头一次有贴花时才编（不用的游戏一条都不多）
+      const decal = this.shaderModule('decal', DECAL_SHADER);
+      this.buildPipeline(
+        'decal',
+        {
+          label: 'decal',
+          layout: fxLayout,
+          vertex: { module: decal, entryPoint: 'vs', buffers: [quadInstances(DECAL_INSTANCE_FLOATS)] },
+          fragment: { module: decal, entryPoint: 'fs', targets: [0, 1, 2].map(() => ({ format: DECAL_LAYER_FORMAT, blend })) },
+          // 只画盒子的背面：镜头在盒子里也看得见，每个像素只算一次
+          primitive: { topology: 'triangle-list', cullMode: 'front', frontFace: 'ccw' },
+        },
+        (p) => (this.decalPipeline = p),
+      );
+      const lit = this.shaderModule('decal-light', DECAL_LIGHT_SHADER);
+      this.buildPipeline(
+        'decal-light',
+        {
+          label: 'decal-light',
+          layout: this.device.createPipelineLayout({ label: 'decal-light', bindGroupLayouts: [L.frameMain, L.fx, L.decalLayers] }),
+          vertex: { module: lit, entryPoint: 'vs' },
+          fragment: { module: lit, entryPoint: 'fs', targets: [{ format: F.color, blend }] },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+        },
+        (p) => (this.decalLightPipeline = p),
+      );
+      const late = this.shaderModule('mark-late', MARK_LATE_SHADER);
+      this.buildPipeline(
+        'mark-late',
+        {
+          label: 'mark-late',
+          layout: this.device.createPipelineLayout({ label: 'mark-late', bindGroupLayouts: [L.frameMain, L.terrain, L.fxTex, L.fx] }),
+          vertex: { module: late, entryPoint: 'vs', buffers: [quadInstances(MARK_INSTANCE_FLOATS)] },
+          fragment: { module: late, entryPoint: 'fs', targets: [{ format: F.color, blend }] },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+        },
+        (p) => (this.markLatePipeline = p),
+      );
+    };
     const overlayLayout = this.device.createPipelineLayout({ label: 'overlay', bindGroupLayouts: [L.frameMain, L.overlay] });
     const text = this.shaderModule('float-text', TEXT_SHADER);
     this.buildPipeline(
@@ -619,13 +733,13 @@ export class Pipelines {
     );
     const bloomLayout =this.device.createPipelineLayout({ label: 'bloom', bindGroupLayouts: [L.bloom] });
     const bloom = this.shaderModule('bloom', BLOOM_SHADER);
-    const bloomPipeline = (key: string, entryPoint: string, additive: boolean, done: (p: GPURenderPipeline) => void): void => {
+    const bloomPipeline = (key: string, entryPoint: string, additive: boolean, done: (p: GPURenderPipeline) => void, format: GPUTextureFormat = F.composite): void => {
       const target: GPUColorTargetState = additive
         ? {
             format: F.composite,
             blend: { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'one', dstFactor: 'one' } },
           }
-        : { format: F.composite };
+        : { format };
       this.buildPipeline(
         key,
         {
@@ -640,7 +754,21 @@ export class Pipelines {
     bloomPipeline('bloom-prefilter', 'fsPrefilter', false, (p) => (this.bloomPrefilterPipeline = p));
     bloomPipeline('bloom-down', 'fsDown', false, (p) => (this.bloomDownPipeline = p));
     bloomPipeline('bloom-up', 'fsUp', true, (p) => (this.bloomUpPipeline = p));
+    for (const [i, entry] of ['fsLocal', 'fsLocalH', 'fsLocalV'].entries()) bloomPipeline(`local-${i}`, entry, false, (p) => (this.localPipelines[i] = p), LOCAL_FORMAT);
     await this.ready();
+  }
+
+  private meshFxPipelines: (() => void) | null = null;
+  /** 特效网格的管线：头一次有特效网格时才编 */
+  needFxMesh(): void {
+    this.meshFxPipelines?.();
+    this.meshFxPipelines = null;
+  }
+  private fxPipelines: (() => void) | null = null;
+  /** 投影贴花要用的管线：没建过就开始建（异步，编好之前不画） */
+  needDecals(): void {
+    this.fxPipelines?.();
+    this.fxPipelines = null;
   }
 
   /** 等所有在编译的管线就绪（Renderer.ready 调它） */

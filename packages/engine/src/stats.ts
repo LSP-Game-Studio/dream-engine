@@ -49,6 +49,10 @@ export interface RenderStats {
   ribbonVertices: number;
   /** 在场的贴花数（算在 marks 里） */
   decals: number;
+  /** 这一帧画出来的投影贴花数（decals.ts，按镜头剔除之后） */
+  projected: number;
+  /** 这一帧画出来的特效网格数（fxmesh.ts） */
+  fxMeshes: number;
   /**
    * 粒子过度绘制的估计：所有粒子的面积之和 ÷ 屏幕面积（按相机到注视点的距离把米换成像素；1 = 铺满一屏）。
    * 预算见 M5 特效优化 §2.4（≤ 1.5），客户端的预算调度读它
@@ -106,6 +110,8 @@ export function createRenderStats(): RenderStats {
     distorts: 0,
     ribbonVertices: 0,
     decals: 0,
+    projected: 0,
+    fxMeshes: 0,
     particleOverdraw: 0,
     waterTriangles: 0,
     newPipelines: 0,

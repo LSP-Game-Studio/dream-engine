@@ -1,11 +1,11 @@
-// 点光：火盆、灯笼、命中闪光、技能特效。不投影，只在卡通明暗 / PBR 里给朝着它的面加一层光。
+// 点光：火盆、灯笼、命中闪光、技能特效。在卡通明暗 / PBR 里给朝着它的面加一层光；shadows.count > 0 时最显眼的几盏投影（pointshadow.ts）。
 // 这里不碰 GPU：渲染器每帧调 pack 把生效的灯写进一块数组（传到存储缓冲），调 packLightGrid 把它们分格。时间走特效时钟。
 //
 // 衰减模型：窗函数 (1 − (d / 半径)²)²——到半径处正好为 0、中心不发散（没有平方反比那种"贴近就爆白"）。
 // 上限 MAX_POINT_LIGHTS 盏同时生效（一场灯会的量）；常驻的和一次性的闪光共用这个上限，超了丢掉离注视点最远的。
 // 每个像素花的工夫只跟照得到它那一格的灯数有关（分格），不跟场上的总数有关。
 import type { Vec3 } from '@dream/format';
-import { LIGHT_CELL_COUNT_BITS, LIGHT_GRID, LIGHT_GRID_U32, MAX_POINT_LIGHTS, POINT_LIGHT_FLOATS } from './shaders';
+import { LIGHT_CELL_COUNT_BITS, LIGHT_GRID, LIGHT_GRID_U32, MAX_POINT_LIGHTS, POINT_LIGHT_FLOATS, POINT_SHADOW_MAX } from './shaders';
 
 export interface PointLightOptions {
   position: Vec3;
@@ -14,6 +14,24 @@ export interface PointLightOptions {
   intensity: number;
   /** 照到多远（米），到这个距离衰减到 0 */
   radius: number;
+  /** 参不参加投影的挑选（lights.shadows.count > 0 时）。缺省 true；补光、贴身的气焰给 false */
+  shadow?: boolean;
+  /** 离灯多近的东西不挡光（米）：灯放在碗里、笼子里时给到比它们大。缺省 0.3 */
+  shadowNear?: number;
+  /** 补光：只照亮，不在湿地、金属上打出高光（跟着主角走的灯用，不然地上总有一块跟着走的亮斑）；不投影。缺省 false。只对 pbr 材质有区别 */
+  fill?: boolean;
+}
+
+/** 点光投影的设置（renderer.lights.shadows） */
+export interface PointShadowSettings {
+  /** 几盏投影：0（缺省）关，最多 4。每盏每帧多画六面深度图；自动挑离注视点近、又亮的，换灯时淡入淡出 */
+  count: number;
+  /** 每一面的边长（像素）。缺省 512 */
+  resolution: number;
+  /** 软边：影子边缘的半径占到灯距离的几成。缺省 0.03 */
+  softness: number;
+  /** 每个像素每盏取几次。缺省 8 */
+  taps: number;
 }
 
 export class PointLight {
@@ -25,6 +43,15 @@ export class PointLight {
   /** 亮度倍数；0 = 不亮（不占名额） */
   intensity: number;
   radius: number;
+  /** 参不参加投影的挑选 */
+  shadow: boolean;
+  shadowNear: number;
+  /** 补光：不打高光、不投影 */
+  readonly fill: boolean;
+  /** @internal 正在用第几个投影名额（−1 = 没有） */
+  slot = -1;
+  /** @internal 加进来的时刻：刚亮起来的灯影子直接就有，不淡入 */
+  born = 0;
   /** @internal 一次性闪光的寿命（秒）；0 = 常驻 */
   life = 0;
   /** @internal */
@@ -43,6 +70,10 @@ export class PointLight {
     this.color = [o.color[0], o.color[1], o.color[2]];
     this.intensity = o.intensity;
     this.radius = o.radius;
+    this.fill = o.fill ?? false;
+    this.shadow = !this.fill && (o.shadow ?? true);
+    this.shadowNear = o.shadowNear ?? 0.3;
+    this.born = system.time;
   }
 
   setPosition(x: number, y: number, z: number): void {
@@ -65,6 +96,13 @@ export class PointLightSystem {
   strength = 1;
   /** 分格：每个像素只算照得到它那一格的灯（见 packLightGrid）。false = 每个像素算全部的灯，画面一样、只是慢——量开销、对照用 */
   grid = true;
+  /** 点光投影。count 缺省 0 = 关，不花任何东西 */
+  readonly shadows: PointShadowSettings = { count: 0, resolution: 512, softness: 0.03, taps: 8 };
+  /** @internal 投影名额：第 i 个给了哪盏灯、影子有多浓 */
+  readonly slots: { light: PointLight | null; weight: number }[] = Array.from({ length: POINT_SHADOW_MAX }, () => ({ light: null, weight: 0 }));
+  /** @internal 特效时钟走到哪 */
+  time = 0;
+  private slotTime = -1;
   /** @internal */
   dirty = false;
   private readonly lights: PointLight[] = [];
@@ -93,12 +131,14 @@ export class PointLightSystem {
   }
 
   clear(): void {
+    for (const l of this.lights) l.removed = true;
     this.lights.length = 0;
     this.dirty = false;
   }
 
   /** 推进闪光的衰减。dt 用特效时钟 */
   update(dt: number): void {
+    this.time += dt;
     for (const l of this.lights) {
       if (l.life <= 0) continue;
       l.age += dt;
@@ -111,7 +151,70 @@ export class PointLightSystem {
   }
 
   /**
-   * 选出这一帧生效的灯，写进 out[offset…]（每盏 POINT_LIGHT_FLOATS 个数：位置 xyz、半径、颜色 × 亮度、未用）。返回写了几盏。
+   * @internal 挑这一帧投影的灯（render 每帧叫一次，在 pack 之前）。返回用了几个名额（0…shadows.count；中间可能有空的）。
+   * 得分 = 亮度 ×（离注视点越远越低）；已经占着名额的加三成，免得两盏差不多的灯来回换。被换下的先淡出，再把名额给新的；
+   * 刚亮起来的灯（闪光）和头一帧不淡入。visible 判一盏灯照得到的球在不在镜头里
+   */
+  selectShadows(focus: ArrayLike<number>, visible: (x: number, y: number, z: number, r: number) => boolean): number {
+    const count = Math.min(POINT_SHADOW_MAX, Math.max(0, Math.floor(this.shadows.count) || 0));
+    const slots = this.slots;
+    const first = this.slotTime < 0;
+    const fade = first ? 1 : Math.max(0, this.time - this.slotTime) / 0.2;
+    if (count === 0) {
+      for (const s of slots) {
+        if (s.light) s.light.slot = -1;
+        s.light = null;
+        s.weight = 0;
+      }
+      this.slotTime = -1;
+      return 0;
+    }
+    this.compact();
+    this.slotTime = this.time;
+    const score = (l: PointLight): number => {
+      const level = this.level(l) * this.strength;
+      if (l.removed || !l.shadow || !(level > 0) || !(l.radius > l.shadowNear) || !visible(l.x, l.y, l.z, l.radius)) return 0;
+      const lum = 0.3 * l.color[0] + 0.6 * l.color[1] + 0.1 * l.color[2];
+      const d = Math.hypot(l.x - focus[0]!, l.y - focus[1]!, l.z - focus[2]!);
+      return (lum * level * (l.slot >= 0 ? 1.3 : 1)) / (1 + (d / l.radius) ** 2 * 3);
+    };
+    // 前 count 名（盏数少、名额少：插入排序就够）
+    const best: { l: PointLight; s: number }[] = [];
+    for (const l of this.lights) {
+      const s = score(l);
+      if (s <= 0 || (best.length === count && s <= best[count - 1]!.s)) continue;
+      let i = best.length;
+      while (i > 0 && best[i - 1]!.s < s) i--;
+      best.splice(i, 0, { l, s });
+      if (best.length > count) best.pop();
+    }
+    const wanted = new Set(best.map((b) => b.l));
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i]!;
+      if (s.light === null) continue;
+      const keep = wanted.has(s.light) && i < count;
+      s.weight = Math.min(1, Math.max(0, s.weight + (keep ? fade : -fade)));
+      if (s.light.removed || i >= count || (!keep && s.weight <= 0)) {
+        s.light.slot = -1;
+        s.light = null;
+        s.weight = 0;
+      }
+    }
+    for (const { l } of best) {
+      if (l.slot >= 0) continue;
+      const i = slots.findIndex((s, k) => k < count && s.light === null);
+      if (i < 0) break;
+      slots[i]!.light = l;
+      slots[i]!.weight = first || this.time - l.born < 0.1 ? 1 : Math.min(1, fade);
+      l.slot = i;
+    }
+    let used = 0;
+    for (let i = 0; i < count; i++) if (slots[i]!.light !== null) used = i + 1;
+    return used;
+  }
+
+  /**
+   * 选出这一帧生效的灯，写进 out[offset…]（每盏 POINT_LIGHT_FLOATS 个数：位置 xyz、半径、颜色 × 亮度、第几个投影名额 + 1（0 = 不投影））。返回写了几盏。
    * 没超过上限：全部写进去。超过上限：按"到注视点的距离 − 半径"留下最小的 max 盏（得分一样时先加的优先）。
    * 写出来的次序总是加入的次序——镜头走动时只要选中的还是那些灯，写出来的数就一个不变，调用方据此省掉重传和重新分格。
    */
@@ -169,7 +272,7 @@ export class PointLightSystem {
       out[o + 4] = l.color[0] * k;
       out[o + 5] = l.color[1] * k;
       out[o + 6] = l.color[2] * k;
-      out[o + 7] = 0;
+      out[o + 7] = l.fill ? -1 : l.slot + 1;
       n++;
     }
     return n;

@@ -252,7 +252,8 @@ function catmull(p0: number, p1: number, p2: number, p3: number, t: number): num
   return 0.5 * (2 * p1 + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (3 * p1 - p0 - 3 * p2 + p3) * t3);
 }
 
-export type ParticleShape = 'dot' | 'spark' | 'ink';
+/** dot 圆点；spark 细长的火星；ink 墨团；leaf 叶子（两头尖的一片，边转边翻：配 spin 用） */
+export type ParticleShape = 'dot' | 'spark' | 'ink' | 'leaf';
 /** 贴图粒子的朝向：camera 朝相机（缺省）；ground 躺在地上（尘环、飞溅、涟漪——俯视镜头下朝相机的四边形画不出"地上的一圈"） */
 export type ParticleFace = 'camera' | 'ground';
 
@@ -268,6 +269,10 @@ export interface ParticleSpawn {
   color: Rgba;
   /** 缺省为同色、透明度归零 */
   colorEnd?: Rgba;
+  /** 中间一档的颜色（和不透明度）：给了就按 color → colorMid（在寿命的 midAt 处）→ colorEnd 走 */
+  colorMid?: Rgba;
+  /** 中间一档在寿命的几成处，缺省 0.5 */
+  midAt?: number;
   /** 重力加速度，米/秒²，向下为正 */
   gravity?: number;
   /** 速度阻尼，每秒按 exp(-drag) 衰减 */
@@ -296,7 +301,23 @@ export interface ParticleSpawn {
   erode?: number;
   /** 浓处的颜色（线性 rgb）；缺省同 color */
   core?: Vec3;
+  /** 芯色在寿命的几成处凉成 color（火团烧成烟：给 0.3 左右）；不写 = 一直是芯色 */
+  coreLife?: number;
   face?: ParticleFace;
+  // —— 受光（缺省 0 = 不受光，颜色照给的画）——
+  /**
+   * 受光程度 0–1：1 = 颜色当底色（烟灰 0.05–0.3、尘土 0.2–0.4），由主光（带影子）、环境光、点光照亮——
+   * 技能的点光会照亮自己的烟。四边形当成一个鼓起来的球面算明暗。混着写实场景用；半透明（additive 0）才有意义
+   */
+  lit?: number;
+  /** 受光时用贴图的浓淡添多少疙瘩（0 = 一个光滑的球，1 左右 = 烟团自己有起伏）。缺省 0.8；没有贴图的粒子不看它 */
+  bump?: number;
+  /** 受光时芯色自己发光、不吃光（火团：外面是受光的黑烟，里面是亮的火）。缺省 true（给了 core 才有意义） */
+  coreGlow?: boolean;
+  /** 贴近场景表面多少米开始隐去（软粒子）；缺省朝相机的 0.25、贴地的 0.05。大烟团给 0.6–1.5 更柔，贴地的小碎屑给 0.05 */
+  soft?: number;
+  /** 大小的变化先快后慢：1 = 匀速（缺省），2–4 = 炸开就慢下来（烟、尘） */
+  ease?: number;
   /**
    * 优先级 0–3（0 最要紧，缺省 2）。池满了：新来的可以顶掉一个优先级更低（数更大）的老粒子；找不到就不喷。
    * 首领的招、主角带冷却的招给 0；持续冒的、DOT 跳的给 3（M5 特效优化 F6）
@@ -327,8 +348,10 @@ export interface BurstOptions extends Omit<ParticleSpawn, 'velocity' | 'life' | 
   outward?: boolean;
 }
 
-const P_STRIDE = 34;
-const SHAPE_INDEX: Record<ParticleShape, number> = { dot: 0, spark: 1, ink: 2 };
+const P_STRIDE = 45;
+/** 按深度排序时分几档 */
+const SORT_BINS = 512;
+const SHAPE_INDEX: Record<ParticleShape, number> = { dot: 0, spark: 1, ink: 2, leaf: 3 };
 
 export class ParticleSystem {
   readonly capacity: number;
@@ -344,11 +367,19 @@ export class ParticleSystem {
   private readonly p: Float32Array;
   private readonly out: Float32Array;
   private rng: number;
+  /**
+   * 由远到近排着画（按镜头深度分 512 档）。缺省 false（按池子里的次序）。受光的半透明烟和火叠在一起时要开，
+   * 不然远处的烟会盖在近处的上面；全是加色的火星时没有差别
+   */
+  sorted = false;
+  private readonly order: Uint32Array;
+  private readonly bins = new Uint32Array(SORT_BINS + 1);
 
   constructor(capacity = 4096, seed = 12345) {
     this.capacity = capacity;
     this.p = new Float32Array(capacity * P_STRIDE);
     this.out = new Float32Array(capacity * PARTICLE_INSTANCE_FLOATS);
+    this.order = new Uint32Array(capacity * 2);
     this.rng = seed >>> 0;
   }
 
@@ -426,6 +457,18 @@ export class ParticleSystem {
     p[o + 31] = core ? core[1] : s.color[1];
     p[o + 32] = core ? core[2] : s.color[2];
     p[o + 33] = priority;
+    const mid = s.colorMid;
+    p[o + 34] = mid ? Math.min(0.999, Math.max(0.001, s.midAt ?? 0.5)) : 0;
+    p[o + 35] = mid ? mid[0] : 0;
+    p[o + 36] = mid ? mid[1] : 0;
+    p[o + 37] = mid ? mid[2] : 0;
+    p[o + 38] = mid ? mid[3] : 0;
+    p[o + 39] = s.lit ?? 0;
+    p[o + 40] = s.soft ?? -1;
+    p[o + 41] = core && s.coreGlow !== false ? 1 : 0;
+    p[o + 42] = s.bump ?? 0.8;
+    p[o + 43] = core ? (s.coreLife ?? 0) : 0;
+    p[o + 44] = s.ease ?? 1;
   }
 
   /** 一次喷一把：方向在锥内随机，速度、寿命、尺寸在区间内随机 */
@@ -527,26 +570,65 @@ export class ParticleSystem {
     this.count = 0;
   }
 
-  /** 打包成实例数组。返回的数组在下次 build 前有效 */
-  build(): { data: Float32Array; count: number } {
+  /** 由远到近的次序（计数排序）：eye 相机位置，写进 order 的前 count 个 */
+  private sortByDepth(eye: ArrayLike<number>): void {
+    const { p, order, bins, count, capacity } = this;
+    let near = Infinity;
+    let far = 0;
+    const keys = this.keys ??= new Float32Array(capacity);
+    for (let i = 0; i < count; i++) {
+      const o = i * P_STRIDE;
+      const d = Math.hypot(p[o]! - eye[0]!, p[o + 1]! - eye[1]!, p[o + 2]! - eye[2]!);
+      keys[i] = d;
+      if (d < near) near = d;
+      if (d > far) far = d;
+    }
+    const k = (SORT_BINS - 1) / Math.max(far - near, 1e-4);
+    bins.fill(0);
+    for (let i = 0; i < count; i++) {
+      const b = Math.floor((far - keys[i]!) * k);
+      order[capacity + i] = b;
+      bins[b + 1]!++;
+    }
+    for (let b = 0; b < SORT_BINS; b++) bins[b + 1]! += bins[b]!;
+    for (let i = 0; i < count; i++) order[bins[order[capacity + i]!]!++] = i;
+  }
+  private keys: Float32Array | null = null;
+
+  /** 打包成实例数组。返回的数组在下次 build 前有效。eye = 相机位置，sorted 开着时按它由远到近排 */
+  build(eye?: ArrayLike<number>): { data: Float32Array; count: number } {
     const p = this.p;
     const out = this.out;
     let area = 0;
+    const sorted = this.sorted && eye !== undefined && this.count > 1;
+    if (sorted) this.sortByDepth(eye);
     for (let i = 0; i < this.count; i++) {
-      const o = i * P_STRIDE;
+      const o = (sorted ? this.order[i]! : i) * P_STRIDE;
       const q = i * PARTICLE_INSTANCE_FLOATS;
       const k = p[o + 6]! / p[o + 7]!;
-      const size = lerp(p[o + 8]!, p[o + 9]!, k);
+      const ease = p[o + 44]!;
+      const size = lerp(p[o + 8]!, p[o + 9]!, ease === 1 ? k : 1 - Math.pow(1 - k, ease));
       area += 4 * size * size;
       out[q] = p[o]!;
       out[q + 1] = p[o + 1]!;
       out[q + 2] = p[o + 2]!;
       out[q + 3] = size;
-      out[q + 4] = lerp(p[o + 10]!, p[o + 14]!, k);
-      out[q + 5] = lerp(p[o + 11]!, p[o + 15]!, k);
-      out[q + 6] = lerp(p[o + 12]!, p[o + 16]!, k);
       const fin = p[o + 25]!;
-      out[q + 7] = lerp(p[o + 13]!, p[o + 17]!, k) * (fin > 0 && k < fin ? k / fin : 1);
+      const mid = p[o + 34]!;
+      if (mid > 0) {
+        // 三档颜色：前半段从头色到中间色，后半段到尾色
+        const first = k < mid;
+        const a = first ? o + 10 : o + 35;
+        const b = first ? o + 35 : o + 14;
+        const t = first ? k / mid : (k - mid) / (1 - mid);
+        for (let c = 0; c < 4; c++) out[q + 4 + c] = lerp(p[a + c]!, p[b + c]!, t);
+      } else {
+        out[q + 4] = lerp(p[o + 10]!, p[o + 14]!, k);
+        out[q + 5] = lerp(p[o + 11]!, p[o + 15]!, k);
+        out[q + 6] = lerp(p[o + 12]!, p[o + 16]!, k);
+        out[q + 7] = lerp(p[o + 13]!, p[o + 17]!, k);
+      }
+      if (fin > 0 && k < fin) out[q + 7] = out[q + 7]! * (k / fin);
       out[q + 8] = p[o + 3]!;
       out[q + 9] = p[o + 4]!;
       out[q + 10] = p[o + 5]!;
@@ -559,10 +641,15 @@ export class ParticleSystem {
       out[q + 17] = p[o + 27]!;
       out[q + 18] = p[o + 28]!;
       out[q + 19] = p[o + 29]!;
-      out[q + 20] = p[o + 30]!;
-      out[q + 21] = p[o + 31]!;
-      out[q + 22] = p[o + 32]!;
+      // 芯色凉下来：到寿命的 coreLife 处并进这一刻的底色
+      const cool = p[o + 43]!;
+      const heat = cool > 0 ? Math.max(0, 1 - k / cool) : 1;
+      for (let c = 0; c < 3; c++) out[q + 20 + c] = heat === 1 ? p[o + 30 + c]! : lerp(out[q + 4 + c]!, p[o + 30 + c]!, heat);
       out[q + 23] = 0;
+      out[q + 24] = p[o + 39]!;
+      out[q + 25] = p[o + 40]!;
+      out[q + 26] = p[o + 41]! * heat;
+      out[q + 27] = p[o + 42]!;
     }
     this.area = area;
     return { data: out, count: this.count };

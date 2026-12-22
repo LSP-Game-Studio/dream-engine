@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { TopDownCamera } from './camera';
 import { SHADOW_CASCADES } from './shaders';
-import { MAX_SHADOW_CASCADES, cascadeSplits, fitShadow, fitShadowCascades, type ShadowCascadeInput, type ShadowFit, type ShadowFitInput } from './shadow';
+import { MAX_SHADOW_CASCADES, cascadeSplits, copyFit, fitDrift, fitShadow, fitShadowCascades, type ShadowCascadeInput, type ShadowFit, type ShadowFitInput } from './shadow';
 
 const W = 1600;
 const H = 900;
@@ -284,5 +284,26 @@ describe('fitShadowCascades', () => {
     const n = fitShadowCascades(cascadeInput(cam, 4, 300, 10), fits);
     expect(n).toBeGreaterThanOrEqual(1);
     for (let i = 0; i < n; i++) for (const v of fits[i]!.shadowMat) expect(Number.isFinite(v)).toBe(true);
+  });
+});
+
+describe('隔几帧才重画的阴影图还能不能接着用', () => {
+  const make = (): ShadowFit => ({ viewProj: new Float32Array(16), shadowMat: new Float32Array(16), radius: 0, texel: 0 });
+  const box = (x: number, r = 40): ShadowFit =>
+    fitShadow({ invViewProj: new Float32Array(16), cameraPos: [0, 0, 0], lightDir: light(), resolution: RES, maxDistance: 1, casterHeight: 1, backExtend: 40, bounds: { min: [x - r, 0, -r], max: [x + r, 10, r] } });
+  it('没画过的一定要画；没动的是 0；挪了多少米就报多少（占半边长的比例），横着竖着、朝着光挪都算', () => {
+    const at = box(0);
+    expect(fitDrift(make(), at)).toBe(Infinity);
+    expect(fitDrift(at, box(0))).toBe(0);
+    for (const x of [1, 5, -20]) expect(Math.abs(fitDrift(at, box(x)) * at.radius - Math.abs(x))).toBeLessThan(at.texel * 1.5);
+    expect(fitDrift(at, box(0, 60))).toBeGreaterThan(0.3);
+  });
+  it('抄一份以后两份各是各的', () => {
+    const a = box(3), b = make();
+    copyFit(a, b);
+    expect(fitDrift(b, a)).toBe(0);
+    a.viewProj[12]! += 1;
+    expect(b.viewProj[12]).not.toBe(a.viewProj[12]);
+    expect(b.texel).toBe(a.texel);
   });
 });

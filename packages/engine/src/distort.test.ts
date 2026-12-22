@@ -48,3 +48,20 @@ describe('屏幕扭曲（DistortSystem）', () => {
     expect(d.build().data[0]).toBe(3);
   });
 });
+
+describe('热浪', () => {
+  it('常驻：不衰减、往上飘，用返回的对象挪和拿掉；满了先挤一次性的', () => {
+    const d = new DistortSystem();
+    const h = d.add({ x: 0, y: 1, z: 0, radius: 2, noise: 5, rise: 1, height: 2, life: Infinity })!;
+    d.update(4);
+    h.x = 3;
+    const o = d.build().data;
+    expect([o[0], o[4], o[6], o[7], o[8], o[9], o[10]]).toEqual([3, 0, 0, 2, 0, 5, 2]);
+    for (let i = 0; i < DISTORT_MAX + 3; i++) d.add({ x: i, y: 0, z: 0, radius: 1, life: 1 });
+    expect(d.count).toBe(DISTORT_MAX);
+    d.update(2);
+    expect(d.count).toBe(1);
+    h.remove();
+    expect(d.active).toBe(false);
+  });
+});

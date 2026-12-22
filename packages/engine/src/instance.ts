@@ -1,6 +1,7 @@
 // 实例：场景里一个可见的物体。数据在渲染器的实例缓冲（CPU 副本）里，这里的 setter 直接写那份副本，渲染时统一上传。
 import type { Vec3 } from '@dream/format';
-import type { Batch } from './batches';
+import type { Kind } from './batches';
+import { packFxColor, unpackFxColor } from './flat';
 import type { Material, Mesh } from './mesh';
 import type { Renderer } from './renderer';
 import { INSTANCE_FLOATS } from './shaders';
@@ -42,6 +43,11 @@ export interface InstanceOptions {
    * （角色、手里的兵器、不描线的草叶）。不算遮挡物的实例排在遮挡物和剪影之后画，画面上没有差别。
    */
   occluder?: boolean;
+  /**
+   * 投影贴花（renderer.decals：血、焦痕）印不印在它上面。缺省：静态实例印，蒙皮实例不印。
+   * 会动的静态实例（角色手里的兵器、滚动的东西）给 false——贴花是钉在世界里的，东西一动印子就滑过去了
+   */
+  decals?: boolean;
 }
 
 export interface SkinnedInstanceOptions extends InstanceOptions {
@@ -60,11 +66,15 @@ export interface GhostPalette {
 
 /** 一个可见物体。所有 setter 直接写进实例缓冲的 CPU 副本，渲染时统一上传 */
 export class Instance {
-  /** 设为 false 则完全不画也不投影 */
-  visible = true;
-  castShadow: boolean;
-  /** @internal */
-  readonly batches: Batch[] = [];
+  /** @internal 在名册里排第几（instance-list.ts）；−1 = 不在场上 */
+  at = -1;
+  private seen = true;
+  private casts: boolean;
+  private inViews = 0xff;
+  /** @internal 哪种摆法（网格、材质、描边都一样的是一种）：上场之前定好 */
+  kind!: Kind;
+  /** 不淡出、也没溶解掉（数据里的 fade、dissolve 在这儿留个底） */
+  private solid = true;
   /** @internal */
   removed = false;
   /** @internal 会动的（蒙皮的人和牲口）：不进天空遮挡图，不然人站过的地方留一块没落雪的印子 */
@@ -91,8 +101,44 @@ export class Instance {
     o: InstanceOptions,
     skinned: boolean,
   ) {
-    this.castShadow = o.castShadow ?? true;
+    this.casts = o.castShadow ?? true;
     this.boundsScale = o.boundsScale ?? (skinned ? 1.6 : 1);
+  }
+
+  /** @internal 普通摆件（instance-list.ts 的 PLAIN） */
+  get plain(): boolean {
+    return this.solid && !this.late && !this.mover && !this.silhouette && this.ghost === null;
+  }
+
+  /** 设为 false 则完全不画也不投影 */
+  get visible(): boolean {
+    return this.seen;
+  }
+  set visible(v: boolean) {
+    if (v === this.seen) return;
+    this.seen = v;
+    this.renderer.instances.mark(this);
+  }
+  get castShadow(): boolean {
+    return this.casts;
+  }
+  set castShadow(v: boolean) {
+    if (v === this.casts) return;
+    this.casts = v;
+    this.renderer.instances.mark(this);
+  }
+
+  /**
+   * 进哪几遍，按位：第 0 位 = 主画面，第 c + 1 位 = 第 c 张阴影级联（0 = 最近的；点光的影子也看这一位）。缺省 0xff = 都进。
+   * 同一样东西有精细和粗略两个模型时用：精细的进画面和近处的阴影，粗略的只进最远那张阴影
+   */
+  get views(): number {
+    return this.inViews;
+  }
+  set views(v: number) {
+    if (v === this.inViews) return;
+    this.inViews = v;
+    this.renderer.instances.mark(this);
   }
 
   /** 世界矩阵，列主序 16 个数 */
@@ -117,6 +163,7 @@ export class Instance {
     s[q + 1] = m1 * cx + m5 * cy + m9 * cz + d[o + 13]!;
     s[q + 2] = m2 * cx + m6 * cy + m10 * cz + d[o + 14]!;
     s[q + 3] = radius * scale * this.boundsScale;
+    r.instances.moved(this.at);
     r.markInstanceDirty(this.slot);
   }
 
@@ -146,6 +193,34 @@ export class Instance {
   set dissolve(v: number) {
     this.renderer.instanceData[this.slot * INSTANCE_FLOATS + 25] = v;
     this.renderer.markInstanceDirty(this.slot);
+    this.settle();
+  }
+
+  /**
+   * 这个实例自己的溶解边缘色（线性 rgb，量程 0–8，量化到 5 位）：烧掉的是橙的、冻碎的是青的。null（缺省）= 用 toon.dissolveColor。
+   * 只改颜色，边的宽度还是 toon.dissolveEdge
+   */
+  get dissolveColor(): Vec3 | null {
+    return unpackFxColor(this.fxBits & 0xffff);
+  }
+  set dissolveColor(c: Vec3 | null) {
+    this.fxBits = (this.fxBits & 0xffff0000) | packFxColor(c);
+  }
+
+  /** 这个实例自己的受击闪色，盖过 toon.flashColor / hurtColor（flash 正负都用它）。null（缺省）= 用全局的 */
+  get flashColor(): Vec3 | null {
+    return unpackFxColor(this.fxBits >>> 16);
+  }
+  set flashColor(c: Vec3 | null) {
+    this.fxBits = (this.fxBits & 0xffff) | (packFxColor(c) << 16);
+  }
+
+  private get fxBits(): number {
+    return this.renderer.instanceU32[this.slot * INSTANCE_FLOATS + 31]!;
+  }
+  private set fxBits(v: number) {
+    this.renderer.instanceU32[this.slot * INSTANCE_FLOATS + 31] = v >>> 0;
+    this.renderer.markInstanceDirty(this.slot);
   }
 
   /** 遮挡淡出 0..1（1 = 不透明，0 = 看不见）。抖点式透明，仍然投影 */
@@ -155,6 +230,16 @@ export class Instance {
   set fade(v: number) {
     this.renderer.instanceData[this.slot * INSTANCE_FLOATS + 26] = v;
     this.renderer.markInstanceDirty(this.slot);
+    this.settle();
+  }
+
+  /** fade、dissolve 变过：跨过"整个实着"那条线时告诉名册 */
+  private settle(): void {
+    const d = this.renderer.instanceData, o = this.slot * INSTANCE_FLOATS;
+    const solid = d[o + 25]! < 1 && d[o + 26]! >= 1;
+    if (solid === this.solid) return;
+    this.solid = solid;
+    this.renderer.instances.mark(this);
   }
 
   /** 从场景里删掉。之后这个对象不能再用 */

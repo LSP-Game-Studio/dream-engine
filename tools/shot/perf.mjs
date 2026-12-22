@@ -172,14 +172,14 @@ try {
     // 不看文件：别处的改动不该让页面在采的中途重载
     server = await createServer({ root: join(root, 'apps', args.app), logLevel: 'error', server: { port: 0, host: '127.0.0.1', hmr: false, watch: null }, ...configLoaderOf(join(root, 'apps', args.app)) });
     await server.listen();
-    url = `${target.origin(server.httpServer.address().port)}${args.path}`;
+    url = `${await target.origin(server.httpServer.address().port)}${args.path}`;
   }
   else if (device) {
     // 地址指着电脑上的服务（游戏自己起的开发服务器）：把那个口接到手机上，并改成 localhost（安全上下文，WebGPU 才给用）
     const u = new URL(url);
     if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
       u.hostname = 'localhost';
-      url = `${target.origin(Number(u.port || 80))}${u.pathname}${u.search}`;
+      url = `${await target.origin(Number(u.port || 80))}${u.pathname}${u.search}`;
     }
   }
   result.url = url;

@@ -216,8 +216,11 @@ export class StrokeSystem {
           const a = s.a0 + s.sweep * u;
           const cs = Math.cos(a);
           const sn = Math.sin(a);
-          const ix = s.x + cs * inner, iz = s.z + sn * inner;
-          const ox = s.x + cs * outer, oz = s.z + sn * outer;
+          // 还在写的那一头收成尖，不露出一刀切的边
+          const head = reveal < 1 ? Math.sqrt(Math.min(1, (reveal - u) / (0.35 * reveal))) : 1;
+          const ri = radius + (inner - radius) * head, ro = radius + (outer - radius) * head;
+          const ix = s.x + cs * ri, iz = s.z + sn * ri;
+          const ox = s.x + cs * ro, oz = s.z + sn * ro;
           if (i > 0) {
             // 贴图带：u 沿笔势（平铺、流动写进 u）；解析：u 0 = 写到的头，往起笔处是尾巴
             const u0 = textured ? pu * s.tile - scroll : fallbackU(pu, reveal, t);

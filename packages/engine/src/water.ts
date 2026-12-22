@@ -78,6 +78,8 @@ export interface WaterLook {
   rippleStrength: number;
   /** 写实的倒影（缺省 0）：1 = 水面按菲涅耳映出环境贴图里的天（r.setEnvironment 给的，带云），近看透出水色、远看是天；0 = 掠射角往 sky 那个固定的颜色走（卡通的画面） */
   reflect: number;
+  /** 点光（灯笼、火把）落在水面上的倒影和照进浑水里的亮，0 = 不算（缺省），1 = 照实 */
+  lamps: number;
   /** 水边的渐隐（米，按场里的到岸距离，缺省 0）：水从岸线起在这么宽的一段里从全透明长到该有的不透明度——静水没有一条硬的水线；0 = 照旧切一刀 */
   edgeFade: number;
 }
@@ -121,6 +123,7 @@ export const DEFAULT_WATER_LOOK: WaterLook = {
   rippleSpacing: 0.32,
   rippleStrength: 0.8,
   reflect: 0,
+  lamps: 0,
   edgeFade: 0,
 };
 
@@ -481,8 +484,8 @@ export class WaterState {
     row(clamp01(L.foamBreakup), Math.max(0.05, L.rippleSpacing), Math.max(0, L.rippleStrength), clamp01(L.reflect));
     // 9 起伏：波高, 波长, 波速, 法线夸张
     row(Math.max(0, L.waveHeight), Math.max(0.05, L.waveLength), L.waveSpeed, Math.max(0, L.waveNormal));
-    // 10 细节法线：频率, 强度, 流速, 未用
-    row(Math.max(0.01, L.detailScale), Math.max(0, L.detailStrength), L.detailSpeed, 0);
+    // 10 细节法线：频率, 强度, 流速, 灯火倒影的量
+    row(Math.max(0.01, L.detailScale), Math.max(0, L.detailStrength), L.detailSpeed, Math.max(0, L.lamps));
     // 11 光：高光阈值, 高光强度, 碎光密度, 碎光强度
     row(L.highlight, Math.max(0, L.highlightStrength), clamp01(L.glintDensity), Math.max(0, L.glintStrength));
     // 12 湿沙：宽, 压暗, 反光, 水边渐隐的宽

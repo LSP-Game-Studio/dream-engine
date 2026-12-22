@@ -1,6 +1,6 @@
 // 天气（renderer.weather）：结构上钉住三件事——蒙皮的人不积雪也不查遮挡；没有天气时整段不算；粒子里只有从天上落的才查遮挡
 import { describe, expect, it } from 'vitest';
-import { FRAME, FRAME_FLOATS, PARTICLE_SHADER, meshShader } from './shaders';
+import { FRAME, FRAME_FLOATS, POINT_SHADOW_MAX, PARTICLE_SHADER, meshShader } from './shaders';
 import { fitShadow } from './shadow';
 
 const main = (skinned: boolean, mask = false): string => meshShader({ pass: 'main', kind: 'pbr', skinned, mask });
@@ -21,7 +21,10 @@ describe('天气', () => {
 
   it('帧 uniform 放得下遮挡图的矩阵和天气', () => {
     expect(FRAME.weather).toBe(FRAME.skyMat + 16);
-    expect(FRAME.weather + 4).toBe(FRAME_FLOATS);
+    expect(FRAME.skylight).toBe(FRAME.weather + 4);
+    expect(FRAME.skylight + 12).toBe(FRAME.fxInfo);
+    expect(FRAME.fxInfo + 4).toBe(FRAME.pointShadowInfo);
+    expect(FRAME.pointShadow + 4 * POINT_SHADOW_MAX).toBe(FRAME_FLOATS);
   });
 
   it('遮挡图正着往下看：高的东西深度小（挡在前面），框外的不算', () => {

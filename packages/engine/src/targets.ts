@@ -1,7 +1,7 @@
 // 渲染目标：主遍的 MSAA 颜色 / G 缓冲 / 深度，解析后的 HDR 颜色和 G 缓冲，合成结果，泛光的各级，连同读它们的绑定组。
 // 渲染分辨率变了整套重建（Renderer.syncSize）。
 import type { Layouts } from './pipelines';
-import { DEPTH_FORMAT, DISTORT_FORMAT } from './settings';
+import { DECAL_LAYER_FORMAT, DEPTH_FORMAT, DISTORT_FORMAT, LOCAL_FORMAT } from './settings';
 import type { TargetFormats } from './settings';
 
 /** 泛光最多缩小几级（每级边长减半） */
@@ -21,6 +21,8 @@ export interface Targets {
   compositeGroup: GPUBindGroup;
   finalGroup: GPUBindGroup;
   fxGroup: GPUBindGroup;
+  /** 投影贴花叠料的三张和读它们的绑定组：头一次有贴花时才建（decalLayers） */
+  decals: { views: GPUTextureView[]; group: GPUBindGroup } | null;
   /** 屏幕扭曲的偏移缓冲（半分辨率、两个通道）和最终遍读它的绑定组 */
   distort: GPUTextureView;
   distortGroup: GPUBindGroup;
@@ -30,6 +32,20 @@ export interface Targets {
   bloomPrefilterGroup: GPUBindGroup;
   /** bloomSources[i]：以第 i 级为输入的绑定组（缩小到 i + 1 级、放大到 i − 1 级时用） */
   bloomSources: GPUBindGroup[];
+  /** 局部曝光的两张小图（八分之一）和三遍各自的输入 */
+  local: [GPUTextureView, GPUTextureView];
+  localSources: GPUBindGroup[];
+}
+
+/** 贴花叠料的目标：没有就建，跟着这一套渲染目标一起销毁 */
+export function decalLayers(device: GPUDevice, layouts: Layouts, t: Targets): NonNullable<Targets['decals']> {
+  if (t.decals !== null) return t.decals;
+  const views = ['decal-base', 'decal-surface', 'decal-emissive'].map((label) => {
+    const tex = device.createTexture({ label, size: [t.width, t.height], format: DECAL_LAYER_FORMAT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    t.textures.push(tex);
+    return tex.createView();
+  });
+  return (t.decals = { views, group: device.createBindGroup({ label: 'decal-layers', layout: layouts.decalLayers, entries: views.map((resource, binding) => ({ binding, resource })) }) });
 }
 
 /** 按 w × h 建一整套渲染目标。旧的那一套由调用方先销毁（Targets.textures） */
@@ -111,6 +127,10 @@ export function createTargets(
         { binding: 2, resource: { buffer: bloomBuffer } },
       ],
     });
+  const localTextures = [0, 1].map((i) =>
+    device.createTexture({ label: `local-${i}`, size: [Math.max(1, w >> 3), Math.max(1, h >> 3)], format: LOCAL_FORMAT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }),
+  );
+  const local: [GPUTextureView, GPUTextureView] = [localTextures[0]!.createView(), localTextures[1]!.createView()];
   return {
     width: w,
     height: h,
@@ -120,7 +140,7 @@ export function createTargets(
     hdr: hdrView,
     gbuf: gbufView,
     composite: compositeView,
-    textures: [...(msaaColor !== null ? [msaaColor] : []), ...(msaaGbuf !== null ? [msaaGbuf] : []), msaaDepth, hdr, gbuf, composite, distort, ...bloomTextures],
+    textures: [...(msaaColor !== null ? [msaaColor] : []), ...(msaaGbuf !== null ? [msaaGbuf] : []), msaaDepth, hdr, gbuf, composite, distort, ...bloomTextures, ...localTextures],
     compositeGroup: postGroup('composite', hdrView, gbufView),
     // 最终遍的第二张贴图是泛光的第 0 级（没开泛光时它是全黑的，强度也是 0）
     finalGroup: postGroup('final', compositeView, bloomViews[0]!),
@@ -129,10 +149,13 @@ export function createTargets(
       layout: layouts.fx,
       entries: [{ binding: 0, resource: gbufView }],
     }),
+    decals: null,
     distort: distortView,
-    distortGroup: device.createBindGroup({ label: 'distort', layout: layouts.distort, entries: [{ binding: 0, resource: distortView }] }),
+    distortGroup: device.createBindGroup({ label: 'distort', layout: layouts.distort, entries: [{ binding: 0, resource: distortView }, { binding: 1, resource: local[0] }] }),
     bloom: bloomViews,
     bloomPrefilterGroup: bloomGroup('bloom-prefilter', compositeView),
     bloomSources: bloomViews.map((v, i) => bloomGroup(`bloom-${i}`, v)),
+    local,
+    localSources: [bloomGroup('local-down', compositeView), bloomGroup('local-h', local[0]), bloomGroup('local-v', local[1])],
   };
 }

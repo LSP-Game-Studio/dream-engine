@@ -7,10 +7,10 @@
 //         --cols 3  --size 1600x900  --url <完整地址>（不起 Vite）  --timeout-ms 60000
 // 偏移相对于地址冻结的那个 tick（?tick=N 或 ?until=<时刻>）。负偏移 = 先重新打开停在更早的 tick，再往后单步，
 // 所以整条分镜是同一局、同一段连续的画面。每格左上角标着 tick。
-import { existsSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { launchBrowser } from './browser.mjs';
 import { configLoaderOf, hostRoot } from './root.mjs';
-import puppeteer from 'puppeteer-core';
 import sharp from 'sharp'; // 仓库根的开发依赖（tools/assets 也用它），这里不另外声明
 import { createServer } from 'vite';
 
@@ -32,22 +32,6 @@ function parseArgs(argv) {
   return args;
 }
 
-function findBrowser() {
-  const candidates = [
-    process.env.CHROME_PATH,
-    'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium-browser',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  ].filter(Boolean);
-  const found = candidates.find((p) => existsSync(p));
-  if (!found) throw new Error('找不到 Chrome 或 Edge，请设置环境变量 CHROME_PATH');
-  return found;
-}
-
 const args = parseArgs(process.argv.slice(2));
 const [width, height] = args.size.split('x').map(Number);
 const [cropW, cropH] = args.crop.split('x').map(Number);
@@ -61,15 +45,10 @@ let base = args.url;
 if (!base) {
   server = await createServer({ root: join(root, 'apps', args.app), logLevel: 'error', server: { port: 0, host: '127.0.0.1' }, ...configLoaderOf(join(root, 'apps', args.app)) });
   await server.listen();
-  base = `http://127.0.0.1:${server.httpServer.address().port}${args.path}`;
 }
 
-const browser = await puppeteer.launch({
-  executablePath: findBrowser(),
-  headless: true,
-  args: ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--ignore-gpu-blocklist', '--use-angle=d3d11', '--disable-gpu-sandbox', `--window-size=${width},${height}`],
-  defaultViewport: { width, height, deviceScaleFactor: 1 },
-});
+const { browser, origin, close } = await launchBrowser({ args: [`--window-size=${width},${height}`], defaultViewport: { width, height, deviceScaleFactor: 1 } });
+if (server) base = `${await origin(server.httpServer.address().port)}${args.path}`;
 
 const result = { url: base, out, ticks: [], error: null, console: [] };
 let exitCode = 0;
@@ -132,7 +111,7 @@ try {
   result.error = String(e);
   exitCode = 1;
 } finally {
-  await browser.close();
+  await close();
   await server?.close();
 }
 console.log(JSON.stringify(result, null, 2));

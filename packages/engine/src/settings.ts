@@ -9,14 +9,18 @@ import type { MeshKind } from './shaders';
 export type OutlineMode = 'none' | 'hull' | 'edge' | 'mixed';
 /** 网格材质种类 */
 export type MaterialKind = MeshKind;
-/** 材质种类硬上限（计划 §3.3）。网格材质现有 toon、ground、pbr、pbr3（见 shaders.ts 的 MeshKind） */
-export const MAX_MATERIAL_KINDS = 8;
+/** 材质种类硬上限（计划 §3.3）。网格材质现有 toon、ground、pbr、pbr3、splat（见 shaders.ts 的 MeshKind） */
+export const MAX_MATERIAL_KINDS = 10;
 
 // 渲染目标的格式（HDR 颜色和 G 缓冲、深度、阴影图）和主遍的 MSAA 采样数
 export const HDR_FORMAT: GPUTextureFormat = 'rgba16float';
 export const DEPTH_FORMAT: GPUTextureFormat = 'depth24plus';
 /** 屏幕扭曲的偏移缓冲：两个通道的半精度浮点（有正有负、能混合、能线性取样） */
+/** 投影贴花叠料的三张目标 */
+export const DECAL_LAYER_FORMAT: GPUTextureFormat = 'rgba16float';
 export const DISTORT_FORMAT: GPUTextureFormat = 'rg16float';
+/** 局部曝光小图的格式：对数亮度有负的，要带符号的浮点 */
+export const LOCAL_FORMAT: GPUTextureFormat = 'rgba16float';
 export const SHADOW_FORMAT: GPUTextureFormat = 'depth32float';
 export const SAMPLES = 4;
 /** 紧凑的 HDR 格式：每像素 4 字节（rgba16float 是 8），没有 alpha、没有负数。要设备功能 rg11b10ufloat-renderable 才能当渲染目标 */
@@ -87,6 +91,11 @@ export interface EnvSettings {
    * 环境里有很亮的灯、而这盏灯已经当主光算过一遍的场景（室内）要调低，不然等于把灯算了两次
    */
   diffuse: number;
+  /**
+   * 环境反射按能量守恒的算法（Karis 的解析近似，带自遮挡）。缺省 false = 原来的近似式：粗糙的面斜着看会镶一圈白边，
+   * 写实的户外场景要打开
+   */
+  conserve: boolean;
 }
 
 export interface ToonSettings {
@@ -208,6 +217,14 @@ export interface ShadowSettings {
   /** 两张级联交界的地方混多宽：占前一张图边长的比例（0 = 不混，硬切）。缺省 0.1 */
   cascadeBlend: number;
   /**
+   * 每张级联隔几帧重画一次，由近到远：[1, 1, 2, 4] = 第三张隔一帧、第四张四帧一次。没给的那几张、空表（缺省）= 每帧都画。
+   * 跳过的那几帧接着用上次画的图（连同当时的取景，静止的影子不会错位），远处走动的人影子一顿一顿的，几十米外看不出来；
+   * 镜头转得急、挪得远，上次那张盖不住了就提前重画。省的是远处那几张的剔除、绘制和显卡时间
+   */
+  refresh: readonly number[];
+  /** 投影体的包围球半径小于这张阴影图的几个像素就不画进去（0 = 都画）：几百米外的坛子筐子在远处那张里只占一两个像素，形状却是全套的。缺省 0 */
+  minCasterTexels: number;
+  /**
    * 林下的光斑（0…1，缺省 0 = 没有）：PBR 材质的影子里按这个量漏进一片片碎光，沿光的方向投下来、慢慢晃。
    * 树冠画得密实时阴影图里一点光都漏不下来，靠它补；人在林子里时开，出来就关
    */
@@ -233,7 +250,7 @@ export interface FogSettings {
 export interface PostSettings {
   exposure: number;
   /** 色调映射：soft = 0.75 以下原样、以上软夹（卡通的画面，缺省）；filmic = 电影式（PBR 的画面，高光慢慢卷到白） */
-  tonemap: 'soft' | 'filmic';
+  tonemap: 'soft' | 'filmic' | 'agx';
   /** 屏幕空间的环境遮蔽：强度（0 = 关，缺省；写实的画面 0.6–1）、半径（米）、离相机多远之外不算（米） */
   ao: number;
   aoRadius: number;
@@ -244,6 +261,12 @@ export interface PostSettings {
    * 大于 1 时另外按一级深度的大小放过一点高差
    */
   aoStep: number;
+  /**
+   * 近处再加一圈小半径的遮蔽：衣褶、领口、器物的缝、门窗的线脚——大半径那一圈看不见这些。强度（0 = 关，缺省；0.5–1）和半径（米）。
+   * 要 ao 也开着才算；离相机 16 米外淡出
+   */
+  aoFine: number;
+  aoFineRadius: number;
   /**
    * 接触阴影：受主光的面上，贴身的小东西（缸、石墩、草丛、脚）挡出来的那一圈影子，阴影贴图分辨率够不着的那部分。
    * 在屏幕空间里朝主光走半米左右；强度 0..1（0 = 关，缺省；晴天 0.6–0.8，阴天小一些）。只能看见屏幕里的东西
@@ -269,6 +292,14 @@ export interface PostSettings {
   ssr: number;
   ssrDistance: number;
   ssrThickness: number;
+  /**
+   * 局部曝光：把画面拆成大块的明暗和细节，只压大块明暗的反差——檐下、马厩里看得清，外面的天和白墙也不冲。
+   * localShadows / localHighlights：中灰以下 / 以上的反差压掉多少（0 = 不动，缺省；0.3–0.5 自然，1 = 全压平）；
+   * localMax：最多提亮或压暗几档。都是 0 时那几遍小图不跑，画面逐像素相同
+   */
+  localShadows: number;
+  localHighlights: number;
+  localMax: number;
   contrast: number;
   saturation: number;
   /** 色板重映射强度 0..1：把输出的黑白两端压到 levelsLow / levelsHigh */
@@ -379,7 +410,7 @@ export function defaultLight(): LightSettings {
 }
 
 export function defaultEnv(): EnvSettings {
-  return { intensity: 1, lamp: 1.2, lampSize: 24, diffuse: 0.5 };
+  return { intensity: 1, lamp: 1.2, lampSize: 24, diffuse: 0.5, conserve: false };
 }
 
 export function defaultToon(): ToonSettings {
@@ -445,6 +476,8 @@ export function defaultShadow(): ShadowSettings {
     cascades: 1,
     cascadeLambda: 0.8,
     cascadeBlend: 0.1,
+    refresh: [],
+    minCasterTexels: 0,
     dapple: 0,
   };
 }
@@ -470,6 +503,8 @@ export function defaultPost(): PostSettings {
     aoRadius: 0.5,
     aoDistance: 60,
     aoStep: 1,
+    aoFine: 0,
+    aoFineRadius: 0.14,
     contact: 0,
     sky: 0,
     stars: 0,
@@ -480,6 +515,9 @@ export function defaultPost(): PostSettings {
     ssr: 0,
     ssrDistance: 14,
     ssrThickness: 0.4,
+    localShadows: 0,
+    localHighlights: 0,
+    localMax: 2,
     contrast: 1.04,
     saturation: 0.96,
     palette: 0.8,

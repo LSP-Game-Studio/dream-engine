@@ -1,5 +1,6 @@
 // 帧 uniform：每帧把相机、灯光、卡通明暗、雾、描边、阴影、点光打包进帧 uniform（主遍一份、阴影遍一份），
 // 后处理和泛光的参数、屏幕叠层（伤害数字、血条）的参数各打包进自己的 uniform，写进缓冲。布局见 shaders.ts 的 FRAME / POST / OVERLAY。
+import type { Skylight, SkylightSettings } from './skylight';
 import type { Vec3 } from '@dream/format';
 import type { WorldBarSystem } from './bars';
 import type { TopDownCamera } from './camera';
@@ -60,6 +61,7 @@ export interface FrameSource {
   readonly pusher: { position: Vec3; radius: number };
   readonly trample: Float32Array;
   /** 调色脉冲这一帧的量（gradepulse.ts）：乘在曝光、饱和度上的倍数，加在暗角强度上的量 */
+  readonly localActive: boolean;
   readonly grade: { readonly exposure: number; readonly saturation: number; readonly vignette: number };
   readonly edgeTint: { color: Vec3; strength: number };
   readonly lights: PointLightSystem;
@@ -68,6 +70,11 @@ export interface FrameSource {
   readonly stats: RenderStats;
   /** 环境贴图的 mip 级数；没设环境是 0 */
   readonly envMips: number;
+  readonly skylight: SkylightSettings;
+  /** 写进 frame.fxInfo 的四个数（渲染器每帧填：x = 有没有投影贴花） */
+  readonly fxInfo: Float32Array;
+  /** 写进 frame.pointShadowInfo / pointShadow 的数（渲染器每帧填） */
+  readonly pointShadowData: Float32Array;
 }
 
 /**
@@ -90,10 +97,14 @@ export function writeFrameUniforms(
   distortScale: number,
   /** 天空遮挡图的取景和它在阴影图数组里的第几层；没有是 null */
   sky: { fit: ShadowFit; layer: number } | null = null,
+  /** 天光的那块贴图；没开是 null */
+  skylight: Skylight | null = null,
 ): void {
   const f = u.frameData;
   const cam = s.camera;
   const { toon, fog, outline, light, post } = s;
+  if (skylight && sky) skylight.write(f, s.skylight);
+  else f[FRAME.skylight + 5] = 0;
   const resScale = targets.height / 1080;
   f.set(cam.viewProj, FRAME.viewProj);
   f.set(cam.view, FRAME.view);
@@ -170,7 +181,10 @@ export function writeFrameUniforms(
   f[FRAME.lightInfo] = lightCount;
   f[FRAME.lightInfo + 1] = s.envMips;
   f[FRAME.lightInfo + 2] = Math.min(1, Math.max(0, s.env.diffuse));
+  f[FRAME.lightInfo + 3] = s.env.conserve ? 1 : 0;
   s.stats.pointLights = lightCount;
+  f.set(s.fxInfo, FRAME.fxInfo);
+  f.set(s.pointShadowData, FRAME.pointShadowInfo);
   queue.writeBuffer(u.frameBuffer, 0, f);
   if (shadowOn) {
     // 阴影遍用同一份数据，只把 viewProj 换成光源的（每张级联一份）
@@ -195,12 +209,13 @@ export function writeFrameUniforms(
   // 泛光各级叠在一起，除以级数：强度 1 ≈ 把模糊后的亮部原样加回去一份
   const bloomOn = bloomActive && targets.bloom.length > 0;
   const keepOn = Number.isFinite(post.keepWidth) && post.keepWidth > 0;
-  put4(p, POST.misc, post.paper, bloomOn ? s.bloom.strength / targets.bloom.length : 0, keepOn ? post.keepSaturation : 0, post.tonemap === 'filmic' ? 1 : 0);
+  put4(p, POST.misc, post.paper, bloomOn ? s.bloom.strength / targets.bloom.length : 0, keepOn ? post.keepSaturation : 0, post.tonemap === 'agx' ? 2 : post.tonemap === 'filmic' ? 1 : 0);
   // 留色：半宽的余弦（夹到 0.17 以上 ≈ 80 度以内：0 留给"关"）
   put4(p, POST.ao, post.ao, post.aoRadius, post.aoDistance, Math.min(1, Math.max(0, post.contact)));
   put4(p, POST.sky, post.sky, Number.isFinite(distortScale) ? Math.max(0, distortScale) : 0, Math.max(0, post.stars), Math.max(1, post.aoStep));
   put4(p, POST.volume, post.volumetric, post.volumetricDistance, Math.min(0.95, Math.max(0, post.volumetricForward)), post.volumetricTop);
-  put4(p, POST.ssr, post.ssr, Math.max(0.1, post.ssrDistance), Math.max(0.01, post.ssrThickness), 0);
+  put4(p, POST.ssr, post.ssr, Math.max(0.1, post.ssrDistance), Math.max(0.01, post.ssrThickness), Math.max(0, post.aoFine));
+  put4(p, POST.local, s.localActive ? Math.min(1, Math.max(0, post.localShadows)) : 0, s.localActive ? Math.min(1, Math.max(0, post.localHighlights)) : 0, Math.max(0.1, post.localMax), Math.max(0.01, post.aoFineRadius));
   put4(p, POST.keep, post.keepColor[0], post.keepColor[1], post.keepColor[2], keepOn ? Math.max(0.17, Math.cos((Math.min(80, post.keepWidth) * Math.PI) / 180)) : 0);
   const tint = s.edgeTint;
   put4(p, POST.edgeTint, tint.color[0], tint.color[1], tint.color[2], Number.isFinite(tint.strength) ? Math.min(1, Math.max(0, tint.strength)) : 0);

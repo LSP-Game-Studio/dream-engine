@@ -1,7 +1,7 @@
 // 平涂色（剪影、残影共用）：颜色和不透明度打包成一个 u32，存在实例数据的 misc.z 里；着色器里的解包见 shaders.ts 的 flatColor。
 // 以及残影的簿记（谁活着、还剩多少不透明度、超了上限丢谁）。这里不碰 GPU，可在 Node 里测试。
 import type { Vec3 } from '@dream/format';
-import { FLAT_COLOR_RANGE } from './shaders';
+import { FLAT_COLOR_RANGE, FX_COLOR_RANGE } from './shaders';
 
 /**
  * 打包：rgb 各 8 位，开方编码（暗部精度高），量程 0..FLAT_COLOR_RANGE（可以带一点 HDR）；不透明度 8 位。
@@ -17,6 +17,20 @@ export function packFlat(color: Vec3, opacity: number): number {
 export function unpackFlat(packed: number): [number, number, number, number] {
   const dec = (v: number): number => (v / 255) ** 2 * FLAT_COLOR_RANGE;
   return [dec(packed & 255), dec((packed >>> 8) & 255), dec((packed >>> 16) & 255), (packed >>> 24) / 255];
+}
+
+/** 实例自带的特效颜色打成 16 位：最高位 1 = 有，rgb 各 5 位、开方编码，量程 0..FX_COLOR_RANGE。null = 0（用全局的） */
+export function packFxColor(color: Vec3 | null): number {
+  if (color === null) return 0;
+  const enc = (v: number): number => Math.round(Math.sqrt(Math.min(Math.max(v, 0), FX_COLOR_RANGE) / FX_COLOR_RANGE) * 31);
+  return 0x8000 | enc(color[0]) | (enc(color[1]) << 5) | (enc(color[2]) << 10);
+}
+
+/** 解包（和着色器里的 fxColor 一致） */
+export function unpackFxColor(bits: number): Vec3 | null {
+  if ((bits & 0x8000) === 0) return null;
+  const dec = (v: number): number => (v / 31) ** 2 * FX_COLOR_RANGE;
+  return [dec(bits & 31), dec((bits >>> 5) & 31), dec((bits >>> 10) & 31)];
 }
 
 export interface AfterImageOptions {

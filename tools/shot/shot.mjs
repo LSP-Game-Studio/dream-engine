@@ -78,7 +78,7 @@ try {
       ...configLoaderOf(join(root, 'apps', args.app)),
     });
     await server.listen();
-    url = `${target.origin(server.httpServer.address().port)}${args.path}`;
+    url = `${await target.origin(server.httpServer.address().port)}${args.path}`;
   }
   result.url = url;
   const page = target.page;

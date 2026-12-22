@@ -6,6 +6,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./meshpack": "./src/meshpack.ts",
     "./testkit": "./src/testkit.ts"
   },
   "scripts": {

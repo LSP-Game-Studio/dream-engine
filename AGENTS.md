@@ -4,7 +4,7 @@ For AI coding agents working in this repository, or in a game that mounts it as 
 
 ## What this is
 
-A toolbox for stylized 3D web games on WebGPU: renderer, skeletal animation, GPU-drawn UI, procedural geometry, a screenshot tool and an asset pipeline. It is not a framework. There is no editor, no scene format, no rule kernel, no physics, no audio and no build step. Games bring those. An input layer exists but is optional (`packages/input`).
+A toolbox for stylized 3D web games on WebGPU: renderer, skeletal animation, GPU-drawn UI, procedural geometry, a screenshot tool and an asset pipeline. It is not a framework. There is no editor, no scene format, no rule kernel, no physics engine, no audio files and no build step. Games bring those. An input layer exists but is optional (`packages/input`).
 
 ```
 packages/format    data formats and the .wxm container           no renderer dependency
@@ -12,13 +12,16 @@ packages/engine    WebGPU renderer                               knows no game r
 packages/anim      skeleton, clips, IK, pose language, feedback   no DOM, no GPU
 packages/ui        UI tree, layout, hit-testing, gestures         no DOM, no GPU
 packages/procgen   procedural geometry, mannequin, validation     outputs format data only
+packages/nature    outdoors: grass, trees, scrub, daylight, weather   uses the renderer; works with no assets
+packages/sound     sounds, music and ambience synthesized in code     Web Audio only, no audio files, no GPU
+packages/traverse  walking a world of boxes, wall-running, gliding     no DOM, no GPU, no engine dependency
 packages/i18n      text lookup by source string, language choice  no DOM, no GPU
 packages/input     optional: actions over keys/gamepad/touch       only src/dom*.ts touch the DOM
 tools/shot         headless screenshots and storyboards
 tools/assets       GLB → .wxm, re-rigging, LODs, portraits, contact sheets (Node only)
 tools/i18n         extract translatable strings, check tables, probe a page for untranslated text
 tools/comfy        ComfyUI driver: client, model registry, doctor, image/sound generation (plain JS, no deps)
-apps/gallery       test pages: pbr, crowd, feedback, model, shapes, texcodec, ui, sprites
+apps/gallery       test pages: pbr, crowd, feedback, model, nature, shapes, texcodec, ui, sprites
 ```
 
 Packages export `src/*.ts` directly. Nothing is compiled or published. Import generic moves and procgen tools by subpath: `@dream/anim/moves/locomotion`, `@dream/procgen/<file>`.
@@ -62,6 +65,7 @@ node tools/shot/perf.mjs --app gallery --path "/?page=crowd&n=300&bare=1&passes=
 
 - Headless numbers are good for CPU time only. Frame pacing and GPU time must come from a real device.
 - `--device` runs the page in Chrome on an Android phone connected over USB (USB debugging on, `adb` on PATH; `tools/shot/device.mjs` explains the setup). `shot.mjs --device` takes the screenshot there. The tools open their own tab and close it.
+- `SHOT_REMOTE=<ssh host>` renders on another machine instead: the dev server and the script stay here, Chrome runs there, and the page travels over SSH. It needs key-based login, Chrome (`SHOT_REMOTE_CHROME`) and a GPU with a Vulkan driver on a Linux host. `tools/shot/remote.mjs` explains the rest. A game's own scripts get the same behaviour from `launchBrowser` in `tools/shot/browser.mjs`.
 - **A phone's GPU scales its clock with load**, so GPU milliseconds do not shrink in proportion to the work removed. On devices where the clock is readable the reading includes `gpuClock` and `gpuAtTopMs` (time scaled to the top frequency). Compare `gpuAtTopMs`, not `gpuMs`, between two variants.
 - `RendererOptions.passTiming` (gallery: `passes=1`) splits GPU time per pass into `stats.gpuPassMs`. A pass's time is measured from the end of the previous pass, because tile-based GPUs write the begin timestamps early; work that finishes a pass (an MSAA resolve) is charged to the next one.
 - `--profile` records a CPU profile while sampling and reports, for the late frames only, which functions the main thread spent its time in and how busy it was inside each one (`longFrames` in the reading; the `.cpuprofile` is saved next to it). Use it when `cpuMs` is small but the frame interval has spikes: a late frame whose `busyMs` is far below its length was not spent in JavaScript (a GPU frame that missed vsync, or the browser waiting on the GPU process). `--eval` can wrap `GPUDevice.prototype` methods to log resource creation with timestamps and `--after` can return the log, to line events up with `longFrames.spans`.
@@ -113,6 +117,44 @@ q.rendered(r);                                                            // eve
 - Sprites draw in the composite pass, under ribbons, beams and particles and under the final-pass overlays (float text, labels, UI). Bright sprites (`tint` above 1, `add: 1`) reach the bloom. A frame without sprites renders the same pixels as before.
 - The default post-processing is tuned for ink-wash 3D scenes and will change an image's colours. For art that must come out as authored, set `outline.mode = 'none'`, `post.tonemap = 'soft'`, `post.palette = 0`, `post.paper = 0`, `post.contrast = 1`, `post.saturation = 1`, `post.vignette = 0`, `fog.opacity = 0`, and `renderer.background` for the clear colour. Values up to 0.75 (linear) then pass through unchanged.
 - Gallery: `?page=sprites` (`t=` freezes, `n=` adds that many moving sprites for timing).
+
+## Realistic effects and lighting
+
+All of these are off or empty by default; a frame that uses none of them renders the same pixels as before. Gallery: `?page=fxlab&fx=<name>&t=<seconds>` (`apps/gallery/src/pages/fxlab.ts` is also the usage sample for each).
+
+- Lit particles: `particles.emit / burst` take `lit` (0–1: main light, point lights, ambient), `bump`, `soft` (metres of depth fade), `colorMid` + `midAt`, `coreGlow`, `coreLife`, `ease`. Set `particles.sorted = true` when lit smoke overlaps.
+- `renderer.decals.add({ position, size, normal, sprite | pattern, color, core, wet, life, … })`: box-projected marks (blood, scorch, cracks, frost) that follow slopes, steps and walls. Skinned instances are not marked; give moving static instances (held weapons) `decals: false`.
+- `renderer.fxMeshes.add({ mesh, position, scale, color, fresnel, tile, scroll, erode, life, … })`: hemisphere, sphere, cylinder, cone, helix, crescent, ring. No `life` = persistent until `remove()` / `fadeOut(s)`.
+- `renderer.debris.burst({ mesh: 'stone' | 'wood' | 'metal' | 'bone' | Mesh | Mesh[], position, count, … })`: bouncing chunks that settle and sink. Ground height comes from `debris.ground = (x, z) => y`, else the `setTerrain` grid, else 0.
+- `instance.dissolveColor` / `instance.flashColor`: per-instance colours, `null` = the global ones in `toon`. Strand hair still flashes in the global colour.
+- `renderer.lights.shadows.count = 1..4`: the nearest, brightest point lights cast shadows. Per light: `shadow: false` opts out, `shadowNear` ignores blockers closer than that (the bowl a fire sits in).
+- `beams.bolt(from, to, { color, width, life? })` draws branching lightning, `beam.path([x, y, z, …])` any polyline. `distort.add({ …, noise: 5, life: Infinity })` is heat haze and returns a handle.
+
+## Outdoors, sound and movement (optional)
+
+Three packages a game can take one by one. Nothing in the engine depends on them; the header of each file has a usage example and says which renderer settings it writes.
+
+```ts
+import { MEADOW, PLAIN_TREES, createGrass, createSky, createTrees } from '@dream/nature';
+const grass = createGrass(r, { kinds: MEADOW, height, at: (x, z) => ({ kind: 0, dense: 0.8 }) });   // kind -1 = nothing grows here
+const trees = await createTrees(r, spots, PLAIN_TREES);                                             // spots: { x, y, z, k, kind }
+const sky = createSky(r, { ground: height });
+sky.hour = 17.5; sky.weather = 'rain'; sky.apply();                                                 // after changing them
+grass.update(eye); trees.update(eye); sky.update(dt, eye, forward);                                 // every frame
+
+import { createAmbience, footstep, sfx } from '@dream/sound';
+import { Lightness, createCollider } from '@dream/traverse';
+const world = createCollider({ solids: [{ x0: -1, z0: -5, x1: 1, z1: 5, h: 3, walk: true }], ground: height });
+const me = new Lightness(world, { wall: false, glide: false, moves: { jumps: [6.4] } });            // plain run and jump; leave the options out for the full set
+```
+
+- **Nature** runs with no assets: tuft textures are painted and trees are built from cards. For better trees give a species a `model` (near) and a `bake` (a strip of orthographic views of the same model, used far away), so the two match when they swap. `createSky` writes `light`, `fog`, `weather`, `bloom`, the environment map and `post.exposure / stars / volumetric / sky`; it leaves colour grading alone (do it in `onApply`). Its exposure assumes `post.tonemap = 'agx'`. `daylight()` is the pure function behind it.
+- **Baking the sky takes tens of milliseconds**, more with a larger `envSize`. It happens when the weather changes or the clock passes a ten-minute mark, and drops to a small map while the clock is running.
+- **Rain leaves puddles on every flat static surface**, meadows included. That is `r.weather` in the engine, not this package.
+- **Sound** needs a key press or a click before the browser lets it play. `mixOf(env)` returns the loudness of each ambient sound for a place and time and can be tested in Node.
+- **Traverse** is a character on axis-aligned boxes plus curved surfaces, not a physics engine: no mass, no moving bodies, no rotated walls (use several small boxes). It has no clock and no randomness, so a server can run the same code.
+- Far crowds: `bakeColors` → `mergeMeshes` → `clusterMesh` in `@dream/procgen` turn a dressed, skinned character into one coarse mesh that still animates. `colorSampler` in `@dream/engine` reads the texture for the first step.
+- Gallery: `?page=nature` (`time=`, `weather=`, `fireworks=1`, `t=` freezes).
 
 ## Languages
 

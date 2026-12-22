@@ -16,7 +16,7 @@ export type MeshPass = 'main' | 'shadow' | 'outline' | 'silhouette' | 'ghost';
  * toon 卡通明暗；ground 水墨地面；pbr 金属度 / 粗糙度的物理着色（台面、球、写实的场景），贴图按网格的 uv 铺；
  * pbr3 同样的物理着色，贴图按世界坐标三个方向投影（程序化的地面、石头、墙：没有像样的 uv 也能铺贴图）
  */
-export type MeshKind = 'toon' | 'ground' | 'pbr' | 'pbr3';
+export type MeshKind = 'toon' | 'ground' | 'pbr' | 'pbr3' | 'splat';
 
 export interface MeshShaderOptions {
   pass: MeshPass;
@@ -50,7 +50,9 @@ export const LIGHT_CELL_COUNT_BITS = 12;
 export const LIGHT_GRID_U32 = LIGHT_GRID_CELLS + MAX_POINT_LIGHTS * 48;
 
 /** Frame 结构体占多少个 4 字节（mat4 / vec4，没有对齐空洞） */
-export const FRAME_FLOATS = 244 + 4 * 12 + 16 + 4;
+export const FRAME_FLOATS = 244 + 4 * 12 + 16 + 4 + 12 + 4 + 20;
+/** 同时投影的点光最多几盏（pointshadow.ts） */
+export const POINT_SHADOW_MAX = 4;
 /** 踩过的地方最多记几处（frame.trample） */
 export const TRAMPLE_MAX = 12;
 /** 阴影的级联最多几张（shadow.ts 的 MAX_SHADOW_CASCADES 是同一个数） */
@@ -102,12 +104,20 @@ export const FRAME = {
   skyMat: 292,
   /** 积雪 0..1, 淋湿 0..1, 天空遮挡图在阴影图数组的第几层（−1 = 没有）, 取样的半径（uv） */
   weather: 308,
+  /** 天光（skylight.ts）：贴图盖住的最小角 xyz、水平边长；高, 几成（0 = 没有）, 看不到天的地方留几成, 未用；晒着的地面反出来的颜色, 未用 */
+  skylight: 312,
+  /** 这一帧有没有投影贴花（1 = 有：不印贴花的实例在 G 缓冲第四路写记号）, 其余未用 */
+  fxInfo: 324,
+  /** 点光投影：半视野的正切, 软边（影子边缘的半径 / 到灯的距离）, 取几次, 未用 */
+  pointShadowInfo: 328,
+  /** 投影的那几盏：深度 = x + y / 距离, 影子有多浓（换灯时淡入淡出）, 每米法线偏移 */
+  pointShadow: 332,
 } as const;
 
-const FRAME_STRUCT = /* wgsl */ `
+export const FRAME_STRUCT = /* wgsl */ `
 struct PointLightData {
   posRadius: vec4f,        // xyz 位置, w 半径（米）
-  color: vec4f,            // rgb 颜色 × 亮度, a 未用
+  color: vec4f,            // rgb 颜色 × 亮度, a 投影的话是第几盏（从 1 起），0 = 不投影，−1 = 补光（不投影、不打高光）
 };
 struct Frame {
   viewProj: mat4x4f,
@@ -130,7 +140,7 @@ struct Frame {
   outline: vec4f,          // 外壳线宽（像素）, 线宽抖动, 描边模式(0无 1外壳 2边缘检测 3混合), 溶解噪声缩放
   shadowParams: vec4f,     // 纹素 uv 尺寸, 法线偏移（米）, 笔触起伏幅度, 受击闪色的最大混合量
   hurtColor: vec4f,        // rgb 挨打闪色（实例 flash 为负时用）, w 受影面的影子核的半径（1 = 3 × 3，0 = 只取一次）
-  lightInfo: vec4f,        // x 生效的点光盏数, y 环境贴图的 mip 级数（0 = 没有环境贴图，反射走解析式）, z 漫反射环境光取自环境贴图的比例, w 未用
+  lightInfo: vec4f,        // x 生效的点光盏数, y 环境贴图的 mip 级数（0 = 没有环境贴图，反射走解析式）, z 漫反射环境光取自环境贴图的比例, w 环境反射按能量守恒的算法（0 / 1）
   outlineFar: vec4f,       // 描边的远近：参考视野高度（米，0 = 不随远近变）, 衰减指数, 最细线宽（渲染像素）, 外壳线的最小比例
   env: vec4f,              // PBR：环境反射强度, 顶灯（柔光箱）的反射强度, 顶灯张角的余弦, 阴影的软边半径（纹素）
   lightGrid: vec4f,        // 点光的分格：xy 格子原点的世界 x、z, zw 每米几格（x、z）
@@ -144,6 +154,12 @@ struct Frame {
   trample: array<vec4f, 12>, // 踩过的地方：xyz 位置, w 压倒几成（0 = 到头了）
   skyMat: mat4x4f,         // 天空遮挡图：世界 → (u, v, 深度)
   weather: vec4f,          // 积雪, 淋湿, 天空遮挡图是第几层（−1 = 没有）, 取样半径（uv）
+  skyBox: vec4f,           // 天光：贴图盖住的最小角, 水平边长
+  skyLook: vec4f,          // 天光：高, 几成（0 = 没有）, 看不到天的地方留几成, 未用
+  skyBounce: vec4f,        // 天光：晒着的地面反出来的颜色, 未用
+  fxInfo: vec4f,           // x 这一帧有没有投影贴花, y 雪的底色乘几, 其余未用
+  pointShadowInfo: vec4f,  // 点光投影：半视野的正切, 软边, 取几次, 未用
+  pointShadow: array<vec4f, ${POINT_SHADOW_MAX}>, // 深度 = x + y / 距离, 影子有多浓, 每米法线偏移
 };
 @group(0) @binding(0) var<uniform> frame: Frame;
 /**
@@ -157,7 +173,7 @@ fn outlineScale(depth: f32) -> f32 {
 }
 `;
 
-const SHADOW_BINDINGS = /* wgsl */ `
+export const SHADOW_BINDINGS = /* wgsl */ `
 @group(0) @binding(1) var shadowMap: texture_depth_2d_array;
 @group(0) @binding(2) var shadowSampler: sampler_comparison;
 @group(0) @binding(3) var envMap: texture_cube<f32>;
@@ -165,6 +181,23 @@ const SHADOW_BINDINGS = /* wgsl */ `
 // 点光：这一帧生效的灯；分格（每格的条目 + 下标表，见 LIGHT_GRID）
 @group(0) @binding(5) var<storage, read> pointLightData: array<PointLightData>;
 @group(0) @binding(6) var<storage, read> lightGridData: array<u32>;
+@group(0) @binding(7) var skylightTex: texture_3d<f32>;
+/**
+ * 天光（skylight.ts）：x = 环境光留几成（看得到多少天，朝敞的那边多一点）, yzw = 旁边晒着的地面反过来的光。
+ * 往外、往上挪开一格再取：墙里、地底下的点算出来是 0，混进来墙根会凭空黑一圈。贴图外面当是开阔处
+ */
+fn skylightAt(p: vec3f, n: vec3f) -> vec4f {
+  if (frame.skyLook.y <= 0.0) { return vec4f(1.0, 0.0, 0.0, 0.0); }
+  let q = (p + n * 0.9 + vec3f(0.0, 0.75, 0.0) - frame.skyBox.xyz) / vec3f(frame.skyBox.w, frame.skyLook.x, frame.skyBox.w);
+  let e = min(min(min(q.x, 1.0 - q.x), min(q.z, 1.0 - q.z)) * 8.0, min(q.y, 1.0 - q.y) * 12.0);
+  let s = mix(vec4f(0.85, 0.7, 0.0, 0.0), textureSampleLevel(skylightTex, envSampler, clamp(q, vec3f(0.0), vec3f(1.0)), 0.0), saturate(e));
+  let side = sqrt(max(1.0 - n.y * n.y, 0.0));
+  let vis = saturate(s.x + 0.9 * side * dot(n.xz, s.zw));
+  let keep = mix(1.0, mix(frame.skyLook.z, 1.0, vis), frame.skyLook.y);
+  // 地面在下面：越朝下的面收到得越多，立着的墙收一半，朝天的面还有对面墙上反过来的一点
+  let up = saturate(frame.lightDir.y);
+  return vec4f(keep, frame.skyBounce.rgb * frame.lightColor.rgb * (up * s.y * (0.55 - 0.45 * n.y) * frame.skyLook.y));
+}
 /** 一个点落在哪张阴影图上 */
 struct ShadowPick {
   uv: vec2f,
@@ -239,12 +272,46 @@ struct Material {
 @group(1) @binding(4) var ormTex: texture_2d<f32>;
 `;
 
+/** splat（多层地形）的参数：几个数。见 mesh.ts 的 SplatOptions */
+export const SPLAT_FLOATS = 28;
+/** 一块地形最多几种料 */
+export const SPLAT_LAYERS = 8;
+
+/**
+ * splat 的绑定（代替 baseTex / normalTex / ormTex 那几张）：两个贴图数组（每层一种料）+ 三张控制图（铺满整块地）。
+ *   splatAlbedo   rgb 底色（sRGB）, a 高度（0..1；料和料交界处高的压住低的）
+ *   splatSurface  rg 法线 xy, b 粗糙度, a 遮蔽
+ *   controlA / B  第 0–3 / 4–7 种料的量
+ *   controlC      r 积水（0.5 = 正好漫到石头缝，1 = 全淹）, g 湿, b 深浅（0.5 = 不变）, a 雪
+ */
+const SPLAT_STRUCT = /* wgsl */ `
+struct Splat {
+  rect: vec4f,      // 控制图盖住的地：最小角 x、z，1 / 宽、1 / 深
+  scale: array<vec4f, 2>,   // 每种料每米铺几遍
+  tint: array<vec4f, 2>,    // 每种料的明暗倍数
+  misc: vec4f,      // 陡坡用第几种料（< 0 = 没有）, 陡坡从法线 y 多少开始, 交界的软硬（米数似的小数：越小越硬）, 大尺度深浅的量
+  misc2: vec4f,     // 交界处噪声咬得多碎, 水洼的颜色压暗多少, 未用, 未用
+};
+@group(1) @binding(0) var<uniform> material: Material;
+@group(1) @binding(1) var splatAlbedo: texture_2d_array<f32>;
+@group(1) @binding(2) var baseSampler: sampler;
+@group(1) @binding(3) var splatSurface: texture_2d_array<f32>;
+@group(1) @binding(4) var controlA: texture_2d<f32>;
+@group(1) @binding(5) var controlB: texture_2d<f32>;
+@group(1) @binding(6) var controlC: texture_2d<f32>;
+@group(1) @binding(7) var<uniform> splat: Splat;
+@group(1) @binding(8) var controlSampler: sampler;
+`;
+
 /** 平涂色（剪影、残影）打包时 rgb 的量程：线性颜色 0..4，开方后各占 8 位 */
 export const FLAT_COLOR_RANGE = 4;
 /** 剪影：角色要比遮挡物靠后多少米才算被挡 */
 export const SILHOUETTE_MARGIN = 0.18;
 /** 剪影网点的周期（1080p 下的像素数） */
 export const SILHOUETTE_PERIOD = 5;
+
+/** 实例自带的溶解边缘色、受击闪色的量程（线性，可以带 HDR） */
+export const FX_COLOR_RANGE = 8;
 
 /** 每实例数据的浮点数个数（128 字节） */
 export const INSTANCE_FLOATS = 32;
@@ -255,8 +322,14 @@ struct Instance {
   tint: vec4f,       // rgb 染色（相乘）
   outline: vec4f,    // rgb 描边色, a 线宽系数
   fx: vec4f,         // 白闪, 溶解进度, 淡出(1 = 不透明), 物体 id (0..1)
-  misc: vec4u,       // 关节矩阵起始下标, 标志位(1 = 外壳描边, 2 = 边缘光), 平涂色（剪影 / 残影：打包的 rgba，见 flat.ts）, 未用
+  misc: vec4u,       // 关节矩阵起始下标, 标志位(1 = 外壳描边, 2 = 边缘光, 4 / 8 见边缘检测, 16 = 不印投影贴花), 平涂色（剪影 / 残影：打包的 rgba，见 flat.ts）, 这个实例自己的溶解边缘色（低 16 位）和受击闪色（高 16 位），见 fxColor；0 = 用全局的
 };
+/** 实例自带的特效颜色：最高位 1 = 有，下面 rgb 各 5 位、开方编码、量程 0…${FX_COLOR_RANGE}（flat.ts 的 packFxColor）；没有就用 base */
+fn fxColor(bits: u32, base: vec3f) -> vec3f {
+  if ((bits & 0x8000u) == 0u) { return base; }
+  let c = vec3f(f32(bits & 31u), f32((bits >> 5u) & 31u), f32((bits >> 10u) & 31u)) / 31.0;
+  return c * c * ${FX_COLOR_RANGE}.0;
+}
 @group(2) @binding(0) var<storage, read> instances: array<Instance>;
 @group(2) @binding(1) var<storage, read> visibleSlots: array<u32>;
 `;
@@ -265,7 +338,10 @@ const SKIN_BINDINGS = /* wgsl */ `
 @group(3) @binding(0) var<storage, read> jointMats: array<mat4x4f>;
 `;
 
-const NOISE = /* wgsl */ `
+/** 雪的底色乘几：r.weather.snowTone；低于 1 时一块深一块浅（踩过、化过、落了灰） */
+const SNOW_TONE = (p: string): string => `(frame.fxInfo.y * mix(1.0, 0.5 + 0.75 * vnoise2(${p} * 0.37 + 4.0) + 0.3 * vnoise2(${p} * 2.3), 1.0 - frame.fxInfo.y))`;
+
+export const NOISE = /* wgsl */ `
 fn hash21(p: vec2f) -> f32 {
   var p3 = fract(vec3f(p.xyx) * 0.1031);
   p3 += dot(p3, p3.yzx + 33.33);
@@ -310,7 +386,7 @@ fn ign(p: vec2f) -> f32 {
 }
 `;
 
-const FOG = /* wgsl */ `
+export const FOG = /* wgsl */ `
 fn fogAmount(worldPos: vec3f) -> f32 {
   let d = distance(worldPos, frame.cameraPos.xyz);
   let fd = smoothstep(frame.fogParams.x, frame.fogParams.y, d);
@@ -477,7 +553,7 @@ fn groundAlbedo(base: vec3f, worldPos: vec3f, n: vec3f, px: f32) -> vec3f {
 }
 `;
 
-const LIGHTING = /* wgsl */ `
+export const LIGHTING = /* wgsl */ `
 /** 在选好的那张阴影图上取 PCF：照得到的比例 0…1 */
 fn shadowTaps(sp: ShadowPick) -> f32 {
   let t = frame.shadowParams.x;
@@ -530,8 +606,57 @@ fn toonShade(albedo: vec3f, n: vec3f, worldPos: vec3f, ao: f32, ndlWidth: f32, b
   return out;
 }
 
+/** 点光投影（pointshadow.ts）：第 盏 × 6 + 面 层。没开时是 1 × 1 的一层，不会去取 */
+@group(0) @binding(8) var pointShadowMap: texture_depth_2d_array;
+/** 软影的圆盘转多少（0..1）：片元入口按屏幕位置设一次，不设就是 0 */
+var<private> lightJitter: f32 = 0.0;
+/** 从灯往外的方向 q 上取一次：落在哪一面、哪个 uv，比深度 */
+fn pointShadowTap(slot: u32, q: vec3f) -> f32 {
+  let a = abs(q);
+  var m = a.x;
+  var face = 0u;
+  var ru = vec2f(q.z, q.y);
+  if (a.x >= a.y && a.x >= a.z) {
+    if (q.x < 0.0) { face = 1u; ru.x = -q.z; }
+  } else if (a.y >= a.z) {
+    m = a.y;
+    face = select(3u, 2u, q.y > 0.0);
+    ru = vec2f(select(-q.x, q.x, q.y > 0.0), q.z);
+  } else {
+    m = a.z;
+    face = select(5u, 4u, q.z > 0.0);
+    ru = vec2f(select(q.x, -q.x, q.z > 0.0), q.y);
+  }
+  let s = frame.pointShadow[slot];
+  let uv = ru / (m * frame.pointShadowInfo.x) * vec2f(0.5, -0.5) + 0.5;
+  return textureSampleCompareLevel(pointShadowMap, shadowSampler, uv, i32(slot * 6u + face), s.x + s.y / max(m, 1e-3));
+}
 /**
- * 点光的总和（还没乘底色）。不投影。
+ * 这盏灯照不照得到 p：1 = 照得到。shadow 是灯的 color.w（第几盏，从 1 起），d 是从 p 指向灯的向量。
+ * 圆盘的半径按到灯的距离放大：离得越远影子越虚
+ */
+fn pointShadow(shadow: f32, d: vec3f, n: vec3f) -> f32 {
+  let slot = u32(shadow - 0.5);
+  let s = frame.pointShadow[slot];
+  let dist = length(d);
+  let q = n * (dist * s.w * (1.0 - 0.75 * saturate(dot(n, d) / max(dist, 1e-4)))) - d;
+  let soft = frame.pointShadowInfo.y * dist;
+  let dir = q / max(dist, 1e-4);
+  let t = normalize(cross(dir, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(dir.y) > 0.9)));
+  let b = cross(dir, t);
+  let count = max(i32(frame.pointShadowInfo.z), 1);
+  var sum = 0.0;
+  for (var i = 0; i < count; i++) {
+    let fi = f32(i) + 0.5;
+    let th = fi * 2.3999632 + lightJitter * 6.2831853;
+    let r = sqrt(fi / f32(count)) * soft;
+    sum += pointShadowTap(slot, q + t * (cos(th) * r) + b * (sin(th) * r));
+  }
+  return mix(1.0, sum / f32(count), s.z);
+}
+
+/**
+ * 点光的总和（还没乘底色）。登记了投影的灯（color.w > 0）乘上影子。
  * 衰减是窗函数 (1 − (d/r)²)²：到半径处正好为 0，贴近光源也不发散。
  * 朝向项切成一档软边：角色朝火的一面整片提亮、背面不亮，地面上是一圈柔和的光晕，不出硬环。
  */
@@ -545,7 +670,9 @@ fn pointLights(n: vec3f, worldPos: vec3f) -> vec3f {
     let d2 = dot(d, d);
     let k = saturate(1.0 - d2 / (l.posRadius.w * l.posRadius.w));
     let ndl = dot(n, d) * inverseSqrt(max(d2, 1e-6));
-    sum += l.color.rgb * (k * k * smoothstep(-0.05, 0.3, ndl));
+    var vis = 1.0;
+    if (l.color.w > 0.5 && k > 0.0 && ndl > -0.05) { vis = pointShadow(l.color.w, d, n); }
+    sum += l.color.rgb * (k * k * smoothstep(-0.05, 0.3, ndl)) * vis;
   }
   return sum;
 }
@@ -618,7 +745,9 @@ fn pbrDirect(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: vec3f, diffuse: vec3f
   let ndf = a2 / (3.14159265 * d * d);
   // Smith 可见性（相关高度的近似式）
   let vis = 0.5 / max(nl * (nv * (1.0 - a) + a) + nv * (nl * (1.0 - a) + a), 1e-4);
-  let fr = f0 + (vec3f(1.0) - f0) * pow(1.0 - vh, 5.0);
+  // 掠射角的反射率：反射率给到 0.02 以下的（泥土、草、干叶子）按比例收掉，和环境反射一个算法——不然朝着低日头看，草坡白成一片
+  let f90 = saturate(50.0 * max(f0.r, max(f0.g, f0.b)));
+  let fr = f0 + max(vec3f(f90) - f0, vec3f(0.0)) * pow(1.0 - vh, 5.0);
   // 高光夹一个上限：很光滑的面上一个像素的高光能到几千，泛光和抗锯齿都受不了
   let spec = min(fr * (ndf * vis), vec3f(24.0));
   // 这个引擎里光的颜色是"照在白色漫反射面上的亮度"（已经含了 π），所以漫反射不除 π，高光乘 π
@@ -728,7 +857,11 @@ fn pbrPointLights(n: vec3f, v: vec3f, worldPos: vec3f, rough: f32, f0: vec3f, di
     let d2 = dot(d, d);
     let k = saturate(1.0 - d2 / (l.posRadius.w * l.posRadius.w));
     if (k <= 0.0) { continue; }
-    sum += pbrDirect(n, v, d * inverseSqrt(max(d2, 1e-6)), rough, f0, diffuse) * l.color.rgb * (k * k);
+    var vis = 1.0;
+    if (l.color.w > 0.5 && dot(n, d) > 0.0) { vis = pointShadow(l.color.w, d, n); }
+    let dir = d * inverseSqrt(max(d2, 1e-6));
+    if (l.color.w < -0.5) { sum += diffuse * saturate(dot(n, dir)) * l.color.rgb * (k * k); continue; }
+    sum += pbrDirect(n, v, dir, rough, f0, diffuse) * l.color.rgb * (k * k) * vis;
   }
   return sum;
 }
@@ -818,7 +951,7 @@ export function meshShader(o: MeshShaderOptions): string {
     o.coverage === 'discard'
       ? '\n  {\n    let cx = u32(in.clip.x) & 1u;\n    let cy = u32(in.clip.y) & 1u;\n    if (out.color.a < (f32((cx ^ cy) * 2u + cy) + 0.5) * 0.25) { discard; }\n  }'
       : '';
-  const head = `${FRAME_STRUCT}${isMain ? SHADOW_BINDINGS : ''}${MATERIAL_STRUCT}${INSTANCE_STRUCT}${
+  const head = `${FRAME_STRUCT}${isMain ? SHADOW_BINDINGS : ''}${o.kind === 'splat' ? MATERIAL_STRUCT.slice(0, MATERIAL_STRUCT.indexOf('@group(1)')) + SPLAT_STRUCT : MATERIAL_STRUCT}${INSTANCE_STRUCT}${
     o.skinned ? SKIN_BINDINGS : ''
   }${NOISE}${SWAY}${vertexIn(o.skinned)}${COVERAGE}`;
 
@@ -1030,9 +1163,12 @@ struct FsOut {
 };
 @fragment
 fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
+  lightJitter = ign(in.clip.xy);
   // 需要导数的东西先在统一控制流里算完
   ${
-    o.kind === 'pbr3'
+    o.kind === 'splat'
+      ? SPLAT_SAMPLE
+      : o.kind === 'pbr3'
       ? `// 三向投影：贴图按世界坐标从三个轴各投一遍，按法线朝哪边加权。法线贴图用"白化"混合
   let gn = normalize(in.normal);
   var tw = pow(abs(gn), vec3f(4.0));
@@ -1164,7 +1300,7 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
   ${o.kind === 'ground' ? 'base = groundAlbedo(base, in.worldPos, n, px);' : ''}
   base *= inst.tint.rgb;
   ${
-    (o.kind === 'pbr' || o.kind === 'pbr3') && !o.skinned
+    (o.kind === 'pbr' || o.kind === 'pbr3' || o.kind === 'splat') && !o.skinned
       ? `// 天气（r.weather）：朝天的面积雪，露天的地方淋湿、平地上积水。人和牲口（蒙皮的）不算
   var wetK = 0.0;
   var snowK = 0.0;
@@ -1183,7 +1319,7 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
       let bite = vnoise2(wp * 1.7) * 0.6 + vnoise2(wp * 6.3 + 3.0) * 0.4 - 0.5;
       let thin = smoothstep(0.16, 0.5, vnoise2(wp * 0.21 + 9.0) * 0.6 + vnoise2(wp * 0.9) * 0.4);
       snowK = smoothstep(0.3, 0.64, n.y + bite * 0.42) * open * frame.weather.x * mix(mix(0.62, 0.34, smoothstep(0.93, 0.985, flatUp)), 1.0, thin) * snowCard * under;
-      base = mix(base, vec3f(0.6, 0.64, 0.71), snowK);
+      base = mix(base, vec3f(0.6, 0.64, 0.71) * ${SNOW_TONE('wp')}, snowK);
       n = normalize(mix(n, vec3f(bite * 0.12, 1.0, -bite * 0.1), snowK * 0.55));
     }
     if (frame.weather.y > 0.0) {
@@ -1195,18 +1331,20 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
       puddle = smoothstep(0.525, 0.575, pool) * smoothstep(0.985, 0.998, flatUp) * wetK;
       // 水面上雨点打出来的细纹
       let tick = frame.cameraPos.w * 5.0;
-      let rip = vec2f(vnoise2(wp * 11.0 + vec2f(tick, 3.0)), vnoise2(wp * 11.0 + vec2f(7.0, -tick))) - 0.5;
-      n = normalize(mix(n, vec3f(rip.x * 0.07, 1.0, rip.y * 0.07), puddle * 0.95));
+      let rip = vec2f(vnoise2(wp * 6.0 + vec2f(tick, 3.0)), vnoise2(wp * 6.0 + vec2f(7.0, -tick))) - 0.5;
+      // 离远了一个像素里装下好几道细纹，映出来的东西忽有忽无成一片噪点：按距离放平
+      let calm = 0.05 / (1.0 + 0.012 * dot(frame.cameraPos.xyz - in.worldPos, frame.cameraPos.xyz - in.worldPos));
+      n = normalize(mix(n, vec3f(rip.x * calm, 1.0, rip.y * calm), saturate(puddle * 4.0)));
       base *= 1.0 - 0.78 * puddle;
     }
-  }`
+  }${o.kind === 'splat' ? SPLAT_WET : ''}`
       : ''
   }
 
   var color = base;
   var reflectAmt = 0.0;
   ${
-    o.kind === 'pbr' || o.kind === 'pbr3'
+    o.kind === 'pbr' || o.kind === 'pbr3' || o.kind === 'splat'
       ? `if (material.params.z < 0.5) {
     // 物理着色：params2 = 粗糙度, 金属度, 非金属的反射率（F0）, 环境反射的倍数；color2.rgb = 自发光
     let v = normalize(frame.cameraPos.xyz - in.worldPos);
@@ -1217,13 +1355,23 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     let metal = saturate(material.params2.y * orm.b);
     let f0 = mix(vec3f(material.params2.z), base, metal);`
         : `var rough = clamp(material.params2.x * orm.g, 0.045, 1.0);
-    rough = mix(mix(mix(rough, min(rough, 0.4), wetK), 0.07, puddle), 0.8, snowK);
+    rough = mix(mix(mix(rough, min(rough, ${o.kind === 'splat' ? '0.52' : '0.4'}), wetK), 0.07, puddle), 0.8, snowK);
     let metal = saturate(material.params2.y * orm.b) * (1.0 - snowK);
-    let f0 = max(mix(vec3f(material.params2.z), base, metal), vec3f(max(0.03 * max(wetK, snowK), 0.24 * puddle)));`
+    let f0 = max(mix(vec3f(material.params2.z), base, metal), vec3f(max(0.03 * max(wetK, snowK), ${o.kind === 'splat' ? '0.05' : '0.24'} * puddle)));`
     }
     let diffuse = base * (1.0 - metal);
     let ao = mix(1.0, in.uvAo.z, frame.ambientSky.w) * orm.r;
-    color = pbrDirect(n, v, frame.lightDir.xyz, rough, f0, diffuse) * frame.lightColor.rgb * shadowSoft(in.worldPos, n, in.clip.xy);
+    // 树叶（roundNormals + subsurface）：一簇叶片朝哪边的都有，不能当成一整面朝着太阳的墙来照（迎光的树冠边会发白）——
+    // 直射摊匀、减半；逆着光看时透出来的那一份偏黄绿
+    let leaf = ${o.skinned ? 'false' : 'material.params5.x > 1.5 && material.params6.x > 0.0'};
+    if (leaf) {
+      let nl = dot(n, frame.lightDir.xyz);
+      let lit = saturate(nl * 0.65 + 0.35) * 0.56;
+      let through = material.params6.x * (0.5 + 1.8 * pow(saturate(dot(-v, frame.lightDir.xyz)), 4.0));
+      color = diffuse * 0.3183 * (vec3f(lit) + vec3f(0.95, 1.0, 0.3) * through) * frame.lightColor.rgb * shadowSoft(in.worldPos, n, in.clip.xy);
+    } else {
+      color = pbrDirect(n, v, frame.lightDir.xyz, rough, f0, diffuse) * frame.lightColor.rgb * shadowSoft(in.worldPos, n, in.clip.xy);
+    }
     if (frame.lightInfo.x > 0.5) { color += pbrPointLights(n, v, in.worldPos, rough, f0, diffuse); }
     let nv = max(dot(n, v), 1e-4);
     var hemi = mix(frame.ambientGround.rgb, frame.ambientSky.rgb, n.y * 0.5 + 0.5);
@@ -1231,10 +1379,22 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     if (frame.lightInfo.y > 1.5) {
       hemi = mix(hemi, textureSampleLevel(envMap, envSampler, n, frame.lightInfo.y - 2.0).rgb * frame.env.x, frame.lightInfo.z);
     }
-    let fr = f0 + (max(vec3f(1.0 - rough), f0) - f0) * pow(1.0 - nv, 5.0);
+    // 天光：看不到天的地方环境光暗下来，晒着的地面反一点光过来
+    let sk = skylightAt(in.worldPos, n);
+    hemi = hemi * sk.x + sk.yzw;
+    var fr = f0 + (max(vec3f(1.0 - rough), f0) - f0) * pow(1.0 - nv, 5.0);
+    if (frame.lightInfo.w > 0.5) {
+      // 环境反射按能量守恒的算法（Karis 的解析近似）：粗糙的面斜着看也只多一点点，不会镶一圈白边。
+      // 反射的方向被自己、被旁边的东西挡住的那一份也去掉
+      let r4 = rough * vec4f(-1.0, -0.0275, -0.572, 0.022) + vec4f(1.0, 0.0425, 1.04, -0.04);
+      let a4 = min(r4.x * r4.x, exp2(-9.28 * nv)) * r4.x + r4.y;
+      let ab = vec2f(-1.04, 1.04) * a4 + r4.zw;
+      let so = saturate(pow(nv + ao * sk.x, exp2(-16.0 * rough - 1.0)) - 1.0 + ao * sk.x);
+      fr = (f0 * ab.x + ab.y * saturate(50.0 * max(f0.r, max(f0.g, f0.b)))) * so;
+    }
     color += (diffuse * hemi + fr * envRadiance(reflect(-v, n), rough) * ${o.skinned ? 'material.params2.w' : 'max(material.params2.w, max(puddle, wetK * 0.5))'}) * ao;
     // 皮肤的透光（params6.x > 0 才算）：明暗交界往暗处多渗一截，渗过去的那一截偏红
-    if (material.params6.x > 0.0) {
+    if (material.params6.x > 0.0 && !leaf) {
       let ndlS = dot(n, frame.lightDir.xyz);
       let wrapS = saturate((ndlS + 0.45) / 1.45);
       let seep = max(wrapS * wrapS - saturate(ndlS), 0.0);
@@ -1264,7 +1424,7 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
       let gloss = 1.0 - rough;
       reflectAmt = mirror * gloss * gloss * max(fr.r, max(fr.g, fr.b)) * ao * (1.0 - fogAmount(in.worldPos));
     }
-    ${o.skinned ? '' : '// 水洼：用映出来的画面换掉这里的颜色（1 以上 = 替换，和水面一样），不是往上加\n    if (puddle > 0.05) { reflectAmt = 1.0 + 0.72 * puddle * (1.0 - fogAmount(in.worldPos)); }'}
+    ${o.skinned ? '' : '// 水洼：用映出来的画面换掉这里的颜色（1 以上 = 替换，和水面一样），不是往上加\n    if (puddle > 0.05) { reflectAmt = 1.0 + ' + (o.kind === 'splat' ? '0.3' : '0.72') + ' * puddle * (1.0 - fogAmount(in.worldPos)); }'}
   }`
       : `if (material.params.z < 0.5) {
     // 明暗分界的笔触起伏：噪声跟着物体走（蒙皮网格用静止姿势的位置）
@@ -1291,13 +1451,13 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
   }
 
   let cov = coverage(in.localPos, in.slot, in.clip.xy);
-  color = mix(color, frame.dissolveColor.rgb, cov.y);
+  color = mix(color, fxColor(inst.misc.w, frame.dissolveColor.rgb), cov.y);
   // 受击闪分两段（flash 为正 = 打中别人的闪色，为负 = 自己挨打的闪色）：
   //  平涂：向闪色混，量按 flash⁴ 走——只有最强的一两帧接近整块平涂（最多混到 shadowParams.w），退得很快；
   //  提亮：其余时间在原色上乘着加亮（flash × (1 − flash)），明暗、贴图、内部墨线都留着。
   // 一群敌人同时闪的时候不会整团抹成和纸色地面一样的平面
   let flashAmt = saturate(abs(inst.fx.x));
-  let flashTint = select(frame.flashColor.rgb, frame.hurtColor.rgb, inst.fx.x < 0.0);
+  let flashTint = fxColor(inst.misc.w >> 16u, select(frame.flashColor.rgb, frame.hurtColor.rgb, inst.fx.x < 0.0));
   let flashFlat = flashAmt * flashAmt;
   color = mix(color, flashTint, flashFlat * flashFlat * frame.shadowParams.w);
   color += color * flashTint * (flashAmt * (1.0 - flashAmt) * 2.0);
@@ -1315,10 +1475,125 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
   let idSign = select(1.0, -1.0, (inst.misc.y & 8u) != 0u);
   // 不做边缘检测（描边模式 none / hull）时第四路改放反射的量：两样不同时用
   out.gbuf = vec4f(vn, in.clip.w, select(select(0.0, reflectAmt, mode < 1.5), inst.fx.w * idSign, edgeOn));
+  // 不印投影贴花的（角色）：这一帧有贴花时第四路写成 −1 − 反射的量，贴花见了负的就跳过
+  if (frame.fxInfo.x > 0.5 && mode < 1.5 && (inst.misc.y & 16u) != 0u) { out.gbuf.a = -1.0 - reflectAmt; }
   return out;
 }
 `;
 }
+
+/** splat 的取样：挑量最大的三种料，按"量 + 高度"决胜；陡的地方换成从侧面投影的崖料 */
+const SPLAT_SAMPLE = /* wgsl */ `let gn = normalize(in.normal);
+  let wpos = in.worldPos;
+  let cuv = (wpos.xz - splat.rect.xy) * splat.rect.zw;
+  let ca = textureSample(controlA, controlSampler, cuv);
+  let cb = textureSample(controlB, controlSampler, cuv);
+  let cc = textureSample(controlC, controlSampler, cuv);
+  let gdx = dpdx(wpos);
+  let gdy = dpdy(wpos);
+  // 交界咬得不齐：一粒粒的噪声加在量上（只在两种料都有的地方起作用）
+  let bite = (vnoise2(wpos.xz * splat.misc2.x) * 0.6 + vnoise2(wpos.xz * splat.misc2.x * 2.7 + 5.1) * 0.4 - 0.5);
+  var wts = array<f32, 8>(ca.x, ca.y, ca.z, ca.w, cb.x, cb.y, cb.z, cb.w);
+  var pick = vec3i(0, 0, 0);
+  var amt = vec3f(-1.0, -1.0, -1.0);
+  for (var i = 0; i < 8; i++) {
+    let w0 = wts[i];
+    let w = w0 + bite * w0 * (1.0 - w0) * 1.6 * select(-1.0, 1.0, (i & 1) == 0);
+    if (w > amt.x) { amt = vec3f(w, amt.xy); pick = vec3i(i, pick.xy); }
+    else if (w > amt.y) { amt = vec3f(amt.x, w, amt.y); pick = vec3i(pick.x, i, pick.y); }
+    else if (w > amt.z) { amt.z = w; pick.z = i; }
+  }
+  var alb: array<vec4f, 3>;
+  var srf: array<vec4f, 3>;
+  var hs = vec3f(-9.0);
+  for (var k = 0; k < 3; k++) {
+    if (amt[k] < 0.02) { alb[k] = vec4f(0.0); srf[k] = vec4f(0.5, 0.5, 1.0, 1.0); continue; }
+    let layer = pick[k];
+    let sc = splat.scale[layer >> 2][layer & 3];
+    // 每种料转一个角度，几种料的格子不会叠在同一条线上
+    let an = f32(layer) * 0.61;
+    let rc = vec2f(cos(an), sin(an));
+    let q = vec2f(wpos.x * rc.x - wpos.z * rc.y, wpos.x * rc.y + wpos.z * rc.x) * sc;
+    let qx = vec2f(gdx.x * rc.x - gdx.z * rc.y, gdx.x * rc.y + gdx.z * rc.x) * sc;
+    let qy = vec2f(gdy.x * rc.x - gdy.z * rc.y, gdy.x * rc.y + gdy.z * rc.x) * sc;
+    // 去重复：按一层低频噪声把整张图错开着取，相邻两种错法在交界处混（按高度咬，看不出接缝）；大多数像素只取一份
+    let tn = vnoise2(wpos.xz * 0.42 + f32(layer) * 17.3) * 9.0;
+    let ti = floor(tn);
+    let tf = tn - ti;
+    let oa = vec2f(hash21(vec2f(ti, f32(layer))), hash21(vec2f(ti + 31.7, f32(layer))));
+    let ob = vec2f(hash21(vec2f(ti + 1.0, f32(layer))), hash21(vec2f(ti + 32.7, f32(layer))));
+    let second = tf > 0.5;
+    let q1 = q + select(oa, ob, tf > 0.85);
+    var a0 = textureSampleGrad(splatAlbedo, baseSampler, q1, layer, qx, qy);
+    var s0 = textureSampleGrad(splatSurface, baseSampler, q1, layer, qx, qy);
+    if (second && tf <= 0.85) {
+      let a1 = textureSampleGrad(splatAlbedo, baseSampler, q + ob, layer, qx, qy);
+      let s1 = textureSampleGrad(splatSurface, baseSampler, q + ob, layer, qx, qy);
+      let tk0 = smoothstep(0.3, 0.7, (tf - 0.5) / 0.35 + (a1.a - a0.a) * 0.6);
+      a0 = mix(a0, a1, tk0);
+      s0 = mix(s0, s1, tk0);
+    }
+    // 同一张图放大再取一遍：远看有成片的深浅，看不出一格格重复
+    let mac = textureSampleGrad(splatAlbedo, baseSampler, q * 0.137 + 0.31, layer, qx * 0.137, qy * 0.137).a;
+    a0 = vec4f(a0.rgb * splat.tint[layer >> 2][layer & 3] * mix(1.0, 0.45 + 1.1 * mac, splat.misc.w), a0.a);
+    let nl = (s0.xy * 2.0 - 1.0);
+    // 法线跟着料一起转回世界的 x、z
+    s0 = vec4f(nl.x * rc.x + nl.y * rc.y, -nl.x * rc.y + nl.y * rc.x, s0.zw);
+    alb[k] = a0;
+    srf[k] = s0;
+    hs[k] = amt[k] * 1.6 + a0.a * smoothstep(0.02, 0.25, amt[k]);
+  }
+  let top = max(hs.x, max(hs.y, hs.z)) - splat.misc.z;
+  var bw = max(hs - top, vec3f(0.0));
+  bw = bw / max(bw.x + bw.y + bw.z, 1e-4);
+  var tex = alb[0] * bw.x + alb[1] * bw.y + alb[2] * bw.z;
+  var sfc = srf[0] * bw.x + srf[1] * bw.y + srf[2] * bw.z;
+  let hBlend = tex.a;
+  let ns = material.params3.x;
+  var n = normalize(gn + vec3f(sfc.x, 0.0, sfc.y) * ns);
+  let steep = 1.0 - smoothstep(splat.misc.y - 0.12, splat.misc.y + 0.06, gn.y + bite * 0.14);
+  if (splat.misc.x >= 0.0) {
+    let cl = i32(splat.misc.x);
+    let cs = splat.scale[cl >> 2][cl & 3];
+    let tw = abs(gn.x) / max(abs(gn.x) + abs(gn.z), 1e-4);
+    let cx = textureSampleGrad(splatAlbedo, baseSampler, wpos.zy * cs, cl, gdx.zy * cs, gdy.zy * cs);
+    let cz = textureSampleGrad(splatAlbedo, baseSampler, wpos.xy * cs, cl, gdx.xy * cs, gdy.xy * cs);
+    let sx0 = textureSampleGrad(splatSurface, baseSampler, wpos.zy * cs, cl, gdx.zy * cs, gdy.zy * cs);
+    let sz0 = textureSampleGrad(splatSurface, baseSampler, wpos.xy * cs, cl, gdx.xy * cs, gdy.xy * cs);
+    let side = mix(cz, cx, tw);
+    let ss = mix(sz0, sx0, tw);
+    let nx = (sx0.xy * 2.0 - 1.0) * ns;
+    let nz = (sz0.xy * 2.0 - 1.0) * ns;
+    let cn = normalize(gn + mix(vec3f(nz.x, nz.y, 0.0), vec3f(0.0, nx.y, nx.x), tw));
+    tex = mix(tex, vec4f(side.rgb * splat.tint[cl >> 2][cl & 3], side.a), steep);
+    sfc = vec4f(sfc.xy, mix(sfc.z, ss.z, steep), mix(sfc.w, ss.w, steep));
+    n = normalize(mix(n, cn, steep));
+  }
+  tex = vec4f(tex.rgb * (cc.b * 2.0), 1.0);
+  let orm = vec3f(sfc.w, sfc.z, 0.0);`;
+
+/** splat 自己的积水、湿、雪（controlC），接在天气那一段后面：和天气的取大的 */
+const SPLAT_WET = /* wgsl */ `
+  {
+    let flatK = smoothstep(0.93, 0.985, normalize(in.normal).y);
+    let wp2 = in.worldPos.xz;
+    let sn = smoothstep(0.35, 0.6, cc.a + (hBlend - 0.5) * 0.5 + bite * 0.35) * smoothstep(0.35, 0.7, n.y);
+    base = mix(base, vec3f(0.56, 0.6, 0.68) * ${SNOW_TONE('wp2')}, sn);
+    n = normalize(mix(n, vec3f(bite * 0.16, 1.0, -bite * 0.13), sn * 0.7));
+    snowK = max(snowK, sn);
+    let w2 = saturate(cc.g + smoothstep(0.1, 0.5, cc.r) * 0.8) * (1.0 - sn);
+    base *= mix(1.0, 0.52, w2 * (1.0 - wetK));
+    wetK = max(wetK, w2);
+    // 水面的高度和料的高度比：先漫石头缝，再漫石头顶
+    let pd = smoothstep(0.0, 0.34, cc.r * 1.25 - 0.2 - hBlend * 0.75) * flatK * (1.0 - sn);
+    if (pd > 0.0) {
+      let tk = frame.cameraPos.w * 0.6;
+      let rp = vec2f(vnoise2(wp2 * 3.1 + vec2f(tk, 3.0)), vnoise2(wp2 * 3.1 + vec2f(7.0, -tk))) - 0.5;
+      n = normalize(mix(n, vec3f(rp.x * 0.035, 1.0, rp.y * 0.035), pd * 0.96));
+      base *= 1.0 - splat.misc2.y * pd;
+      puddle = max(puddle, pd);
+    }
+  }`;
 
 /** 全屏三角形顶点着色器 */
 const FULLSCREEN_VS = /* wgsl */ `
@@ -1337,7 +1612,7 @@ fn vs(@builtin(vertex_index) i: u32) -> FsIn {
 `;
 
 /** 后处理 uniform 的浮点数个数 */
-export const POST_FLOATS = 64;
+export const POST_FLOATS = 68;
 export const POST = {
   edge: 0,
   ink: 4,
@@ -1355,6 +1630,7 @@ export const POST = {
   sky: 52,
   volume: 56,
   ssr: 60,
+  local: 64,
 } as const;
 
 /** 后处理的绑定。第二张贴图：合成遍是 G 缓冲，最终遍是泛光 */
@@ -1375,7 +1651,8 @@ struct Post {
   ao: vec4f,             // 环境遮蔽：强度（0 = 关）, 半径（米）, 多远之外不算（米）, 接触阴影的强度（0 = 关）
   sky: vec4f,            // 天空：把环境贴图画在没有东西的像素上的亮度（0 = 不画，留清屏色）, 屏幕扭曲的强度倍数（0 = 这一帧没有扭曲，最终遍不取偏移缓冲）, 星星的亮度, 遮蔽算法线时跨几个像素（aoStep）
   volume: vec4f,         // 体积光：强度（0 = 关）, 最远算到多远（米）, 前向散射的偏向 g（0 均匀 … 0.9 只在逆光处亮）, 雾顶的高度（米，0 = 不随高度变）
-  ssr: vec4f,            // 屏幕空间反射：强度（0 = 关）, 反射线最远走多远（米）, 画面里的东西当多厚（米）, 未用
+  ssr: vec4f,            // 屏幕空间反射：强度（0 = 关）, 反射线最远走多远（米）, 画面里的东西当多厚（米）, 小半径遮蔽的强度（0 = 关）
+  local: vec4f,          // 局部曝光：中灰以下压掉多少反差, 中灰以上压掉多少, 最多几档, 小半径遮蔽的半径（米）
 };
 @group(1) @binding(0) var colorTex: texture_2d<f32>;
 @group(1) @binding(1) var ${second}: texture_2d<f32>;
@@ -1440,7 +1717,28 @@ fn ambientOcclusion(uv: vec2f, fragPos: vec2f) -> f32 {
     let h = max((dot(n, v) - slack) / max(dist, 1e-4) - 0.12, 0.0);
     occ += h * saturate(1.0 - dist / (radius * 1.5));
   }
-  return saturate(1.0 - post.ao.x * occ / 10.0 * 2.2);
+  var open = saturate(1.0 - post.ao.x * occ / 10.0 * 2.2);
+  // 小半径的那一圈（缺省关）：只在近处，十几厘米以内的凹处
+  let near = post.ssr.w * saturate((24.0 + p.z) / 8.0);
+  if (near > 0.0) {
+    let small = post.local.w;
+    let suvR = vec2f(frame.proj[0][0], frame.proj[1][1]) * (0.5 * small * c);
+    var fine = 0.0;
+    for (var i = 0; i < 8; i++) {
+      let fi = f32(i) + 0.5;
+      let th = fi * 2.3999632 + a * 1.7;
+      let suv = uv + vec2f(cos(th), sin(th)) * sqrt(fi / 8.0) * suvR;
+      let sd = textureSampleLevel(gbufTex, linearSampler, suv, 0.0).b;
+      if (sd <= 0.0) { continue; }
+      let v = viewAt(suv, sd) - p;
+      let dist = length(v);
+      // 半精度深度一级的高差不算
+      let h = max((dot(n, v) + p.z / 1024.0) / max(dist, 1e-4) - 0.1, 0.0);
+      fine += h * saturate(1.0 - dist / (small * 1.5));
+    }
+    open *= saturate(1.0 - near * fine / 8.0 * 2.0);
+  }
+  return open;
 }
 /** 视图空间的一点 → 屏幕 uv */
 fn uvOf(p: vec3f) -> vec2f {
@@ -1517,7 +1815,8 @@ fn screenReflection(uv: vec2f, fragPos: vec2f, g: vec4f) -> vec4f {
     if (sd > 0.0) {
       // 正 = 反射线已经到了画面里那个表面的后面
       let behind = -q.z - 1.0 / sd;
-      if (behind > 0.0 && behind < post.ssr.z + stepLen) {
+      // 越远当得越厚：远处的反射线常从树缝里漏到墙后头，漏掉的那一点会露出亮天，成片闪点
+      if (behind > 0.0 && behind < post.ssr.z * (1.0 - q.z * 0.04) + stepLen) {
         var lo = prevT;
         var hi = t;
         for (var k = 0; k < 5; k++) {
@@ -1610,11 +1909,37 @@ fn fs(in: FsIn) -> @location(0) vec4f {
   if (post.ao.w > 0.0) { color *= 1.0 - 0.5 * post.ao.w * contactShadow(in.uv, in.pos.xy); }
   // 屏幕空间反射：强度为 0（缺省）时不走；只在不做边缘检测时有（G 缓冲的第四路那时放的是反射的量）
   if (post.ssr.x > 0.0 && frame.outline.z < 1.5) {
-    let g = textureSampleLevel(gbufTex, linearSampler, in.uv, 0.0);
+    var g = textureSampleLevel(gbufTex, linearSampler, in.uv, 0.0);
+    if (g.a < -0.5) { g.a = -1.0 - g.a; } // 不印贴花的记号：还原成反射的量
+    // 水和岸上东西交界的像素：多重采样把水的量（大于 1）平均到了 1 以下。旁边是水就按水算，量按占了几成折算
+    var part = 1.0;
+    if (g.a > 0.002 && g.a <= 1.0) {
+      let e = 1.0 / vec2f(textureDimensions(gbufTex));
+      var w = textureSampleLevel(gbufTex, linearSampler, in.uv + vec2f(e.x, 0.0), 0.0);
+      let w1 = textureSampleLevel(gbufTex, linearSampler, in.uv - vec2f(e.x, 0.0), 0.0);
+      let w2 = textureSampleLevel(gbufTex, linearSampler, in.uv + vec2f(0.0, e.y), 0.0);
+      let w3 = textureSampleLevel(gbufTex, linearSampler, in.uv - vec2f(0.0, e.y), 0.0);
+      if (w1.a > w.a) { w = w1; }
+      if (w2.a > w.a) { w = w2; }
+      if (w3.a > w.a) { w = w3; }
+      if (w.a > 1.0) { part = g.a / w.a; g = w; }
+    }
     if (g.a > 0.002 && g.b > 0.0) {
       let sr = screenReflection(in.uv, in.pos.xy, g);
       // 量大于 1 的是水面（量 − 1 是菲涅耳）：水自己已经映了天，打中岸、树的地方用映到的颜色把天换掉，不是再加一层
-      if (g.a > 1.0) { let k = saturate(g.a - 1.0) * min(post.ssr.x, 1.0); color = color * (1.0 - k * sr.a) + sr.rgb * k; }
+      if (g.a > 1.0) {
+        // color 里已经有 k 份天：打中的地方把那一份天扣掉、换成映到的东西（不扣的话倒影上总蒙着一层亮天）
+        let k = saturate(g.a - 1.0) * min(post.ssr.x, 1.0) * part;
+        var sky = vec3f(0.0);
+        if (sr.a > 0.0 && frame.lightInfo.y > 0.5) {
+          let wn = (frame.invView * vec4f(g.xy, sqrt(max(1.0 - dot(g.xy, g.xy), 0.0)), 0.0)).xyz;
+          let wv = normalize((frame.invView * vec4f((in.uv.x * 2.0 - 1.0) / frame.proj[0][0], (1.0 - in.uv.y * 2.0) / frame.proj[1][1], -1.0, 0.0)).xyz);
+          var rd = reflect(wv, wn);
+          rd.y = abs(rd.y) + 0.02;
+          sky = textureSampleLevel(envMap, envSampler, normalize(rd), 2.0).rgb;
+        }
+        color = max(color - sky * (k * sr.a), color * (1.0 - k * sr.a) * 0.35) + sr.rgb * k;
+      }
       else { color += sr.rgb * (g.a * post.ssr.x); }
     }
   }
@@ -1695,6 +2020,7 @@ fn fs(in: FsIn) -> @location(0) vec4f {
 /** 最终遍：屏幕扭曲、叠泛光、曝光、色调映射、调色（向色板的墨与纸靠拢）、暗角、抖动、sRGB 编码 */
 export const FINAL_SHADER = /* wgsl */ `${FRAME_STRUCT}${postBindings('bloomTex')}
 @group(2) @binding(0) var distortTex: texture_2d<f32>;
+@group(2) @binding(1) var localTex: texture_2d<f32>;
 ${NOISE}${FULLSCREEN_VS}
 fn softClip(x: vec3f) -> vec3f {
   // 0.75 以下原样通过，保住色板颜色；以上平滑压到 1
@@ -1705,6 +2031,22 @@ fn softClip(x: vec3f) -> vec3f {
 /** ACES 的拟合式（Narkowicz）：暗部保对比，高光慢慢卷到 1 */
 fn filmic(x: vec3f) -> vec3f {
   return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+}
+/**
+ * AgX（Troy Sobotka；这里用 Benjamin Wrensch 的解析近似）：高光慢慢褪成白、暗部留得住层次，鲜艳的颜色不会冲成纯色块。
+ * 后面跟一点"提神"的调色（对比、饱和），不然偏灰。返回线性
+ */
+fn agx(x: vec3f) -> vec3f {
+  let into = mat3x3f(0.842479062253094, 0.0423282422610123, 0.0423756549057051, 0.0784335999999992, 0.878468636469772, 0.0784336, 0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+  let back = mat3x3f(1.19687900512017, -0.0528968517574562, -0.0529716355144438, -0.0980208811401368, 1.15190312990417, -0.0980434501171241, -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+  let v = saturate((log2(max(into * x, vec3f(1e-10))) + 12.47393) / 16.5);
+  let v2 = v * v;
+  let v4 = v2 * v2;
+  var c = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
+  c = pow(max(c, vec3f(0.0)), vec3f(1.14));
+  let l = dot(c, vec3f(0.2126, 0.7152, 0.0722));
+  c = back * (l + (c - l) * 1.16);
+  return pow(saturate(c), vec3f(2.2));
 }
 fn toSrgb(c: vec3f) -> vec3f {
   let lo = c * 12.92;
@@ -1753,14 +2095,32 @@ fn fs(in: FsIn) -> @location(0) vec4f {
   var c: vec3f;
   // 屏幕扭曲（冲击波、热浪）：取场景颜色之前把坐标按偏移缓冲偏一下。这一帧没有扭曲时（sky.y = 0）不取，画面和原来逐像素相同
   var uv = in.uv;
-  if (post.sky.y > 0.0) { uv += textureSampleLevel(distortTex, linearSampler, in.uv, 0.0).rg * post.sky.y; }
+  if (post.sky.y > 0.0) {
+    // 贴着画面边的地方不偏：再偏就取到画面外面，边上会拖出一排条纹
+    let rim = min(in.uv, vec2f(1.0) - in.uv);
+    uv += textureSampleLevel(distortTex, linearSampler, in.uv, 0.0).rg * post.sky.y * smoothstep(0.0, 0.08, min(rim.x, rim.y));
+  }
   // 主遍 1 采样时在这里做 FXAA；4 采样（缺省）不走，画面和原来逐像素相同
   if (post.vignette.w > 0.5) { c = fxaa(uv); } else { c = textureSampleLevel(colorTex, linearSampler, uv, 0.0).rgb; }
   // 泛光：强度为 0 时不取（这一遍按画布的分辨率跑，手机上是三百万像素：省一次取样）；画面和没有泛光时逐像素相同
   if (post.misc.y > 0.0) { c += textureSampleLevel(bloomTex, linearSampler, uv, 0.0).rgb * post.misc.y; }
   c *= post.grade.x;
+  // 局部曝光：小图里是亮度（取对数）的均值和平方的均值。方差大的地方（檐口和天的交界）大块明暗就取自己，不冒光晕；
+  // 方差小的地方取周围的均值，材质上的细节原样留着
+  if (post.local.x > 0.0 || post.local.y > 0.0) {
+    let m = textureSampleLevel(localTex, linearSampler, uv, 0.0).xy;
+    let l = log2(max(dot(c, vec3f(0.2126, 0.7152, 0.0722)), 1e-4));
+    let ex = log2(max(post.grade.x, 1e-4));
+    let spread = max(m.y - m.x * m.x, 0.0);
+    let a = spread / (spread + 0.8);
+    let away = mix(m.x + ex, l, a) + 2.47; // 离中灰（0.18）几档
+    let shift = -away * select(post.local.y, post.local.x, away < 0.0);
+    // 越靠近上限越慢，不是一刀切；全黑的地方（夜里的天）不硬提
+    let most = max(post.local.z, 1e-3);
+    c *= exp2(most * tanh(shift / most) * smoothstep(-12.0, -8.0, away));
+  }
   // misc.w > 0.5：电影式的色调映射（PBR 的画面高光能到几十，软夹会糊成一片白）；缺省还是软夹，画面和原来逐像素相同
-  if (post.misc.w > 0.5) { c = filmic(c); } else { c = softClip(c); }
+  if (post.misc.w > 1.5) { c = agx(c); } else if (post.misc.w > 0.5) { c = filmic(c); } else { c = softClip(c); }
   let luma = dot(c, vec3f(0.2126, 0.7152, 0.0722));
   var sat = post.grade.z;
   // 留色（黑白的画面里只留朱砂）：色相离 keep.rgb 不到半宽、又够鲜艳的像素，饱和度换成 misc.z。
@@ -1815,14 +2175,22 @@ struct VIn {
   @builtin(vertex_index) vertex: u32,
   @location(0) posRadius: vec4f,   // xyz 中心, w 半径（米）
   @location(1) shape: vec4f,       // 环宽占半径的几成（0 = 团）, 强度, 进度 0–1, 环的起始半径占几成
-  @location(2) misc: vec4f,        // 1 = 躺在水平面上, 其余未用
+  @location(2) misc: vec4f,        // 1 = 躺在水平面上, 热浪的团数（0 = 不是热浪；shape.w 改当高宽比）, 飘了多高, 种子
 };
 struct VOut {
   @builtin(position) clip: vec4f,
   @location(0) local: vec2f,
   @location(1) @interpolate(flat) centre: vec2f,
   @location(2) @interpolate(flat) shape: vec4f,
+  @location(3) @interpolate(flat) heat: vec4f,   // 团数, 飘了多高, 种子, 半径在屏幕上有多高（占画面高的几成）
 };
+fn heatNoise(p: vec2f) -> f32 {
+  let i = floor(p);
+  let f = p - i;
+  let u = f * f * (3.0 - 2.0 * f);
+  let h = fract(sin(vec4f(0.0, 1.0, 57.0, 58.0) + i.x + i.y * 57.0) * 4371.853);
+  return mix(mix(h.x, h.y, u.x), mix(h.z, h.w, u.x), u.y) - 0.5;
+}
 @vertex
 fn vs(in: VIn) -> VOut {
   var corners = array<vec2f, 4>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(1.0, 1.0));
@@ -1833,6 +2201,7 @@ fn vs(in: VIn) -> VOut {
     ax = vec3f(1.0, 0.0, 0.0);
     ay = vec3f(0.0, 0.0, 1.0);
   }
+  if (in.misc.y > 0.0) { ay = ay * in.shape.w; }
   let world = in.posRadius.xyz + (ax * corner.x + ay * corner.y) * in.posRadius.w;
   let centre = frame.viewProj * vec4f(in.posRadius.xyz, 1.0);
   var out: VOut;
@@ -1840,6 +2209,7 @@ fn vs(in: VIn) -> VOut {
   out.local = corner;
   out.centre = centre.xy / max(centre.w, 1e-5) * vec2f(0.5, -0.5) + vec2f(0.5);
   out.shape = in.shape;
+  out.heat = vec4f(in.misc.yzw, in.posRadius.w * frame.proj[1][1] * 0.5 / max(centre.w, 1e-5));
   return out;
 }
 @fragment
@@ -1847,6 +2217,13 @@ fn fs(in: VOut) -> @location(0) vec4f {
   let r = length(in.local);
   if (r >= 1.0) { discard; }
   let t = in.shape.z;
+  if (in.heat.x > 0.0) {
+    // 热浪：两层往上飘的噪声各管一个方向，横着抖得多、竖着少；底下劲大、往上散掉
+    let q = vec2f(in.local.x, in.local.y * in.shape.w - in.heat.y) * in.heat.x * 0.5 + in.heat.z;
+    let n = vec2f(heatNoise(q) + heatNoise(q * 2.1 + 5.0) * 0.5, heatNoise(q + 31.0) + heatNoise(q * 2.1 + 47.0) * 0.5);
+    let k = smoothstep(1.0, 0.45, r) * smoothstep(1.0, -0.4, in.local.y) * sqrt(1.0 - t);
+    return vec4f(n * vec2f(frame.viewport.y / frame.viewport.x, 0.6) * (k * in.shape.y * in.heat.w), 0.0, 0.0);
+  }
   var p = 0.0;
   if (in.shape.x > 0.0) {
     // 环：先快后慢扩到最大半径；x·e^(−x²) 的峰值是 0.4289，乘回 1
@@ -1900,7 +2277,12 @@ fn fxSample(rect: vec4f, info: vec4f, uv: vec2f, frame: f32, lod: f32) -> f32 {
 `;
 
 /** 特效遍共用：手动深度测试 + 软粒子（和已解析的 1/深度 比）+ 特效贴图 */
-const FX_COMMON = /* wgsl */ `${FRAME_STRUCT}
+/** 只要 G 缓冲、噪声和雾，不取特效图集的那一种（贴花的光照遍：第 2 组另有用处） */
+export const FX_SCREEN = /* wgsl */ `${FRAME_STRUCT}
+@group(1) @binding(0) var gbufTex: texture_2d<f32>;
+${NOISE}${FOG}
+`;
+export const FX_COMMON = /* wgsl */ `${FRAME_STRUCT}
 @group(1) @binding(0) var gbufTex: texture_2d<f32>;
 ${fxTexBindings(2)}
 ${NOISE}${FOG}
@@ -2039,22 +2421,60 @@ fn fs(in: VOut) -> @location(0) vec4f {
 }
 `;
 
+/** 半透的烟尘怎么受光（受光的粒子、特效网格共用；要先有 SHADOW_BINDINGS 和 LIGHTING） */
+export const SMOKE_LIGHT = /* wgsl */ `
+/**
+ * 烟尘受的光（没乘自己的颜色）。烟是半透的：朝光的一面亮、背光的一面也透一点（包裹式漫反射），逆着光看边上发亮（前向散射）。
+ * p 是这个像素在"烟球"表面上的位置，n 是假法线，v 朝镜头，thin 0..1 = 这里有多薄（薄的地方才透光）
+ */
+fn smokePhase(n: vec3f, l: vec3f, v: vec3f, thin: f32) -> f32 {
+  let w = saturate((dot(n, l) + 0.55) / 1.55);
+  let back = saturate(-dot(v, l));
+  return w * w * 0.9 + 0.08 + back * back * back * thin * 0.8;
+}
+fn smokeLight(p: vec3f, n: vec3f, v: vec3f, thin: f32) -> vec3f {
+  var vis = 1.0;
+  if (frame.ambientGround.w > 0.5) {
+    let sp = shadowPick(p, vec3f(0.0), 0);
+    if (sp.layer >= 0) { vis = textureSampleCompareLevel(shadowMap, shadowSampler, sp.uv, sp.layer, sp.depth); }
+  }
+  let sk = skylightAt(p, n);
+  var sum = mix(frame.ambientGround.rgb, frame.ambientSky.rgb, n.y * 0.5 + 0.5) * sk.x + sk.yzw;
+  sum += frame.lightColor.rgb * (vis * smokePhase(n, frame.lightDir.xyz, v, thin));
+  if (frame.lightInfo.x > 0.5) {
+    let cell = lightCell(p);
+    for (var j = 0u; j < cell.y; j++) {
+      let l = pointLightData[lightGridData[cell.x + j]];
+      let d = l.posRadius.xyz - p;
+      let d2 = dot(d, d);
+      let k = saturate(1.0 - d2 / (l.posRadius.w * l.posRadius.w));
+      if (k <= 0.0) { continue; }
+      var lit = 1.0;
+      if (l.color.w > 0.5) { let slot = u32(l.color.w - 0.5); lit = mix(1.0, pointShadowTap(slot, -d), frame.pointShadow[slot].z); }
+      sum += l.color.rgb * (k * k * smokePhase(n, d * inverseSqrt(max(d2, 1e-6)), v, thin)) * lit;
+    }
+  }
+  return sum;
+}
+`;
+
 /**
  * 粒子实例的浮点数个数：位置 3 + 尺寸 1, 颜色 4, 拉伸方向 3 + 拉伸长度 1, 参数 4（旋转, 形状, 叠加比例, 归一化年龄）,
  * 贴图 4（格子编号（< 0 = 解析形状）, 序列帧（0 静帧；> 0 一生放这么多遍；< 0 循环这么多遍）, 侵蚀的起点（< 0 = 不侵蚀）, 朝向（0 朝相机 1 贴地）），
  * 芯色 4（rgb, 没用）。M5 特效优化 E1。
+ * 受光 4（受光程度 0..1（0 = 不受光，老样子）, 贴近场景多深开始隐（米；< 0 = 缺省）, 芯色自己发光（1 = 芯色不吃光）, 浓淡起伏当法线用多少）。
  */
-export const PARTICLE_INSTANCE_FLOATS = 24;
+export const PARTICLE_INSTANCE_FLOATS = 28;
 
-export const PARTICLE_SHADER = /* wgsl */ `${FX_COMMON}${SHADOW_BINDINGS}
-struct VIn {
+export const PARTICLE_SHADER = /* wgsl */ `${FX_COMMON}${SHADOW_BINDINGS}${LIGHTING}${SMOKE_LIGHT}struct VIn {
   @builtin(vertex_index) vertex: u32,
   @location(0) posSize: vec4f,
   @location(1) color: vec4f,
   @location(2) stretch: vec4f,   // xyz 世界空间拉伸方向, w 拉伸长度（米）
-  @location(3) params: vec4f,    // 旋转, 形状(0 圆点 1 火星 2 墨团), 叠加比例, 归一化年龄
+  @location(3) params: vec4f,    // 旋转, 形状(0 圆点 1 火星 2 墨团 3 叶子), 叠加比例, 归一化年龄
   @location(4) sprite: vec4f,    // 格子编号（< 0 解析形状）, 序列帧, 侵蚀起点, 朝向
   @location(5) core: vec4f,      // 芯色 rgb
+  @location(6) light: vec4f,     // 受光程度, 软边深度（< 0 缺省）, 芯色发光, 起伏
 };
 struct VOut {
   @builtin(position) clip: vec4f,
@@ -2066,6 +2486,9 @@ struct VOut {
   @location(5) @interpolate(flat) core: vec4f,
   @location(6) @interpolate(flat) rect: vec4f,
   @location(7) @interpolate(flat) info: vec4f,
+  @location(8) @interpolate(flat) light: vec4f,
+  @location(9) @interpolate(flat) axisX: vec4f,    // 四边形的横轴、纵轴（世界空间的单位向量，已经转过）；w = 半径
+  @location(10) @interpolate(flat) axisY: vec4f,
 };
 @vertex
 fn vs(in: VIn) -> VOut {
@@ -2085,6 +2508,7 @@ fn vs(in: VIn) -> VOut {
     ax = vec3f(1.0, 0.0, 0.0);
     ay = vec3f(0.0, 0.0, 1.0);
   }
+  var spun = vec2f(1.0, 0.0);
   if (in.stretch.w > 0.0 && !lying) {
     // 沿速度方向拉长：长轴取速度在屏幕平面上的投影
     let d = in.stretch.xyz - fwd * dot(in.stretch.xyz, fwd);
@@ -2101,6 +2525,7 @@ fn vs(in: VIn) -> VOut {
     let cr = cos(in.params.x);
     let sr = sin(in.params.x);
     corner = vec2f(corner.x * cr - corner.y * sr, corner.x * sr + corner.y * cr);
+    spun = vec2f(cr, sr);
   }
   let world = in.posSize.xyz + ax * corner.x * sx + ay * corner.y * sy;
   var out: VOut;
@@ -2111,6 +2536,9 @@ fn vs(in: VIn) -> VOut {
   out.worldPos = world;
   out.sprite = in.sprite;
   out.core = vec4f(in.core.rgb, in.sprite.w);
+  out.light = in.light;
+  out.axisX = vec4f(ax * spun.x + ay * spun.y, in.posSize.w);
+  out.axisY = vec4f(ay * spun.x - ax * spun.y, select(0.0, 1.0, lying));
   out.rect = vec4f(0.0);
   out.info = vec4f(0.0);
   if (in.sprite.x > -0.5) {
@@ -2127,8 +2555,10 @@ fn vs(in: VIn) -> VOut {
 }
 @fragment
 fn fs(in: VOut) -> @location(0) vec4f {
+  let dv = max(fwidth(in.uv.y), 0.02);
   var a = 0.0;
   var rgb = in.color.rgb;
+  var hot = 0.0;   // 芯色占几成（受光的粒子里芯可以自己发光）
   if (in.sprite.x > -0.5) {
     // 贴图粒子：亮度 = 浓度。序列帧相邻两帧混一下（36 帧当 72 帧用）；侵蚀从薄处开始没
     let uv = in.uv * 0.5 + 0.5;
@@ -2152,7 +2582,8 @@ fn fs(in: VOut) -> @location(0) vec4f {
       a = m;
     }
     // 芯色：靠中心、浓的地方（火团的金芯、星芒的白芯）
-    rgb = mix(in.color.rgb, in.core.rgb, (1.0 - smoothstep(0.15, 0.75, length(in.uv))) * smoothstep(0.35, 0.8, m));
+    hot = (1.0 - smoothstep(0.15, 0.75, length(in.uv))) * smoothstep(0.35, 0.8, m);
+    rgb = mix(in.color.rgb, in.core.rgb, hot);
   } else {
     let r = length(in.uv);
     let shape = in.params.y - select(0.0, 8.0, in.params.y > 7.0);
@@ -2162,6 +2593,12 @@ fn fs(in: VOut) -> @location(0) vec4f {
       // 火星：细长的亮芯
       a = (1.0 - smoothstep(0.0, 1.0, abs(in.uv.y) * 1.2)) * (1.0 - smoothstep(0.6, 1.0, abs(in.uv.x)));
       a = a * a;
+    } else if (shape > 2.5) {
+      // 叶子：两头尖的一片，中间一道梗；翻着面，宽窄跟着转角变，背面暗一点
+      let turn = sin(in.params.x * 1.7 + 0.6);
+      let wide = (1.0 - in.uv.x * in.uv.x) * mix(0.1, 0.5, abs(turn));
+      a = 1.0 - smoothstep(wide - dv, wide + dv, abs(in.uv.y));
+      rgb *= select(0.72, 1.0, turn > 0.0) * (1.0 - 0.25 * (1.0 - smoothstep(0.0, 0.07, abs(in.uv.y))));
     } else {
       // 墨团：边缘被噪声啃过的圆，随年龄散开
       let n = vnoise2(in.uv * 2.6 + vec2f(in.params.x * 7.0)) * 0.7 + vnoise2(in.uv * 6.5 + vec2f(in.params.x * 3.0)) * 0.3;
@@ -2170,8 +2607,31 @@ fn fs(in: VOut) -> @location(0) vec4f {
   }
   a *= in.color.a;
   if (in.params.y > 7.0) { a *= skyOpen(in.worldPos); } // 雨、雪：屋檐底下和屋里没有
-  a *= depthFade(in.clip.xy, in.clip.w, select(0.25, 0.05, in.core.w > 0.5));
+  a *= depthFade(in.clip.xy, in.clip.w, select(select(0.25, 0.05, in.core.w > 0.5), in.light.y, in.light.y > 0.0));
   a *= 1.0 - fogAmount(in.worldPos);
+  // 受光：四边形当成一个鼓起来的球面，贴图的浓淡再给它添一点疙瘩（浓的地方鼓、薄的地方凹）。看不见的像素不算
+  if (in.light.x > 0.0 && a > 0.002) {
+    let r2 = min(dot(in.uv, in.uv), 1.0);
+    let v = normalize(frame.cameraPos.xyz - in.worldPos);
+    let face = select(v, vec3f(0.0, 1.0, 0.0), in.axisY.w > 0.5);
+    var s = in.uv;
+    if (in.light.w > 0.0 && in.sprite.x > -0.5) {
+      let uv = in.uv * 0.5 + 0.5;
+      let e = 0.045;
+      var f = 0.0;
+      if (in.sprite.y > 1e-3) { f = floor(min(in.params.w * in.sprite.y, 1.0) * (max(in.info.w, 1.0) - 1.0)); }
+      if (in.sprite.y < -1e-3) { f = floor(fract(in.params.w * -in.sprite.y) * max(in.info.w, 1.0)); }
+      let lod = in.sprite.w + 1.0;
+      let gx = fxSample(in.rect, in.info, uv + vec2f(e, 0.0), f, lod) - fxSample(in.rect, in.info, uv - vec2f(e, 0.0), f, lod);
+      let gy = fxSample(in.rect, in.info, uv + vec2f(0.0, e), f, lod) - fxSample(in.rect, in.info, uv - vec2f(0.0, e), f, lod);
+      s = s * 0.7 - vec2f(gx, gy) * in.light.w * 2.2;
+    }
+    let bulge = sqrt(max(1.0 - r2, 0.0));
+    let n = normalize(in.axisX.xyz * s.x + in.axisY.xyz * s.y + face * max(bulge, 0.25));
+    let p = in.worldPos + face * (bulge * in.axisX.w * 0.6);
+    let shade = smokeLight(p, n, v, 1.0 - saturate(a));
+    rgb = mix(rgb, mix(in.color.rgb * shade, in.core.rgb * mix(shade, vec3f(1.0), in.light.z), hot), in.light.x);
+  }
   return vec4f(rgb * a, a * (1.0 - in.params.z));
 }
 `;
@@ -3392,6 +3852,35 @@ fn fsUp(in: FsIn) -> @location(0) vec4f {
            + tap(in.uv + vec2f(-h.x, -h.y)) + tap(in.uv + vec2f(h.x, -h.y))) * 2.0;
   return vec4f(sum / 12.0, 1.0);
 }
+/** 局部曝光的小图（八分之一）：亮度取对数，存值和平方 */
+@fragment
+fn fsLocal(in: FsIn) -> @location(0) vec4f {
+  let t = 1.0 / vec2f(textureDimensions(src));
+  var sum = vec2f(0.0);
+  for (var y = 0; y < 4; y++) {
+    for (var x = 0; x < 4; x++) {
+      let c = tap(in.uv + (vec2f(f32(x), f32(y)) * 2.0 - 3.0) * t);
+      let l = clamp(log2(max(dot(c, vec3f(0.2126, 0.7152, 0.0722)), 1e-4)), -13.0, 6.0);
+      sum += vec2f(l, l * l);
+    }
+  }
+  return vec4f(sum / 16.0, 0.0, 1.0);
+}
+fn wide(uv: vec2f, axis: vec2f) -> vec4f {
+  let t = axis / vec2f(textureDimensions(src));
+  var sum = vec2f(0.0);
+  var w = 0.0;
+  for (var i = -7; i <= 7; i++) {
+    let k = exp(-f32(i * i) / 24.0);
+    sum += textureSampleLevel(src, smp, uv + t * f32(i) * 1.6, 0.0).xy * k;
+    w += k;
+  }
+  return vec4f(sum / w, 0.0, 1.0);
+}
+@fragment
+fn fsLocalH(in: FsIn) -> @location(0) vec4f { return wide(in.uv, vec2f(1.0, 0.0)); }
+@fragment
+fn fsLocalV(in: FsIn) -> @location(0) vec4f { return wide(in.uv, vec2f(0.0, 1.0)); }
 `;
 
 // ───────────────────────── 水面 ─────────────────────────
@@ -3500,6 +3989,7 @@ struct StrandOut {
 
 @fragment
 fn fs(in: VsOut) -> StrandOut {
+  lightJitter = ign(in.clip.xy);
   var out: StrandOut;
   out.gbuf = vec4f(0.0);
   // 覆盖率：细过一个像素的发丝、发梢按比例只盖住一部分采样点，盖哪几个逐像素逐根随机挑。
@@ -3569,7 +4059,8 @@ fn fs(in: VsOut) -> StrandOut {
   if (frame.lightInfo.y > 1.5) {
     hemi = mix(hemi, textureSampleLevel(envMap, envSampler, N, frame.lightInfo.y - 2.0).rgb * frame.env.x, frame.lightInfo.z);
   }
-  color += base * hemi * selfAmb;
+  let sk = skylightAt(in.worldPos, N);
+  color += base * (hemi * sk.x + sk.yzw) * selfAmb;
   if (frame.lightInfo.x > 0.5) { color += base * (1.0 + lum) * pointLights(N, in.worldPos) * selfDir; }
   // 受击闪：和网格同一个式子（平涂按 flash⁴，其余时间在原色上提亮）
   if (strands.more2.w != 0.0) {
@@ -3582,7 +4073,7 @@ fn fs(in: VsOut) -> StrandOut {
   color = mix(color, frame.fogColor.rgb, fogAmount(in.worldPos));
   out.color = vec4f(color, 1.0);
   // 法线和视深也写进去：后期按视深分天空和物体（0 = 天空），不写的话超出头皮轮廓的那一圈发丝和发髻会被当成天空盖掉一半
-  out.gbuf = vec4f((frame.view * vec4f(N, 0.0)).xy, in.clip.w, 0.0);
+  out.gbuf = vec4f((frame.view * vec4f(N, 0.0)).xy, in.clip.w, select(0.0, -1.0, frame.fxInfo.x > 0.5 && frame.outline.z < 1.5));
   return out;
 }
 `;
@@ -3635,7 +4126,7 @@ struct Water {
   foamShape: vec4f,  // 白边宽（米）, 浪线道数, 浪线间距（米）, 浪线速度（道 / 秒）
   foamMore: vec4f,   // 碎的程度, 涟漪的圈距（米）, 涟漪强度, 写实倒影的量（0 = 掠射角往固定的天光色走）
   wave: vec4f,       // 波高（米）, 波长（米）, 波速（米 / 秒）, 法线夸张
-  detail: vec4f,     // 细节法线的频率（每米）, 强度, 流速, 未用
+  detail: vec4f,     // 细节法线的频率（每米）, 强度, 流速, 灯火倒影的量（0 = 不算）
   light: vec4f,      // 高光阈值（比平水面多偏多少）, 高光强度, 碎光密度, 碎光强度
   wet: vec4f,        // 湿沙带宽（米）, 压暗, 反光, 水边渐隐的宽（米，0 = 不渐隐）
   caustic: vec4f,    // rgb 焦散色, a 强度
@@ -3869,6 +4360,31 @@ fn fs(in: VOut) -> FsOut {
     rd.y = abs(rd.y) + 0.02;
     let sky = textureSampleLevel(envMap, envSampler, normalize(rd), 0.0).rgb;
     wc = mix(wc, sky, fresEnv * envK);
+  }
+  // 灯火：落在波纹上的一条碎光，加上照进浑水里的一点亮（补光不算倒影）
+  if (water.detail.w > 0.0 && frame.lightInfo.x > 0.5) {
+    let cell = lightCell(in.world);
+    let nl2 = normalize(vec3f(n.x * 1.6, n.y, n.z * 1.6));
+    var glow = vec3f(0.0);
+    for (var j = 0u; j < cell.y; j++) {
+      let l = pointLightData[lightGridData[cell.x + j]];
+      let d = l.posRadius.xyz - in.world;
+      let d2 = dot(d, d);
+      let k = saturate(1.0 - d2 / (l.posRadius.w * l.posRadius.w));
+      if (k <= 0.0) { continue; }
+      let L = d * inverseSqrt(max(d2, 1e-6));
+      let nl = saturate(dot(n, L));
+      var g = body * nl * 1.5;
+      if (l.color.w > -0.5) {
+        let h = normalize(V + L);
+        let nh = saturate(dot(nl2, h));
+        let q = nh * nh * (0.0225 - 1.0) + 1.0;
+        let fr = 0.02 + 0.98 * pow(1.0 - saturate(dot(V, h)), 5.0);
+        g += vec3f(min(0.0225 / (q * q) * 0.25 * fr / max(dot(n, V), 0.2), 6.0)) * step(0.001, nl);
+      }
+      glow += g * l.color.rgb * (k * k);
+    }
+    wc += glow * water.detail.w;
   }
   // 静水的水边：最浅的一段慢慢透出来（颜色是预乘的，连倒影一起淡）
   let edgeK = select(1.0, smoothstep(0.0, max(water.wet.w, 1e-3), dt), water.wet.w > 0.0);

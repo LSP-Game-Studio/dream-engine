@@ -2,11 +2,13 @@
 // 材质和网格共用一个 id 计数（批次的键和排序用），所以放在同一个文件里。
 import type { AlphaMode, AssetSource, Bounds, ClipData, Rgba, SkeletonData, Vec3 } from '@dream/format';
 import type { MaterialKind } from './settings';
-import { MATERIAL_FLOATS } from './shaders';
+import { MATERIAL_FLOATS, SPLAT_FLOATS } from './shaders';
 
 export interface Texture {
   readonly texture: GPUTexture;
   readonly view: GPUTextureView;
+  /** 还没到（Renderer.deferTextures）：现在的 texture、view 是占位的白图，这个 promise 完了才是真的。用它的材质会自己换上 */
+  readonly pending?: Promise<void> | undefined;
 }
 
 export interface MaterialOptions {
@@ -75,6 +77,53 @@ export interface MaterialOptions {
   sway?: number;
   swayBy?: 'height' | 'v';
   flutter?: number;
+}
+
+/**
+ * splat（kind = 'splat'，Renderer.createSplatMaterial 建）：一整块地用一个材质，最多 8 种料，每种料的量画在控制图里。
+ * 贴图怎么排见 shaders.ts 的 SPLAT_STRUCT。网格要是世界坐标朝上的地面（贴图按世界 x、z 铺），陡坡自动换成崖料从侧面投影
+ */
+export interface SplatOptions {
+  name?: string;
+  /** 每层一种料：rgb 底色（sRGB）、a 高度 */
+  albedo: GPUTextureView;
+  /** 每层一种料：rg 法线、b 粗糙度、a 遮蔽（线性） */
+  surface: GPUTextureView;
+  /** 三张控制图（线性 rgba8）。C：积水、湿、深浅（0.5 不变）、雪 */
+  controlA: Texture;
+  controlB: Texture;
+  controlC: Texture;
+  /** 控制图盖住的地：[最小 x, 最小 z, 宽, 深] 米 */
+  rect: readonly [number, number, number, number];
+  /** 每种料几米铺一遍 */
+  metres: readonly number[];
+  /** 每种料的明暗倍数，缺省 1 */
+  tint?: readonly number[];
+  /** 陡坡用第几种料（−1 = 不换）、法线的 y 低于多少算陡（缺省 0.72） */
+  cliff?: number;
+  cliffY?: number;
+  /** 料的交界多软（缺省 0.22；越小越硬） */
+  blend?: number;
+  /** 大尺度深浅的量（缺省 0.6） */
+  macro?: number;
+  /** 交界噪声每米几格（缺省 1.7） */
+  bite?: number;
+  /** 水洼把底色压暗多少（缺省 0.7） */
+  poolDark?: number;
+  normalStrength?: number;
+  baseColor?: Rgba;
+}
+/** 把 SplatOptions 里的数排进 uniform（纯函数） */
+export function packSplat(o: Pick<SplatOptions, 'rect' | 'metres' | 'tint' | 'cliff' | 'cliffY' | 'blend' | 'macro' | 'bite' | 'poolDark'>): Float32Array<ArrayBuffer> {
+  const d = new Float32Array(SPLAT_FLOATS);
+  d.set([o.rect[0], o.rect[1], 1 / o.rect[2], 1 / o.rect[3]], 0);
+  for (let i = 0; i < 8; i++) {
+    d[4 + i] = 1 / (o.metres[i] ?? 2);
+    d[12 + i] = o.tint?.[i] ?? 1;
+  }
+  d.set([o.cliff ?? -1, o.cliffY ?? 0.72, o.blend ?? 0.22, o.macro ?? 0.6], 20);
+  d.set([o.bite ?? 1.7, o.poolDark ?? 0.7, 0, 0], 24);
+  return d;
 }
 
 /** 细节纹理的种类：表面在贴图分辨率以下的小起伏，着色器里现算（不占贴图） */
@@ -191,7 +240,7 @@ export class Material {
   /** @internal */
   readonly buffer: GPUBuffer;
   /** @internal */
-  readonly bindGroup: GPUBindGroup;
+  bindGroup: GPUBindGroup;
 
   /** @internal */
   constructor(
@@ -201,6 +250,7 @@ export class Material {
     white: Texture,
     o: MaterialOptions,
     flatNormal: Texture = white,
+    splat?: SplatOptions & { controlSampler: GPUSampler },
   ) {
     this.name = o.name ?? 'material';
     this.kind = o.kind ?? 'toon';
@@ -218,14 +268,35 @@ export class Material {
     // PBR：同一块 uniform 换一种读法（见 shaders.ts 主遍的 pbr 分支）
     // 最后一格：卡通材质用不用法线贴图（给了 normalTexture 才用；缺省 0，着色器里那一段不走，画面和没有这个功能时一样）
     this.data.set([o.normalStrength ?? 1, o.worldScale ?? 1, 0, this.kind === 'toon' && o.normalTexture ? 1 : 0], 16);
-    if (this.kind === 'pbr' || this.kind === 'pbr3') packPbr(this.data, { emissive: o.emissive ?? [0, 0, 0], roughness: o.roughness ?? 0.5, metallic: o.metallic ?? 0, specular: o.specular ?? 0.04, envScale: o.envScale ?? 1, reflect: o.reflect ?? 0, sheen: o.sheen ?? 0, sheenRoughness: o.sheenRoughness ?? 0.5, hair: o.hair ?? 0, hairShift: o.hairShift ?? 0.05, hairFlow: o.hairFlow ?? 'down', detail: o.detail ?? 'none', detailScale: o.detailScale ?? 0, detailStrength: o.detailStrength ?? 1, subsurface: o.subsurface ?? 0, layerNoise: o.layerNoise ?? 0, sway: o.sway ?? 0, swayBy: o.swayBy ?? 'height', flutter: o.flutter ?? 0 });
+    if (this.kind === 'pbr' || this.kind === 'pbr3' || this.kind === 'splat') packPbr(this.data, { emissive: o.emissive ?? [0, 0, 0], roughness: o.roughness ?? 0.5, metallic: o.metallic ?? 0, specular: o.specular ?? 0.04, envScale: o.envScale ?? 1, reflect: o.reflect ?? 0, sheen: o.sheen ?? 0, sheenRoughness: o.sheenRoughness ?? 0.5, hair: o.hair ?? 0, hairShift: o.hairShift ?? 0.05, hairFlow: o.hairFlow ?? 'down', detail: o.detail ?? 'none', detailScale: o.detailScale ?? 0, detailStrength: o.detailStrength ?? 1, subsurface: o.subsurface ?? 0, layerNoise: o.layerNoise ?? 0, sway: o.sway ?? 0, swayBy: o.swayBy ?? 'height', flutter: o.flutter ?? 0 });
     this.buffer = device.createBuffer({
       label: `material ${this.name}`,
       size: MATERIAL_FLOATS * 4,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     device.queue.writeBuffer(this.buffer, 0, this.data);
-    this.bindGroup = device.createBindGroup({
+    if (splat) {
+      const params = packSplat(splat);
+      const pb = device.createBuffer({ label: `splat ${this.name}`, size: params.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      device.queue.writeBuffer(pb, 0, params);
+      this.bindGroup = device.createBindGroup({
+        label: `splat ${this.name}`,
+        layout,
+        entries: [
+          { binding: 0, resource: { buffer: this.buffer } },
+          { binding: 1, resource: splat.albedo },
+          { binding: 2, resource: sampler },
+          { binding: 3, resource: splat.surface },
+          { binding: 4, resource: splat.controlA.view },
+          { binding: 5, resource: splat.controlB.view },
+          { binding: 6, resource: splat.controlC.view },
+          { binding: 7, resource: { buffer: pb } },
+          { binding: 8, resource: splat.controlSampler },
+        ],
+      });
+      return;
+    }
+    const bind = (): GPUBindGroup => device.createBindGroup({
       label: `material ${this.name}`,
       layout,
       entries: [
@@ -236,6 +307,10 @@ export class Material {
         { binding: 4, resource: (o.ormTexture ?? white).view },
       ],
     });
+    this.bindGroup = bind();
+    // 贴图后到的：先用占位的，都到了换一次
+    const late = [o.texture, o.normalTexture, o.ormTexture].flatMap((t) => (t?.pending ? [t.pending] : []));
+    if (late.length > 0) void Promise.all(late).then(() => void (this.bindGroup = bind()));
   }
 
   /** 改 PBR 参数（只对 kind = pbr 的材质有意义） */
@@ -313,6 +388,14 @@ export class Mesh {
 
   get skinned(): boolean {
     return this.skinBuffer !== null;
+  }
+
+  /**
+   * 同一份几何换一套材质（按 submesh 的顺序给）：顶点和索引的显存是共用的，不再传一份——亮着的灯和灭了的灯、几种颜色的旗。
+   * 共用显存的几个网格只要 destroy 其中一个，另外的也就不能用了
+   */
+  withMaterials(pick: (material: Material, index: number) => Material): Mesh {
+    return new Mesh(this.name, this.vertexBuffer, this.skinBuffer, this.indexBuffer, this.parts.map((p, i) => ({ ...p, material: pick(p.material, i) })), this.bounds, this.vertexCount, this.indexCount, this.jointCount, this.depth);
   }
 
   /**

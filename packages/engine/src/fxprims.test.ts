@@ -76,8 +76,8 @@ describe('贴图粒子（E1）', () => {
     ps.emit({ position: [1, 0, 0], life: 1, size: 0.5, color: [0.1, 0.2, 0.3, 1], sprite: 7, flip: -2, erode: 0.2, face: 'ground', core: [0.9, 0.8, 0.7] });
     const { data, count } = ps.build();
     expect(count).toBe(2);
-    expect(PARTICLE_INSTANCE_FLOATS).toBe(24);
-    const row = (i: number): number[] => Array.from(data.subarray(i * 24 + 16, i * 24 + 23)).map((v) => Math.round(v * 1000) / 1000);
+    expect(PARTICLE_INSTANCE_FLOATS).toBe(28);
+    const row = (i: number): number[] => Array.from(data.subarray(i * PARTICLE_INSTANCE_FLOATS + 16, i * PARTICLE_INSTANCE_FLOATS + 23)).map((v) => Math.round(v * 1000) / 1000);
     // 不带贴图：编号 −1、不放序列帧、不侵蚀、朝相机，芯色 = 颜色
     expect(row(0)).toEqual([-1, 0, -1, 0, 1, 1, 1]);
     expect(row(1)).toEqual([7, -2, 0.2, 1, 0.9, 0.8, 0.7]);

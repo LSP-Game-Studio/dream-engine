@@ -22,3 +22,6 @@ export type { ValidateOptions } from './validate';
 export { paintGround, paintAbyss, buildGroundModel, buildGroundPatch } from './ground';
 export type { GroundSpec, AbyssSpec, GroundOptions } from './ground';
 
+// 远处用的粗模：合并、烘颜色、按格子并顶点
+export { mergeMeshes, clusterMesh, bakeColors, rigidPart } from './cluster';
+export type { ColorSampler } from './cluster';

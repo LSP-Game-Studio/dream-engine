@@ -49,11 +49,14 @@ export type { GpuContextOptions } from './gpu';
 export type { GpuContext } from './gpu';
 
 export { Renderer } from './renderer';
-export { Material, Mesh, packPbr, packShading } from './mesh';
+export { Material, Mesh, packPbr, packShading, packSplat } from './mesh';
+export type { SplatOptions } from './mesh';
 export type { MaterialDetail, MaterialPbr } from './mesh';
 export type { MaterialOptions, MaterialShading, MeshPart, Model, Texture } from './mesh';
 export { Instance, SkinnedInstance } from './instance';
 export type { InstanceOptions, SkinnedInstanceOptions } from './instance';
+export { defaultSkylight } from './skylight';
+export type { SkylightSettings } from './skylight';
 export { COMPACT_HDR_FORMAT, MAX_MATERIAL_KINDS, pickTargetFormats, targetBytesPerPixel } from './settings';
 export type { TargetFormats } from './settings';
 export type {
@@ -83,8 +86,16 @@ export type { BurstOptions, ParticleFace, ParticleShape, ParticleSpawn, TrailOpt
 export { FxAtlas, fxMips } from './fxatlas';
 export type { FxCellSpec, FxTextureSet } from './fxatlas';
 export { StrokeSystem } from './strokes';
+export { POINT_SHADOW_MAX } from './pointshadow';
+export type { PointShadowSettings } from './lights';
+export { DEBRIS_KINDS, DEBRIS_VARIANTS, DebrisSystem, debrisMesh } from './debris';
+export type { DebrisKind, DebrisOptions } from './debris';
+export { FX_MESH_EDGES, FX_MESH_SHAPES, FxMesh, FxMeshSystem, sampleCurve } from './fxmesh';
+export type { FxCurve, FxMeshOptions, FxMeshShape } from './fxmesh';
+export { Decal, DecalSystem } from './decals';
+export type { DecalOptions, DecalPattern } from './decals';
 export { DISTORT_MAX, DistortSystem } from './distort';
-export type { DistortOptions } from './distort';
+export type { DistortOptions, Distortion } from './distort';
 export { GradePulse } from './gradepulse';
 export type { GradeKind, GradePulseOptions } from './gradepulse';
 export type { ArcOptions, LineOptions, StrokeStyle } from './strokes';
@@ -92,8 +103,8 @@ export { FX_MAX_CELLS } from './shaders';
 
 export { GROUND_LAYER, GROUND_MARK_BOSS, GROUND_MARK_MOTIFS, GroundMark, GroundMarkSystem } from './marks';
 export type { GroundMarkBoss, GroundMarkMotif, GroundMarkOptions, GroundMarkPattern, GroundShape } from './marks';
-export { Beam, BeamSystem } from './beams';
-export type { BeamOptions, BeamPattern } from './beams';
+export { Beam, BeamSystem, boltPath } from './beams';
+export type { BeamOptions, BeamPattern, BoltOptions } from './beams';
 export { AfterImageSystem, packFlat, unpackFlat } from './flat';
 export type { AfterImageHost, AfterImageOptions } from './flat';
 export { FLOAT_TEXT_DRAG, FloatTextSystem, atlasLayout, canvasRasterizer } from './floattext';
@@ -191,3 +202,7 @@ export { CODEC_VERSION, cacheKey, fingerprint, runJob } from './texjob';
 export type { CachedTex, TexEnv, TexJob, TexResult } from './texjob';
 export { blockBytes, blockTextureFormat } from './resources';
 export { MOTION_FORMAT } from './motion';
+
+// 图片字节上的小工具：编 PNG、给透明处垫底色、贴图取色
+export { bleedAlpha, bleedPixels, colorSampler, encodePng } from './pixels';
+export { packMesh, packedBuffers, type PackedMesh } from './meshpack';

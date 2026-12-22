@@ -90,6 +90,8 @@ export interface SkyEnvOptions {
   sunColor?: Vec3;
   /** 太阳的半角，度（缺省 3；光晕另外带一圈） */
   sunSize?: number;
+  /** 太阳周围的光晕：[大而淡的一圈, 紧贴着太阳的一圈]，都按 sunColor 的几成算。缺省 [0.06, 0] */
+  sunGlow?: readonly [wide: number, tight: number];
 }
 
 /** 室外：天空的渐变、地面、太阳和它周围的光晕 */
@@ -97,6 +99,9 @@ export function skyEnv(o: SkyEnvOptions): EnvFn {
   const sun = o.sunDir ? normalize(o.sunDir) : null;
   const sunColor = o.sunColor ?? [20, 18, 15];
   const cosSize = Math.cos(((o.sunSize ?? 3) * Math.PI) / 180);
+  // 圆盘的软边：小太阳跟着窄（不然半角一度的太阳外面还是一圈四度的亮斑）
+  const soft = Math.min(0.002, (1 - cosSize) * 1.46);
+  const [wide, tight] = o.sunGlow ?? [0.06, 0];
   return (x, y, z) => {
     const up = smooth(-0.02, 0.6, y);
     const below = smooth(0.02, -0.12, y);
@@ -104,8 +109,8 @@ export function skyEnv(o: SkyEnvOptions): EnvFn {
     for (let k = 0; k < 3; k++) c[k] = c[k]! + (o.ground[k]! - c[k]!) * below;
     if (sun && y > -0.05) {
       const d = x * sun[0] + y * sun[1] + z * sun[2];
-      const disc = smooth(cosSize - 0.002, cosSize + 0.002, d);
-      const halo = Math.pow(Math.max(0, d), 24) * 0.06;
+      const disc = smooth(cosSize - soft, cosSize + soft, d);
+      const halo = Math.pow(Math.max(0, d), 24) * wide + (tight > 0 ? Math.pow(Math.max(0, d), 900) * tight : 0);
       for (let k = 0; k < 3; k++) c[k] = c[k]! + sunColor[k]! * (disc + halo);
     }
     return c;

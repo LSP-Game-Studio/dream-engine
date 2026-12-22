@@ -30,6 +30,14 @@ describe('PointLightSystem', () => {
     expect(Array.from(out.subarray(0, 7))).toEqual([4, 5, 6, 6, 1, 0.5, 0.25]);
   });
 
+  it('补光：第八个数是 −1，点了 shadow 也不投影', () => {
+    const sys = new PointLightSystem(), out = new Float32Array(8);
+    const l = sys.add({ position: [0, 1, 0], color: WARM, intensity: 1, radius: 5, fill: true, shadow: true });
+    expect(l.shadow).toBe(false);
+    sys.pack([0, 0, 0], out, 0);
+    expect(out[7]).toBe(-1);
+  });
+
   it('亮度为 0、半径为 0 的灯不占名额；remove 之后不再出现', () => {
     const sys = new PointLightSystem();
     const a = sys.add({ position: [0, 1, 0], color: WARM, intensity: 0, radius: 5 });

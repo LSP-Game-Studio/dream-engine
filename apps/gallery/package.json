@@ -12,6 +12,7 @@
     "@dream/anim": "workspace:*",
     "@dream/engine": "workspace:*",
     "@dream/format": "workspace:*",
+    "@dream/nature": "workspace:*",
     "@dream/procgen": "workspace:*",
     "@dream/ui": "workspace:*",
     "wgpu-matrix": "^3.4.2"

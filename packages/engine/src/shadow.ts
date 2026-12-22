@@ -219,6 +219,29 @@ function fitPoints(pts: number[], input: Pick<ShadowFitInput, 'lightDir' | 'reso
   return result;
 }
 
+/**
+ * 隔几帧才重画的那张图还能不能接着用：这一帧该有的取景（want）比图里画的那份（kept）挪了、大了多少，占 kept 半边长的比例。
+ * 取景本来就比看得见的那一块放大了几个百分点，挪得比这少就还盖得住。没画过的是 Infinity
+ */
+export function fitDrift(kept: ShadowFit, want: ShadowFit): number {
+  if (!(kept.radius > 0)) return Infinity;
+  const a = kept.viewProj, b = want.viewProj;
+  // 正交投影的每一行 = 单位方向 × 缩放，平移除以缩放就是米
+  let sum = 0;
+  for (let i = 0; i < 3; i++) {
+    const d = a[12 + i]! / Math.hypot(a[i]!, a[4 + i]!, a[8 + i]!) - b[12 + i]! / Math.hypot(b[i]!, b[4 + i]!, b[8 + i]!);
+    sum += d * d;
+  }
+  return (Math.sqrt(sum) + Math.max(0, want.radius - kept.radius)) / kept.radius;
+}
+
+export function copyFit(from: ShadowFit, to: ShadowFit): void {
+  to.viewProj.set(from.viewProj);
+  to.shadowMat.set(from.shadowMat);
+  to.radius = from.radius;
+  to.texel = from.texel;
+}
+
 function unproject(inv: Float32Array, nx: number, ny: number, nz: number): Vec3 {
   const x = inv[0]! * nx + inv[4]! * ny + inv[8]! * nz + inv[12]!;
   const y = inv[1]! * nx + inv[5]! * ny + inv[9]! * nz + inv[13]!;

@@ -38,6 +38,9 @@ importers:
       '@dream/format':
         specifier: workspace:*
         version: link:../../packages/format
+      '@dream/nature':
+        specifier: workspace:*
+        version: link:../../packages/nature
       '@dream/procgen':
         specifier: workspace:*
         version: link:../../packages/procgen
@@ -76,11 +79,24 @@ importers:
 
   packages/input: {}
 
+  packages/nature:
+    dependencies:
+      '@dream/engine':
+        specifier: workspace:*
+        version: link:../engine
+      '@dream/format':
+        specifier: workspace:*
+        version: link:../format
+
   packages/procgen:
     dependencies:
       '@dream/format':
         specifier: workspace:*
         version: link:../format
+
+  packages/sound: {}
+
+  packages/traverse: {}
 
   packages/ui: {}
 

@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { AfterImageSystem, packFlat, unpackFlat, type AfterImageHost } from './flat';
-import { FLAT_COLOR_RANGE } from './shaders';
+import { AfterImageSystem, packFlat, packFxColor, unpackFlat, unpackFxColor, type AfterImageHost } from './flat';
+import { FLAT_COLOR_RANGE, FX_COLOR_RANGE } from './shaders';
+
+describe('packFxColor', () => {
+  it('16 位装得下，null 是 0，全黑也不当成没有', () => {
+    expect(packFxColor(null)).toBe(0);
+    expect(unpackFxColor(0)).toBeNull();
+    expect(unpackFxColor(packFxColor([0, 0, 0]))).toEqual([0, 0, 0]);
+    expect(packFxColor([99, 99, 99])).toBe(0xffff);
+    const c = unpackFxColor(packFxColor([4, 0.6, 0.1]))!;
+    for (const [i, v] of [4, 0.6, 0.1].entries()) expect(Math.abs(c[i]! - v)).toBeLessThan((2 * Math.sqrt(v * FX_COLOR_RANGE)) / 31);
+  });
+});
 
 describe('packFlat', () => {
   it('颜色和不透明度打包成一个 u32，解回来误差在一档以内', () => {
