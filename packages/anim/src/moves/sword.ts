@@ -23,7 +23,7 @@ export function swordCombo1(rig: HumanoidRig): ClipBuilder {
     torso: { twist: -10, bend: 11 },
     legL: { at: [-0.15, 0.34], yaw: -8 },
     legR: { at: FOOT_R, yaw: 42, heel: 26 },
-    armR: { dir: [-0.1, -0.12, 1], reach: 0.98, blade: [0.1, 0.34, 0.95], shrug: 2 },
+    armR: { dir: [-0.1, -0.12, 1], reach: 0.965, blade: [0.1, 0.34, 0.95], shrug: 2 },
     armL: { dir: [-0.55, -0.55, 0.05], reach: 0.6, fist: 0.5 },
   });
   // 收势：拧到左边，剑落在左膝外侧，左臂向后上方展开；重心压在前腿
@@ -51,12 +51,12 @@ export function swordCombo1(rig: HumanoidRig): ClipBuilder {
   });
   return new ClipBuilder(rig, 'sword_combo_1')
     .key(0, GUARD)
-    .key(0.13, windup, { ease: 'out', delay: { armR: 0.015, head: 0.01 } })
+    .key(0.13, windup, { ease: 'inOutSine', delay: { hips: -0.014, torso: -0.006, head: 0.008 } })
     .key(0.2, contact, { ease: 'in', delay: { hips: -0.012 }, step: { legL: 0.03 }, easeFor: { legL: 'out' } })
-    .key(0.28, follow, { ease: 'outCubic', delay: { armL: 0.02 } })
-    .key(0.37, settle, { ease: 'inOutSine' })
-    .key(0.45, pull, { ease: 'inOut', step: { legL: 0.02 } })
-    .key(0.52, GUARD, { ease: 'out', step: { legL: 0.02 } })
+    .key(0.275, follow, { ease: 'out', delay: { armL: 0.008 } })
+    .key(0.325, settle, { ease: 'inOutSine' })
+    .key(0.44, pull, { ease: 'spline', step: { legL: 0.02 } })
+    .key(0.52, GUARD, { ease: 'spline', step: { legL: 0.02 } })
     .marker('windup_end', 0.13)
     .marker('trail_on', 0.14)
     .marker('hit', 0.2)
@@ -81,7 +81,7 @@ export function swordCombo2(rig: HumanoidRig): ClipBuilder {
     torso: { twist: 8, bend: 6 },
     legL: { at: FOOT_L, yaw: -4 },
     legR: { at: FOOT_R, yaw: 46, heel: 10 },
-    armR: { dir: [0.12, -0.1, 1], reach: 0.98, blade: [-0.38, 0.05, 0.92] },
+    armR: { dir: [0.12, -0.1, 1], reach: 0.965, blade: [-0.38, 0.05, 0.92] },
     armL: { dir: [-0.7, -0.25, 0.4], reach: 0.8, fist: 0.2 },
   });
   // 收势：身体随剑拧向右并沉下去，剑向右后上方撩出；左手剑指压向左下，与剑成一条斜线（不是平举的十字）
@@ -107,12 +107,12 @@ export function swordCombo2(rig: HumanoidRig): ClipBuilder {
   });
   return new ClipBuilder(rig, 'sword_combo_2')
     .key(0, GUARD)
-    .key(0.12, windup, { ease: 'out', delay: { armR: 0.015 } })
+    .key(0.12, windup, { ease: 'inOutSine', delay: { hips: -0.014, torso: -0.006 } })
     .key(0.19, contact, { ease: 'in', delay: { hips: -0.012 } })
-    .key(0.27, follow, { ease: 'outCubic', delay: { armL: 0.015 }, step: { legR: 0.02 } })
-    .key(0.36, settle, { ease: 'inOutSine' })
-    .key(0.44, pull, { ease: 'inOut', step: { legR: 0.02 } })
-    .key(0.5, GUARD, { ease: 'out' })
+    .key(0.265, follow, { ease: 'out', step: { legR: 0.02 }, delay: { armL: 0.008 } })
+    .key(0.31, settle, { ease: 'inOutSine' })
+    .key(0.42, pull, { ease: 'spline', step: { legR: 0.02 } })
+    .key(0.5, GUARD, { ease: 'spline' })
     .marker('windup_end', 0.12)
     .marker('trail_on', 0.13)
     .marker('hit', 0.19)
@@ -137,7 +137,7 @@ export function swordCombo3(rig: HumanoidRig): ClipBuilder {
     torso: { twist: -26, bend: 10 },
     legL: { at: [-0.15, 0.58], yaw: -4 },
     legR: { at: FOOT_R, yaw: 40, heel: 12 },
-    armR: { dir: [-0.06, -0.12, 1], reach: 1, pole: [0.6, -0.75, -0.2], blade: [0.06, 0.12, 1], forward: 10 },
+    armR: { dir: [-0.06, -0.12, 1], reach: 0.986, pole: [0.6, -0.75, -0.2], blade: [0.06, 0.12, 1], forward: 10 },
     armL: { dir: [-0.4, 0.34, -0.85], reach: 0.97, fingers: [-0.4, 0.34, -0.85], fist: 0.1 },
   });
   // 定势：再往前送一点后停住
@@ -155,11 +155,11 @@ export function swordCombo3(rig: HumanoidRig): ClipBuilder {
   });
   return new ClipBuilder(rig, 'sword_combo_3')
     .key(0, GUARD)
-    .key(0.16, windup, { ease: 'out', delay: { armR: 0.015 } })
-    .key(0.24, contact, { ease: 'inCubic', step: { legL: 0.05 }, easeFor: { legL: 'out' }, delay: { hips: -0.01 } })
-    .key(0.34, hold, { ease: 'out' })
-    .key(0.46, pull, { ease: 'inOut', step: { legL: 0.03 } })
-    .key(0.56, GUARD, { ease: 'inOutSine', step: { legL: 0.02 } })
+    .key(0.16, windup, { ease: 'inOutSine', delay: { hips: -0.016, torso: -0.008 } })
+    .key(0.24, contact, { ease: 'in', step: { legL: 0.05 }, easeFor: { legL: 'out' }, delay: { hips: -0.012, torso: -0.006 } })
+    .key(0.31, hold, { ease: 'out' })
+    .key(0.45, pull, { ease: 'spline', step: { legL: 0.03 } })
+    .key(0.56, GUARD, { ease: 'spline', step: { legL: 0.02 } })
     .marker('windup_end', 0.16)
     // 直刺时剑沿自身轴线走，带状拖尾扫不出面积；只在剑尖送出去的最后几帧画一道细痕
     // 'thrust' 是纯表现标记：告诉客户端这一招的拖尾沿剑尖轨迹画一道直线，而不是按剑身拉面
@@ -186,7 +186,7 @@ export function charge(rig: HumanoidRig): ClipBuilder {
     // 蓄到顶：再沉下去五六厘米、多拧一点，剑尖往后压，前掌往前送——保持段里人是在"越绷越紧"的
     hips: { at: [0.07, -0.3, -0.15], twist: 60, bend: 7 },
     torso: { twist: 31, bend: 1, side: 4 },
-    armR: { hand: [0.3, 1.63, -0.5], pole: [0.85, -0.4, -0.1], blade: [-0.14, 0.42, -0.9], shrug: 18 },
+    armR: { hand: [0.3, 1.59, -0.46], pole: [0.85, -0.4, -0.1], blade: [-0.14, 0.42, -0.9], shrug: 18 },
     armL: { dir: [0.16, -0.2, 1], reach: 0.97, fingers: [0.1, 0.9, 0.4], palm: [0.1, -0.2, 1], fist: 0 },
   });
   // 命中：上步，剑自上而下劈到身前
@@ -219,10 +219,10 @@ export function charge(rig: HumanoidRig): ClipBuilder {
     .key(t0, raised, { ease: 'linear' })
     .key(t0 + 0.3, strain, { ease: 'inOutSine' })
     .key(t1, raised, { ease: 'inOutSine' })
-    .key(t1 + 0.1, contact, { ease: 'inCubic', step: { legL: 0.05 }, easeFor: { legL: 'out' }, delay: { hips: -0.015 } })
+    .key(t1 + 0.1, contact, { ease: 'in', step: { legL: 0.05 }, easeFor: { legL: 'out' }, delay: { hips: -0.015, torso: -0.007 } })
     .key(t1 + 0.19, follow, { ease: 'outCubic', delay: { armL: 0.02 } })
-    .key(t1 + 0.34, settle, { ease: 'inOutSine' })
-    .key(t1 + 0.6, GUARD, { ease: 'inOut', step: { legL: 0.03 } })
+    .key(t1 + 0.3, settle, { ease: 'inOutSine' })
+    .key(t1 + 0.6, GUARD, { ease: 'inOutSine', step: { legL: 0.03 } })
     .marker('windup_end', t0)
     .marker('hold_start', t0)
     .marker('hold_end', t1)
@@ -261,7 +261,7 @@ export function swordFlurry(rig: HumanoidRig): ClipBuilder {
     });
   return new ClipBuilder(rig, 'sword_flurry')
     .key(0, coil)
-    .key(0.1, jab(false), { ease: 'inCubic', delay: { hips: -0.008 } })
+    .key(0.1, jab(false), { ease: 'in', delay: { hips: -0.008 } })
     .key(0.13, jab(true), { ease: 'out' })
     .key(0.24, coil, { ease: 'inOutSine' })
     // 刺：拖尾沿剑尖的直线画（thrust）

@@ -1,0 +1,9 @@
+{
+  "name": "@dream/input",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": { ".": "./src/index.ts", "./dom": "./src/dom.ts", "./dommenu": "./src/dommenu.ts", "./domtouch": "./src/domtouch.ts", "./dombind": "./src/dombind.ts" },
+  "scripts": { "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.dom.json" }
+}

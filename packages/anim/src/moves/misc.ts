@@ -23,7 +23,7 @@ export function palmStrike(rig: HumanoidRig): ClipBuilder {
     torso: { twist: -22, bend: 8 },
     legL: { at: [-0.15, 0.54], yaw: -4 },
     legR: { at: FOOT_R, yaw: 40, heel: 10 },
-    armR: { dir: [-0.1, -0.03, 1], reach: 0.995, fingers: [0, 0.94, 0.34], palm: [0, 0.1, 1], fist: 0, forward: 10 },
+    armR: { dir: [-0.1, -0.03, 1], reach: 0.983, fingers: [0, 0.94, 0.34], palm: [0, 0.1, 1], fist: 0, forward: 10 },
     armL: { dir: [-0.3, -0.75, -0.45], reach: 0.55, pole: [-0.2, 0.1, -1], fist: 0.9 },
   });
   const hold = pose(contact, {
@@ -38,11 +38,11 @@ export function palmStrike(rig: HumanoidRig): ClipBuilder {
   });
   return new ClipBuilder(rig, 'palm_strike')
     .key(0, g)
-    .key(0.15, windup, { ease: 'out', delay: { armR: 0.015 } })
-    .key(0.22, contact, { ease: 'inCubic', step: { legL: 0.04 }, easeFor: { legL: 'out' }, delay: { hips: -0.01 } })
-    .key(0.32, hold, { ease: 'out' })
-    .key(0.43, pull, { ease: 'inOut', step: { legL: 0.03 } })
-    .key(0.52, g, { ease: 'inOutSine', step: { legL: 0.02 } })
+    .key(0.15, windup, { ease: 'inOutSine', delay: { hips: -0.016, torso: -0.008 } })
+    .key(0.22, contact, { ease: 'in', step: { legL: 0.04 }, easeFor: { legL: 'out' }, delay: { hips: -0.012, torso: -0.006 } })
+    .key(0.28, hold, { ease: 'out' })
+    .key(0.425, pull, { ease: 'spline', step: { legL: 0.03 } })
+    .key(0.52, g, { ease: 'spline', step: { legL: 0.02 } })
     .marker('windup_end', 0.15)
     .marker('hit', 0.22)
     .marker('recover_end', 0.43);

@@ -43,6 +43,7 @@ A typical loop for one task: edit code → `pnpm check` → `node tools/shot/sho
 | `@dream/ui` | UI tree, layout, hit-testing, gestures; produces a draw list | No DOM, no GPU |
 | `@dream/procgen` | Procedural geometry toolbox, the mannequin, mesh validation | Produces `format` data only |
 | `@dream/i18n` | Text lookup by source sentence with `{variables}` and a plural picker; language choice from the address, the stored choice and the browser; helpers for a player-facing switch | No DOM, no GPU |
+| `@dream/input` | Optional input layer: a game declares actions once and reads the same state from keyboard and mouse, gamepad or touch. Contexts, interaction prompts with the right key caption, automatic device switching, an on-screen stick and buttons, a gamepad cursor for menus, rebinding | No DOM outside `dom*.ts`; nothing depends on it |
 | `tools/shot` | Screenshot self-check and storyboards | Writes to the host repo's `tools/shot/out/` |
 | `tools/assets` | Asset pipeline: GLB → `.wxm`, decimation and re-rigging of generated characters, LODs, KTX2 textures, portraits, motion import, contact sheets ([its README](tools/assets/README.md), in Chinese) | Node only |
 | `tools/i18n` | `extract` collects translatable strings, `check` reports unhandled strings, missing translations and lost variables, `probe` opens the page in a language and lists untranslated text on the canvas and in the DOM | Run from the host repo's root |
@@ -55,9 +56,17 @@ A typical loop for one task: edit code → `pnpm check` → `node tools/shot/sho
 - Toon (`toon`, `ground`): banded lighting, hull and edge-detect outlines, ink-wash ground.
 - Physically based (`pbr`, `pbr3`): metallic / roughness with GGX, environment maps, normal and ORM maps, triplanar projection for geometry without UVs, soft bounded shadows, filmic tone mapping, screen-space ambient occlusion and reflections, volumetric light.
 
+For large outdoor scenes, each of these is a setting you turn on:
+
+- **Sun shadows** in up to four cascades (`r.shadow.cascades`), moving sun spots under a leaf canopy (`dapple`), and screen-space contact shadows for small things on the ground (`r.post.contact`).
+- **Point lights** in a clustered grid, up to 2,048 at once (`r.lights`).
+- **Weather** on every static material: snow on upward faces, wet surfaces and puddles, with sheltered places staying dry (`r.weather`).
+- **Foliage** that sways in the wind and bends around people, and grass that stays flattened where they walked (`r.wind`, `r.pusher`, `r.trample`).
+- **Water** that reflects the environment map and the scene, **ground mist** that thickens with distance, and **stars** drawn per pixel.
+
 New features are off by default, so a game that upgrades the engine renders the same pixels until it opts in.
 
-**What is not here:** physics, audio, networking, an input layer, a rule kernel or ECS, a WebGL fallback, a runtime glTF loader. Games bring their own; several of the ones below synthesize all their sound in code and one ships its own deterministic billiard physics.
+**What is not here:** physics, audio, networking, a rule kernel or ECS, a WebGL fallback, a runtime glTF loader. Games bring their own; several of the ones below synthesize all their sound in code and one ships its own deterministic billiard physics.
 
 ## Assets and ComfyUI
 

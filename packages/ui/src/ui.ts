@@ -2088,7 +2088,8 @@ class UiImpl implements Ui, LayoutHost {
       const top = this.hitTest(x0 + w / 2, y0 + h / 2, false);
       visible = top !== null && top.isWithin(el);
     }
-    const p: UiProbe = { id: el.id ?? '', kind: el.kind, x: x0 * s, y: y0 * s, width: w * s, height: h * s, visible, disabled: el.disabled };
+    const p: UiProbe = { id: el.id ?? '', kind: el.kind, x: x0 * s, y: y0 * s, width: w * s, height: h * s, visible, disabled: el.disabled,
+      ...(el.node.onTap !== undefined || el.node.onPress !== undefined ? { tap: true } : {}) };
     const n = el.node;
     if (n.kind === 'text') p.text = n.text;
     else if (n.kind === 'glyphs') p.text = read(n.text);

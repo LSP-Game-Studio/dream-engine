@@ -110,11 +110,15 @@ export class Pipelines {
         label: 'frame-main',
         entries: [
           { binding: 0, visibility: VF, buffer: { type: 'uniform' } },
-          { binding: 1, visibility: F, texture: { sampleType: 'depth' } },
+          // 阴影图：一个数组，每层一张级联（只有一张时是一层）
+          { binding: 1, visibility: F, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
           { binding: 2, visibility: F, sampler: { type: 'comparison' } },
           // 环境贴图（PBR 的反射）。没设环境时绑一张 1×1 的黑图
           { binding: 3, visibility: F, texture: { sampleType: 'float', viewDimension: 'cube' } },
           { binding: 4, visibility: F, sampler: { type: 'filtering' } },
+          // 点光：这一帧生效的灯、分格（每格的条目 + 下标表）。片元阶段加上实例数据一共三块存储缓冲，在规范的保底值（8）以内
+          { binding: 5, visibility: F, buffer: { type: 'read-only-storage' } },
+          { binding: 6, visibility: F, buffer: { type: 'read-only-storage' } },
         ],
       }),
       frameShadow: device.createBindGroupLayout({
@@ -253,18 +257,19 @@ export class Pipelines {
     mask: boolean,
     doubleSided: boolean,
     writeGbuf = true,
+    decal = false,
   ): PipelineEntry {
-    const variant = `${pass}:${kind}:${skinned ? 'skinned' : 'static'}:${mask ? 'mask' : 'opaque'}`;
+    const variant = `${pass}:${kind}:${skinned ? 'skinned' : 'static'}:${mask ? 'mask' : 'opaque'}${decal ? ':soft' : ''}`;
     const F = this.formats;
     // 4 采样：透明度转覆盖率（镂空、溶解、淡出、细线）；1 采样没有这一招，着色器里改成按屏幕抖点丢像素
     const multisample: GPUMultisampleState = F.samples > 1 ? { count: F.samples, alphaToCoverageEnabled: true } : { count: 1 };
-    const key = `${variant}:${doubleSided ? 'two-sided' : 'one-sided'}${writeGbuf ? '' : ':no-gbuf'}`;
+    const key = `${variant}:${doubleSided ? 'two-sided' : 'one-sided'}${writeGbuf ? '' : ':no-gbuf'}${decal ? ':decal' : ''}`;
     const existing = this.pipelines.get(key);
     if (existing) return existing;
     const entry: PipelineEntry = { id: this.pipelines.size, pipeline: null };
     this.pipelines.set(key, entry);
 
-    const module = this.shaderModule(variant, meshShader({ pass, kind, skinned, mask, coverage: F.samples > 1 ? 'a2c' : 'discard' }));
+    const module = this.shaderModule(variant, meshShader({ pass, kind, skinned, mask, soft: decal, coverage: decal || F.samples > 1 ? 'a2c' : 'discard' }));
     const buffers = skinned ? VERTEX_LAYOUT_SKINNED : VERTEX_LAYOUT_STATIC;
     const layout = this.pipelineLayout(pass, skinned);
     let desc: GPURenderPipelineDescriptor;
@@ -320,6 +325,24 @@ export class Pipelines {
         // 剪影：只在比已经画好的场景更靠后的地方出；残影：照常被前面的东西挡住。都不写深度
         depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: false, depthCompare: pass === 'silhouette' ? 'greater' : 'less' },
         multisample,
+      };
+    } else if (decal) {
+      // 贴花：按透明度混在已经画好的地面上；不写深度和法线缓冲，深度往镜头偏一点（贴着地不闪）
+      desc = {
+        label: key,
+        layout,
+        vertex: { module, entryPoint: 'vs', buffers },
+        fragment: {
+          module,
+          entryPoint: 'fs',
+          targets: [
+            { format: F.color, blend: { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } } },
+            { format: F.gbuf, writeMask: 0 },
+          ],
+        },
+        primitive: { topology: 'triangle-list', cullMode: doubleSided ? 'none' : 'back', frontFace: 'ccw' },
+        depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: false, depthCompare: 'less', depthBias: -6, depthBiasSlopeScale: -1.5 },
+        multisample: { count: F.samples },
       };
     } else {
       desc = {

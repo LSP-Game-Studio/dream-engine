@@ -27,7 +27,7 @@
 //
 // 手臂在"到达这一拍"的时刻按当时的躯干姿势解成各关节的局部旋转，拍与拍之间插值局部旋转——
 // 所以手自然走弧线，并且躯干先动、手臂后到（逐组延迟）时会有自然的跟随。
-// 腿则是每一帧按插值后的骨盆和脚位重新解 IK，所以脚钉在地上不滑。
+// 腿每一帧按插值后的骨盆和脚位重新解 IK；双手共握一根柄时，副手也逐帧对齐挂点。
 //
 // 时间线（ClipBuilder）：key(时刻, 姿势, {缓动, 逐组延迟, 抬脚弧高})，marker(名字, 时刻)，build() 出 ClipData。
 
@@ -91,6 +91,8 @@ export interface ArmSpec {
   pole?: Ruf;
   /** 剑身方向（柄 → 尖）。给了它，手就按握剑来定向 */
   blade?: Ruf;
+  /** 双手持同一根柄时，左手挂点沿右手柄轴的距离（米）。整段每拍都给，正负号不变。 */
+  gripAlong?: number;
   /** 刃口朝向的提示。缺省让手腕尽量顺着前臂 */
   edge?: Ruf;
   /** 指尖方向（空手时用） */
@@ -379,10 +381,21 @@ function relaxAbout(axis: Vec3, start: Quat, reference: Quat): Quat {
   return qNormalize(qMul([axis[0] * Math.sin(half), axis[1] * Math.sin(half), axis[2] * Math.sin(half), Math.cos(half)], start));
 }
 
+/** 手绕前臂转的角度，归到 ±π，便于把扭转分给前臂和手腕。 */
+function forearmTwist(lower: Quat, hand: Quat, axis: Vec3): number {
+  const rel = qNormalize(qMul(qConj(lower), hand));
+  const proj = rel[0] * axis[0] + rel[1] * axis[1] + rel[2] * axis[2];
+  let twist = 2 * Math.atan2(proj, rel[3]);
+  if (twist > Math.PI) twist -= 2 * Math.PI;
+  if (twist < -Math.PI) twist += 2 * Math.PI;
+  return twist;
+}
+
 /** 一条腿的目标，模型空间，数值数组（便于插值）：x, z, lift, yaw, heel, roll, poleX, poleY, poleZ, toe */
 type LegGoal = number[];
 
 interface SolvedKey {
+  gripAlong: number;
   hipsPos: Vec3;
   /** 与 FK_JOINTS 同序的局部旋转 */
   quats: Quat[];
@@ -532,11 +545,7 @@ class Solver {
           free = palm;
         }
         if (free && roll !== 0) rHand = qNormalize(qMul(qAxisAngle(free, roll), rHand));
-        const rel = qNormalize(qMul(qConj(limb.rotB), rHand));
-        const proj = rel[0] * axisB[0] + rel[1] * axisB[1] + rel[2] * axisB[2];
-        let twist = 2 * Math.atan2(proj, rel[3]);
-        if (twist > Math.PI) twist -= 2 * Math.PI;
-        if (twist < -Math.PI) twist += 2 * Math.PI;
+        const twist = forearmTwist(limb.rotB, rHand, axisB);
         // 扭转一半交给前臂关节、一半留在腕上：蒙皮时分摊在肘和腕两处，不至于在一处拧成麻花
         const rLower = qNormalize(qMul(limb.rotB, qAxisAngle(axisB, twist * FOREARM_TWIST_SHARE)));
         const local: [Quat, Quat, Quat] = [
@@ -633,6 +642,7 @@ class Solver {
     }) as [LegGoal, LegGoal];
 
     return {
+      gripAlong: (spec.armL?.gripAlong ?? 0) * k,
       hipsPos,
       quats: FK_JOINTS.map((j) => quat.get(j.name)!),
       legs,
@@ -642,6 +652,45 @@ class Solver {
       armStrain: armStrainMax,
       detail: detail.join('  '),
     };
+  }
+
+  /** 双手共握一柄。在上胸空间用右手挂点定轴，沿用左肘的弯曲方向，解腕到握点之间一个掌长的偏移。 */
+  solveGrip(q: Map<HumanoidJointName, Quat>, along: number): number {
+    const t = this.t;
+    const sockets = this.rig.skeleton.sockets;
+    const right = sockets.find((s) => s.name === 'weapon_r')!.offset;
+    const left = sockets.find((s) => s.name === 'weapon_l')!.offset;
+    const shoulder = (side: 'l' | 'r') =>
+      add(t(`clavicle_${side}`), qRotate(q.get(`clavicle_${side}`)!, t(`upperarm_${side}`)));
+    const upper = qMul(q.get('clavicle_r')!, q.get('upperarm_r')!);
+    const lower = qMul(upper, q.get('lowerarm_r')!);
+    const hand = qMul(lower, q.get('hand_r')!);
+    const elbow = add(shoulder('r'), qRotate(upper, t('lowerarm_r')));
+    const wrist = add(elbow, qRotate(lower, t('hand_r')));
+    const blade = qRotate(qMul(hand, right.r), [0, 1, 0]);
+    const grip = addScaled(add(wrist, qRotate(hand, right.t)), blade, along);
+
+    const root = shoulder('l');
+    const clav = q.get('clavicle_l')!;
+    const arm = qMul(clav, q.get('upperarm_l')!);
+    const forearm = qMul(arm, q.get('lowerarm_l')!);
+    const a = t('lowerarm_l');
+    const b = t('hand_l');
+    const pole = qRotate(arm, a);
+    const axis = qRotate(left.r, [0, 1, 0]);
+    // 指根尽量顺着前臂，同时给绕柄的旋转留出余地，避免转腕到极限。
+    const aligned = qFromPairs(axis, t('fingers_l'), blade, sub(grip, add(root, pole)));
+    const rotation = qSlerp(aligned, relaxAbout(blade, aligned, forearm), 0.65);
+    const target = sub(grip, qRotate(rotation, left.t));
+    const dir = add(pole, qRotate(forearm, b));
+    const axisB = normalize(b);
+    const limb = solveLimb(root, target, length(a), length(b), perpendicular(pole, normalize(dir)), normalize(a), axisB, [0, 0, -1]);
+    const twist = forearmTwist(limb.rotB, rotation, axisB);
+    const lowerL = qMul(limb.rotB, qAxisAngle(axisB, twist * FOREARM_TWIST_SHARE));
+    q.set('upperarm_l', qMul(qConj(clav), limb.rotA));
+    q.set('lowerarm_l', qMul(qConj(limb.rotA), lowerL));
+    q.set('hand_l', qMul(qConj(lowerL), rotation));
+    return limb.over;
   }
 
   /** 逐帧解一条腿：返回 thigh / calf / foot / toe 的局部旋转，以及够不着的距离 */
@@ -800,10 +849,12 @@ function evalChannel(ch: Channel, time: number, loop: boolean, duration: number)
       if (k === i + 1 && next && arriving(k + 1) === 'linear') {
         return (next.value[c]! - here.value[c]!) / (next.time - here.time);
       }
-      if (prev && next) return (next.value[c]! - prev.value[c]!) / (next.time - prev.time);
-      if (next) return (next.value[c]! - here.value[c]!) / (next.time - here.time);
-      if (prev) return (here.value[c]! - prev.value[c]!) / (here.time - prev.time);
-      return 0;
+      // 收招穿过中间拍，在片段端点停稳。接在减速到静止的段后也从零速起步，
+      // 否则上一段的切线会把刚停下的肘和腕再往外甩一下。
+      if (!prev || !next) return 0;
+      const incoming = arriving(k);
+      if (k === i && incoming && ['out', 'outCubic', 'outQuart', 'outBack', 'inOut', 'inOutSine'].includes(incoming)) return 0;
+      return (next.value[c]! - prev.value[c]!) / (next.time - prev.time);
     };
     for (let c = 0; c < dim; c++) {
       out[c] = hermite(a.value[c]!, tangent(i, c), b.value[c]!, tangent(i + 1, c), dt, s);
@@ -921,6 +972,11 @@ export class ClipBuilder {
       makeChannel('vec', 'legL', null, (s) => s.legs[0], (k) => k.options.step?.legL ?? 0),
       makeChannel('vec', 'legR', null, (s) => s.legs[1], (k) => k.options.step?.legR ?? 0),
     ];
+    // 只在全程握柄且前后手顺序固定的片段启用。中途松手或换握时仍按原来的手臂曲线走。
+    const firstGrip = keys[0]!.spec.armL?.gripAlong ?? 0;
+    const gripCh = keys.every((k) => (k.spec.armL?.gripAlong ?? 0) * firstGrip > 0)
+      ? makeChannel('vec', 'armL', null, (s) => [s.gripAlong])
+      : null;
 
     // 采样
     // 采样时刻 = 均匀网格 ∪ 关键拍 ∪ 标记：关键姿势和标记处的姿势因此是精确的，
@@ -952,6 +1008,8 @@ export class ClipBuilder {
     const fkR = FK_JOINTS.map(() => new Float32Array((frames + 1) * 4));
     const legR = legNames.map(() => new Float32Array((frames + 1) * 4));
     let maxLegOver = 0;
+    let gripOver = 0;
+    const gripPose = new Map<HumanoidJointName, Quat>();
     const hipsIdx = FK_JOINTS.findIndex((j) => j.name === 'hips');
 
     for (let f = 0; f <= frames; f++) {
@@ -961,9 +1019,15 @@ export class ClipBuilder {
       let hipsRot: Quat = [0, 0, 0, 1];
       fkCh.forEach((ch, idx) => {
         const q = evalChannel(ch, time, this.loop, duration).value as Quat;
-        fkR[idx]!.set(q, f * 4);
+        if (gripCh) gripPose.set(FK_JOINTS[idx]!.name, q);
+        else fkR[idx]!.set(q, f * 4);
         if (idx === hipsIdx) hipsRot = q;
       });
+      if (gripCh) {
+        const along = evalChannel(gripCh, time, this.loop, duration).value[0]!;
+        gripOver = Math.max(gripOver, solver.solveGrip(gripPose, along));
+        FK_JOINTS.forEach(({ name }, idx) => fkR[idx]!.set(gripPose.get(name)!, f * 4));
+      }
       (['l', 'r'] as const).forEach((side, li) => {
         const ev = evalChannel(legCh[li]!, time, this.loop, duration);
         const goal = ev.value.slice();
@@ -1006,7 +1070,7 @@ export class ClipBuilder {
 
     this.report = {
       maxLegOver,
-      maxArmOver: Math.max(...solved.map((s) => s.armOver)),
+      maxArmOver: Math.max(gripOver, ...solved.map((s) => s.armOver)),
       maxWristDeg: Math.max(...solved.map((s) => s.wristDeg)),
       maxSwivelDeg: Math.max(...solved.map((s) => s.swivelDeg)),
       maxArmStrain: Math.max(...solved.map((s) => s.armStrain)),

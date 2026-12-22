@@ -13,24 +13,15 @@ import { GUARD, GUARD_UNARMED } from './stance';
 export const RUN_METRES_PER_CYCLE = 2.6;
 
 const RUN_DURATION = 0.6;
-/** 着地段占周期的比例（跑不是走：腾空比着地长） */
-const RUN_STANCE = 0.26;
-/**
- * 落脚点在根前多远（米）；离地点 = 落脚点 − 着地段位移。
- * 脚要落在重心下方略靠前的地方，蹬地腿在身后伸开——腿的摆动范围整体在身体后面，人才是"往前扑着跑"。
- * （初稿 0.3、二稿 0.25：脚落在身前太远，回摆时脚又伸到髋前 0.4 米，比头探得还远，
- *   俯视下看是腿在前、上身在后，像后仰着迈大步）
- */
-const RUN_CONTACT = 0.15;
-/** 回摆时脚最多伸到根前多远（米）：靠提膝把大腿送到前面，脚留在身下，不往前够 */
-const RUN_REACH = 0.24;
-/** 骨盆相对根的前送（米）：重心压在支撑脚之前 */
+const RUN_FRAMES = 36;
+/** 脚落在重心略前，落点按身高缩放，步长固定。 */
+const RUN_CONTACT = 0.2;
+/** 骨盆相对根的前送（米） */
 const RUN_HIPS_FORWARD = 0.05;
 /** 跑动时的前俯参数（度）。骨架上量出来的髋到颈连线前倾约为它的七成多（脊柱三节分担的那部分折不满） */
-const RUN_LEAN = 27;
+const RUN_LEAN = 20;
 /** 前俯里骨盆出的份额，其余由脊柱三节出。骨盆出大头：整条躯干一起前倾，而不是弓背 */
 const RUN_LEAN_HIPS = 0.7;
-const RUN_STANCE_TRAVEL = RUN_METRES_PER_CYCLE * RUN_STANCE; // 0.78 m
 
 // ───────────────────────── 待机 ─────────────────────────
 
@@ -108,28 +99,13 @@ export function cyclic(knots: [number, number][], phase: number): number {
 }
 
 /** 一条腿在相位 phase（0 = 这只脚落地）时的脚位。side：右 +1，左 −1 */
-function runLeg(phase: number, side: number): PoseSpec['legL'] {
-  const z0 = RUN_CONTACT;
-  const z1 = RUN_CONTACT - RUN_STANCE_TRAVEL;
+function runLeg(phase: number, side: number, scale: number, stance: number, push: number): PoseSpec['legL'] {
   const p = ((phase % 1) + 1) % 1;
-  // 着地段严格匀速后移（脚钉在地上），腾空段走样条
-  const fwd =
-    p <= RUN_STANCE
-      ? z0 + (z1 - z0) * (p / RUN_STANCE)
-      : cyclic(
-          [
-            [0, z0],
-            [RUN_STANCE / 2, (z0 + z1) / 2],
-            [RUN_STANCE, z1],
-            [0.42, z1 - 0.05],
-            [0.58, -0.14],
-            [0.74, RUN_REACH - 0.06],
-            [0.9, RUN_REACH],
-          ],
-          p,
-        );
+  // 和移动速度用同一段世界距离。摆腿前半段先收小腿，后半段再伸脚、回扒。
+  const u = Math.max(0, (p - stance) / (1 - stance));
+  const fwd = RUN_CONTACT + RUN_METRES_PER_CYCLE * (u * u * (3 - 2 * u) - p) / scale;
   const lift =
-    p <= RUN_STANCE
+    p <= stance
       ? 0
       : Math.max(
           0,
@@ -137,29 +113,30 @@ function runLeg(phase: number, side: number): PoseSpec['legL'] {
             [
               [0, 0],
               [0.15, 0],
-              [RUN_STANCE, 0],
-              [0.42, 0.3],
-              [0.58, 0.4],
-              [0.74, 0.3],
-              [0.9, 0.1],
+              [stance, 0],
+              [0.35, 0.14],
+              [0.42, 0.22],
+              [0.57, 0.315],
+              [0.74, 0.205],
+              [0.9, 0.065],
             ],
             p,
           ),
         );
   const heel = cyclic(
     [
-      [0, -8],
+      [0, -5],
       [0.07, 0],
-      [0.18, 12],
-      [RUN_STANCE, 55],
-      [0.42, 88],
-      [0.58, 60],
+      [stance * 0.62, 10],
+      [stance, push],
+      [0.42, 77],
+      [0.58, 48],
       [0.74, 12],
-      [0.9, -16],
+      [0.9, -10],
     ],
     p,
   );
-  return { at: [side * 0.085, fwd], lift, heel, yaw: side * 4, knee: [side * 0.08, 0.1, 1] };
+  return { at: [side * 0.065, fwd], lift, heel, yaw: side * 4, knee: [side * 0.08, 0.1, 1] };
 }
 
 function mix(a: Ruf, b: Ruf, k: number): Ruf {
@@ -215,22 +192,30 @@ export interface RunStyle {
   twist?: (phase: number) => number;
 }
 
-function runPose(phase: number, armed: boolean, lean: number, style: RunStyle = {}): PoseSpec {
+function runPose(phase: number, armed: boolean, lean: number, rig: HumanoidRig, style: RunStyle): PoseSpec {
   const TAU = Math.PI * 2;
-  const c = Math.cos(TAU * phase); // +1 = 右脚落地（右腿在前）
-  const bob = -0.085 - 0.026 * Math.cos(TAU * 2 * (phase - 0.06));
+  // 短腿提前蹬离，不拉直膝盖去够同一个后脚印。着地时长取整帧，避免起落时插值滑脚。
+  const scale = rig.proportions.height / 1.75;
+  const legLength = rig.proportions.thighLength + rig.proportions.calfLength;
+  // 支撑时脚相对髋后移不超过约八成腿长，给刚离地仍向后摆的小腿留出余量。
+  const frames = Math.floor(0.78 * legLength * RUN_FRAMES / RUN_METRES_PER_CYCLE);
+  const stance = Math.max(7, Math.min(10, frames)) / RUN_FRAMES;
+  // 踝高的骨架提踵时脚腕会绕前掌向前移得更多，少提一点才能蹬开膝盖。
+  const push = Math.max(34, Math.min(48, 85 - 400 * rig.proportions.ankleHeight / legLength));
+  const c = Math.cos(TAU * (phase + 0.045)); // 髋先送到，胸和手稍后反向摆到
+  const bob = -0.069 - 0.029 * Math.cos(TAU * 2 * (phase - 0.105));
   // 摆臂：右腿在前时左臂在前
   const swingL = 0.5 + 0.5 * Math.cos(TAU * (phase - 0.03));
   const swingR = 1 - swingL;
   const armSwing = (side: number, k: number): PoseSpec['armL'] => ({
     space: 'chest',
-    // 后摆到头时上臂后伸 60°，已经是肩的尽头（anatomy.ts 的 ARM_LIMITS_RELAXED.shoulderBehind）
-    // 前摆的方向写得偏高：方向在胸腔空间里，躯干前俯二十多度之后落到世界里正好是"拳到胸前"
-    dir: mix([side * 0.3, -0.78, -0.54], [side * 0.08, -0.4, 0.9], k),
-    reach: 0.74 - 0.17 * k,
-    pole: [side * 0.45, -0.4, -0.8],
-    fist: 0.7,
-    shrug: 4,
+    // 后摆留出肩的余量，前摆时屈肘把拳带到胸前，锁骨跟着送出。
+    dir: mix([side * 0.24, -0.91, -0.34], [-side * 0.06, -0.13, 1], k),
+    reach: 0.79 - 0.135 * k,
+    pole: [side * 0.31, -0.58, -0.86],
+    fist: 0.65,
+    forward: 8 * k - 3,
+    shrug: 1 + k,
   });
   // 剑尖的相位比手晚 0.07 个周期（约 40 毫秒）
   const lagR = 0.5 - 0.5 * Math.cos(TAU * (phase - 0.03 - 0.07));
@@ -238,13 +223,13 @@ function runPose(phase: number, armed: boolean, lean: number, style: RunStyle = 
   const sway = Math.cos(TAU * (phase - 0.15));
   return {
     // 骨盆略微前送，重心压在支撑脚之前；前俯量 lean 已扣掉模型静止站姿的后仰
-    hips: { at: [0.014 * sway, bob, RUN_HIPS_FORWARD], bend: lean * RUN_LEAN_HIPS, twist: -7 * c, side: 2.5 * sway },
-    torso: { bend: lean * (1 - RUN_LEAN_HIPS), twist: 15 * c + (style.twist ? style.twist(phase) : 0), side: -3 * sway },
+    hips: { at: [0.018 * sway, bob, RUN_HIPS_FORWARD], bend: lean * RUN_LEAN_HIPS, twist: -7 * c, side: -2 * sway },
+    torso: { bend: lean * (1 - RUN_LEAN_HIPS), twist: 7 * c + 8 * Math.cos(TAU * phase) + (style.twist ? style.twist(phase) : 0), side: 2.5 * sway },
     look: style.look ? style.look(phase) : [0, -0.06, 1],
     armL: style.armL ? style.armL(phase, swingL) : armSwing(-1, swingL),
     armR,
-    legR: runLeg(phase, 1),
-    legL: runLeg(phase + 0.5, -1),
+    legR: runLeg(phase, 1, scale, stance, push),
+    legL: runLeg(phase + 0.5, -1, scale, stance, push),
   };
 }
 
@@ -253,16 +238,16 @@ export const RUN_CYCLE_SECONDS = RUN_DURATION;
 
 /** 跑步循环里相位 phase（0 = 右脚落地，1 = 一个周期）的那个姿势；armed / style 同 run */
 export function runPoseAt(rig: HumanoidRig, phase: number, armed: boolean, style: RunStyle = {}): PoseSpec {
-  return runPose(phase, armed, RUN_LEAN + (style.lean ?? 0) - restLean(rig), style);
+  return runPose(phase, armed, RUN_LEAN + (style.lean ?? 0) - restLean(rig), rig, style);
 }
 
 /** 跑步循环：0.6 秒一个周期，RUN_METRES_PER_CYCLE 米。armed = 右手提剑（见 runSwordArm）；style 换手臂、加前俯（见 RunStyle） */
 export function run(rig: HumanoidRig, name: string, armed: boolean, style: RunStyle = {}): ClipBuilder {
   const b = new ClipBuilder(rig, name, { loop: true });
-  const n = 30;
+  const n = RUN_FRAMES;
   const lean = RUN_LEAN + (style.lean ?? 0) - restLean(rig);
   for (let i = 0; i <= n; i++) {
-    b.key((i / n) * RUN_DURATION, runPose(i / n, armed, lean, style), { ease: 'linear' });
+    b.key((i / n) * RUN_DURATION, runPose(i / n, armed, lean, rig, style), { ease: 'linear' });
   }
   // 表现事件：脚步
   b.marker('foot_r', 0).marker('foot_l', RUN_DURATION / 2);

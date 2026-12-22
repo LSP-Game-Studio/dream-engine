@@ -1,22 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { PointLightSystem, packLightGrid } from './lights';
-import { FRAME, FRAME_FLOATS, LIGHT_GRID_CELLS, MAX_POINT_LIGHTS, POINT_LIGHT_FLOATS } from './shaders';
+import { LIGHT_GRID_FLOATS, LIGHT_GRID_LENGTH, PointLightSystem, packLightGrid } from './lights';
+import { FRAME, FRAME_FLOATS, LIGHT_CELL_COUNT_BITS, LIGHT_GRID, LIGHT_GRID_U32, MAX_POINT_LIGHTS, POINT_LIGHT_FLOATS } from './shaders';
 
 const WARM: [number, number, number] = [1, 0.5, 0.25];
 
 describe('PointLightSystem', () => {
-  it('帧 uniform 里留的位置正好放得下上限那么多盏灯', () => {
-    // 灯后面是分格：原点和每米几格（一个 vec4），再是每格的掩码
-    expect(FRAME.lights + MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS).toBe(FRAME.lightGrid);
-    expect(FRAME.lightGrid + 4).toBe(FRAME.lightCells);
-    expect(FRAME.lightCells + LIGHT_GRID_CELLS).toBe(FRAME_FLOATS);
-    // 掩码数组在 16 字节的边界上（array<vec4u> 的对齐）
-    expect((FRAME.lightCells * 4) % 16).toBe(0);
-    // 点光数组紧跟在最后一个 vec4（PBR 的环境参数）后面
-    expect(FRAME.env + 4).toBe(FRAME.lights);
+  it('帧 uniform 里只留分格的取景；上限够一场灯会用', () => {
+    // 灯和格子的内容在存储缓冲里；帧 uniform 末尾是分格的两个 vec4（原点和每米几格、各方向几格）
+    expect(FRAME.env + 4).toBe(FRAME.lightGrid);
+    expect(FRAME.lightGrid + 4).toBe(FRAME.lightGridSize);
+    expect(LIGHT_GRID_FLOATS).toBe(8);
+    expect(FRAME.lightGrid + LIGHT_GRID_FLOATS).toBeLessThanOrEqual(FRAME_FLOATS);
     expect(FRAME.outlineFar + 4).toBe(FRAME.env);
     expect(new PointLightSystem().max).toBe(MAX_POINT_LIGHTS);
-    expect(MAX_POINT_LIGHTS).toBeGreaterThanOrEqual(8);
+    expect(MAX_POINT_LIGHTS).toBeGreaterThanOrEqual(512);
+    expect(LIGHT_GRID_LENGTH).toBe(LIGHT_GRID_U32);
   });
 
   it('pack：位置、半径、颜色 × 亮度', () => {
@@ -73,44 +71,73 @@ describe('PointLightSystem', () => {
     expect(out[4]).toBeCloseTo(1.5, 6);
   });
 
-  it('超过上限：按"到注视点的距离 − 半径"留下最近的，结果从近到远', () => {
+  it('没超过上限：全部生效，次序是加入的次序，和注视点在哪无关（镜头走动时写出来的数不变）', () => {
     const sys = new PointLightSystem();
-    // 40 盏沿 x 轴排开，乱序加入
-    const xs = Array.from({ length: 40 }, (_, i) => ((i * 17) % 40) * 3);
+    const xs = Array.from({ length: 600 }, (_, i) => ((i * 17) % 600) * 3);
+    for (const x of xs) sys.add({ position: [x, 0, 0], color: WARM, intensity: 1, radius: 2 });
+    const a = new Float32Array(MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS);
+    const b = new Float32Array(MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS);
+    expect(sys.pack([30, 0, 0], a, 0)).toBe(600);
+    expect(sys.pack([-900, 5, 40], b, 0)).toBe(600);
+    expect(Array.from({ length: 600 }, (_, i) => a[i * POINT_LIGHT_FLOATS]!)).toEqual(xs);
+    expect(Array.from(b)).toEqual(Array.from(a));
+  });
+
+  it('超过上限：按"到注视点的距离 − 半径"留下最近的 max 盏，次序还是加入的次序', () => {
+    const sys = new PointLightSystem();
+    // 上限的两倍半那么多盏沿 x 轴排开，乱序加入
+    const total = MAX_POINT_LIGHTS * 2 + MAX_POINT_LIGHTS / 2 + 1;
+    const xs = Array.from({ length: total }, (_, i) => ((i * 1009) % total) * 3);
+    expect(new Set(xs).size).toBe(total);
     for (const x of xs) sys.add({ position: [x, 0, 0], color: WARM, intensity: 1, radius: 2 });
     const out = new Float32Array(MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS);
-    const n = sys.pack([30, 0, 0], out, 0);
+    const focus = total * 1.5 + 0.7;
+    const n = sys.pack([focus, 0, 0], out, 0);
     expect(n).toBe(MAX_POINT_LIGHTS);
     const picked = Array.from({ length: n }, (_, i) => out[i * POINT_LIGHT_FLOATS]!);
-    const expected = xs
-      .slice()
-      .sort((a, b) => Math.abs(a - 30) - Math.abs(b - 30) || xs.indexOf(a) - xs.indexOf(b))
-      .slice(0, MAX_POINT_LIGHTS);
-    expect(picked.slice().sort((a, b) => a - b)).toEqual(expected.slice().sort((a, b) => a - b));
-    for (let i = 1; i < n; i++) expect(Math.abs(picked[i]! - 30)).toBeGreaterThanOrEqual(Math.abs(picked[i - 1]! - 30));
-    expect(sys.count).toBe(40);
+    const nearest = new Set(xs.slice().sort((a, b) => Math.abs(a - focus) - Math.abs(b - focus)).slice(0, MAX_POINT_LIGHTS));
+    expect(picked).toEqual(xs.filter((x) => nearest.has(x)));
+    expect(sys.count).toBe(total);
+    // 注视点挪到另一头：换成那一头的灯
+    sys.pack([0, 0, 0], out, 0);
+    const far = Array.from({ length: n }, (_, i) => out[i * POINT_LIGHT_FLOATS]!);
+    expect(Math.max(...far)).toBe((MAX_POINT_LIGHTS - 1) * 3);
+  });
+
+  it('超过上限、得分一样的灯：先加的优先，正好留下 max 盏', () => {
+    const sys = new PointLightSystem();
+    for (let i = 0; i < MAX_POINT_LIGHTS + 40; i++) sys.add({ position: [0, 0, 0], color: [i, 0, 0], intensity: 1, radius: 2 });
+    const out = new Float32Array(MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS);
+    expect(sys.pack([5, 0, 0], out, 0)).toBe(MAX_POINT_LIGHTS);
+    for (let i = 0; i < MAX_POINT_LIGHTS; i++) expect(out[i * POINT_LIGHT_FLOATS + 4]).toBe(i);
   });
 
   it('半径大的灯离得远也排得上：比的是光照得到的边缘', () => {
     const sys = new PointLightSystem();
     for (let i = 0; i < MAX_POINT_LIGHTS; i++) sys.add({ position: [10 + i, 0, 0], color: WARM, intensity: 1, radius: 1 });
-    sys.add({ position: [40, 0, 0], color: [0, 0, 9], intensity: 1, radius: 35 });
+    sys.add({ position: [MAX_POINT_LIGHTS + 40, 0, 0], color: [0, 0, 9], intensity: 1, radius: MAX_POINT_LIGHTS + 35 });
     const out = new Float32Array(MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS);
     expect(sys.pack([0, 0, 0], out, 0)).toBe(MAX_POINT_LIGHTS);
-    // 那盏大灯的得分是 40 − 35 = 5，排第一
-    expect(out[0]).toBe(40);
-    expect(out[6]).toBe(9);
+    // 那盏大灯的得分是 5，比谁都小：留下了（最后加的，排在最后），挤掉的是最远的那盏小灯
+    const last = (MAX_POINT_LIGHTS - 1) * POINT_LIGHT_FLOATS;
+    expect(out[last]).toBe(MAX_POINT_LIGHTS + 40);
+    expect(out[last + 6]).toBe(9);
+    expect(out[last - POINT_LIGHT_FLOATS]).toBe(10 + MAX_POINT_LIGHTS - 2);
   });
 });
 
 describe('点光的分格', () => {
-  const N = 16;
-  /** 着色器里查格子的那几步（单精度） */
-  const maskAt = (out: Float32Array, grid: number, cells: Uint32Array, x: number, z: number): number => {
-    const gx = Math.fround(Math.fround(Math.fround(x) - out[grid]!) * out[grid + 2]!);
-    const gz = Math.fround(Math.fround(Math.fround(z) - out[grid + 1]!) * out[grid + 3]!);
-    if (gx < 0 || gz < 0 || gx >= N || gz >= N) return 0;
-    return cells[Math.floor(gz) * N + Math.floor(gx)]!;
+  const G = MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS;
+  const fresh = (): { out: Float32Array; cells: Uint32Array } => ({ out: new Float32Array(G + LIGHT_GRID_FLOATS), cells: new Uint32Array(LIGHT_GRID_U32) });
+  /** 着色器里查格子的那几步（单精度）：返回这一格的灯的下标 */
+  const lightsAt = (out: Float32Array, cells: Uint32Array, x: number, z: number): number[] => {
+    const gx = Math.fround(Math.fround(Math.fround(x) - out[G]!) * out[G + 2]!);
+    const gz = Math.fround(Math.fround(Math.fround(z) - out[G + 1]!) * out[G + 3]!);
+    if (gx < 0 || gz < 0 || gx >= out[G + 4]! || gz >= out[G + 5]!) return [];
+    const c = cells[Math.floor(gz) * out[G + 4]! + Math.floor(gx)]!;
+    const start = c >>> LIGHT_CELL_COUNT_BITS;
+    const count = c & ((1 << LIGHT_CELL_COUNT_BITS) - 1);
+    return Array.from(cells.subarray(start, start + count));
   };
   /** 可重复的随机数 */
   const rng = (seed: number) => () => {
@@ -118,57 +145,92 @@ describe('点光的分格', () => {
     return seed / 4294967296;
   };
 
-  it('照得到一个点的灯都在那一格的掩码里（随机的灯和点；不漏）', () => {
+  it('照得到一个点的灯都在那一格里（随机的灯和点；不漏），格子里的下标从小到大、不重复', () => {
     const rand = rng(7);
     for (let round = 0; round < 40; round++) {
-      const count = 1 + Math.floor(rand() * 16);
-      const out = new Float32Array(16 * POINT_LIGHT_FLOATS + 4);
-      const cells = new Uint32Array(N * N);
+      // 前一半是十几盏的小场面，后一半是几百盏
+      const count = round < 20 ? 1 + Math.floor(rand() * 16) : 100 + Math.floor(rand() * 700);
+      const spread = round < 20 ? 60 : 600;
+      const { out, cells } = fresh();
       for (let i = 0; i < count; i++) {
         const o = i * POINT_LIGHT_FLOATS;
-        out[o] = (rand() - 0.5) * 60;
+        out[o] = (rand() - 0.5) * spread;
         out[o + 1] = rand() * 4;
-        out[o + 2] = (rand() - 0.5) * 60;
-        out[o + 3] = 0.5 + rand() * 9;
+        out[o + 2] = (rand() - 0.5) * spread;
+        out[o + 3] = 0.5 + rand() * 14;
       }
-      packLightGrid(out, 0, count, 16 * POINT_LIGHT_FLOATS, cells);
+      const used = packLightGrid(out, count, out, G, cells);
+      expect(used).toBeLessThanOrEqual(LIGHT_GRID_U32);
+      expect(out[G + 4]).toBeLessThanOrEqual(LIGHT_GRID);
+      expect(out[G + 5]).toBeLessThanOrEqual(LIGHT_GRID);
       for (let k = 0; k < 400; k++) {
-        const x = (rand() - 0.5) * 90;
+        const x = (rand() - 0.5) * spread * 1.5;
         const y = rand() * 6 - 1;
-        const z = (rand() - 0.5) * 90;
-        const mask = maskAt(out, 16 * POINT_LIGHT_FLOATS, cells, x, z);
+        const z = (rand() - 0.5) * spread * 1.5;
+        const list = lightsAt(out, cells, x, z);
+        for (let i = 1; i < list.length; i++) expect(list[i]!).toBeGreaterThan(list[i - 1]!);
+        for (const i of list) expect(i).toBeLessThan(count);
+        const has = new Set(list);
         for (let i = 0; i < count; i++) {
           const o = i * POINT_LIGHT_FLOATS;
           const d = Math.hypot(out[o]! - x, out[o + 1]! - y, out[o + 2]! - z);
-          if (d < out[o + 3]!) expect((mask >>> i) & 1, `第 ${round} 轮第 ${i} 盏`).toBe(1);
+          if (d < out[o + 3]!) expect(has.has(i), `第 ${round} 轮第 ${i} 盏`).toBe(true);
         }
       }
     }
   });
 
-  it('离得远的灯不在掩码里（真的省了：两盏隔得很远的灯，各自脚下只有自己）', () => {
-    const out = new Float32Array(16 * POINT_LIGHT_FLOATS + 4);
-    const cells = new Uint32Array(N * N);
+  it('离得远的灯不在格子里（真的省了：两盏隔得很远的灯，各自脚下只有自己）', () => {
+    const { out, cells } = fresh();
     out.set([-20, 1, 0, 3], 0);
     out.set([20, 1, 0, 3], POINT_LIGHT_FLOATS);
-    packLightGrid(out, 0, 2, 16 * POINT_LIGHT_FLOATS, cells);
-    expect(maskAt(out, 16 * POINT_LIGHT_FLOATS, cells, -20, 0)).toBe(1);
-    expect(maskAt(out, 16 * POINT_LIGHT_FLOATS, cells, 20, 0)).toBe(2);
-    expect(maskAt(out, 16 * POINT_LIGHT_FLOATS, cells, 0, 0)).toBe(0);
+    packLightGrid(out, 2, out, G, cells);
+    expect(lightsAt(out, cells, -20, 0)).toEqual([0]);
+    expect(lightsAt(out, cells, 20, 0)).toEqual([1]);
+    expect(lightsAt(out, cells, 0, 0)).toEqual([]);
     // 格子外面：哪盏都照不到
-    expect(maskAt(out, 16 * POINT_LIGHT_FLOATS, cells, 100, 0)).toBe(0);
+    expect(lightsAt(out, cells, 100, 0)).toEqual([]);
   });
 
-  it('没有灯：掩码全 0；不分格（all）：每个像素都是全部的灯', () => {
-    const out = new Float32Array(16 * POINT_LIGHT_FLOATS + 4);
-    const cells = new Uint32Array(N * N).fill(9);
-    packLightGrid(out, 0, 0, 16 * POINT_LIGHT_FLOATS, cells);
-    expect(cells.every((c) => c === 0)).toBe(true);
-    expect(maskAt(out, 16 * POINT_LIGHT_FLOATS, cells, 3, 4)).toBe(0);
+  it('一条街的灯笼（上限那么多盏，每隔 4 米一盏、半径 10 米）：每个像素只算附近的十来盏', () => {
+    const { out, cells } = fresh();
+    // 32 条街，每条 32 盏
+    for (let i = 0; i < MAX_POINT_LIGHTS; i++) out.set([(i % 32) * 4, 3, Math.floor(i / 32) * 60, 10], i * POINT_LIGHT_FLOATS);
+    packLightGrid(out, MAX_POINT_LIGHTS, out, G, cells);
+    let worst = 0;
+    for (let x = -5; x < 130; x += 3.1) for (let z = -5; z < 1870; z += 7.3) worst = Math.max(worst, lightsAt(out, cells, x, z).length);
+    // 真照得到一个点的最多 5 盏（± 10 米里每 4 米一盏）；格子是保守的，但不该到几十盏
+    expect(worst).toBeGreaterThanOrEqual(5);
+    expect(worst).toBeLessThanOrEqual(12);
+  });
+
+  it('很多大灯叠在一起：下标表放不下时把格子放大，照样不漏', () => {
+    const { out, cells } = fresh();
+    // 一盏小灯把平均半径压低不了多少；上限那么多盏半径 200 米的灯挤在 1 公里见方里
+    for (let i = 0; i < MAX_POINT_LIGHTS; i++) out.set([(i % 32) * 30, 3, Math.floor(i / 32) * 30, i === 0 ? 1 : 200], i * POINT_LIGHT_FLOATS);
+    const used = packLightGrid(out, MAX_POINT_LIGHTS, out, G, cells);
+    expect(used).toBeLessThanOrEqual(LIGHT_GRID_U32);
+    const list = new Set(lightsAt(out, cells, 480, 480));
+    for (let i = 1; i < MAX_POINT_LIGHTS; i++) {
+      if (Math.hypot((i % 32) * 30 - 480, Math.floor(i / 32) * 30 - 480) < 200) expect(list.has(i)).toBe(true);
+    }
+    // 小的下标表（调用方给的缓冲小）：一直放大到一格，全部的灯
+    const small = new Uint32Array(MAX_POINT_LIGHTS + 1);
+    expect(packLightGrid(out, MAX_POINT_LIGHTS, out, G, small)).toBe(MAX_POINT_LIGHTS + 1);
+    expect([out[G + 4], out[G + 5]]).toEqual([1, 1]);
+    expect(lightsAt(out, small, 480, 480).length).toBe(MAX_POINT_LIGHTS);
+  });
+
+  it('没有灯：0 格，哪里都是 0 盏；不分格（all）：每个像素都是全部的灯', () => {
+    const { out, cells } = fresh();
+    out.fill(9, G);
+    expect(packLightGrid(out, 0, out, G, cells)).toBe(0);
+    expect(Array.from(out.subarray(G))).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(lightsAt(out, cells, 3, 4)).toEqual([]);
     out.set([5, 1, 5, 2], 0);
     out.set([-5, 1, -5, 2], POINT_LIGHT_FLOATS);
     out.set([0, 1, 9, 2], 2 * POINT_LIGHT_FLOATS);
-    packLightGrid(out, 0, 3, 16 * POINT_LIGHT_FLOATS, cells, true);
-    for (const [x, z] of [[0, 0], [500, -500], [5, 5]] as const) expect(maskAt(out, 16 * POINT_LIGHT_FLOATS, cells, x, z)).toBe(0b111);
+    expect(packLightGrid(out, 3, out, G, cells, true)).toBe(4);
+    for (const [x, z] of [[0, 0], [500, -500], [5, 5]] as const) expect(lightsAt(out, cells, x, z)).toEqual([0, 1, 2]);
   });
 });

@@ -52,7 +52,7 @@ export function mixamoToStandard(name: string): HumanoidJointName | null {
 }
 
 /** 参考点：标准关节 ← 哪个 Mixamo 关节的位置 */
-const LANDMARK_SOURCES: Partial<Record<HumanoidJointName, string>> = {
+export const LANDMARK_SOURCES: Partial<Record<HumanoidJointName, string>> = {
   hips: 'Hips',
   spine: 'Spine',
   chest: 'Spine1',
@@ -102,6 +102,12 @@ export interface CharRigOptions {
   props?: { spec: PropSpec; prop: ModelData }[];
   /** 布料（meta.json 的 cloth）：下摆的弹簧链、胳膊上的离群顶点 */
   cloth?: ClothSpec;
+  /**
+   * 缩放和平移直接给（meta.json 的 fit）：成品坐标 = (输入坐标 + shift) × scale。缺省按这个网格自己的包围盒和骨盆量。
+   * 一个角色拆成几个文件（身体、头发、衣服各一个）时每个文件都要给同一份：单量一件衣服的包围盒得不到整个人的比例。
+   * 这时 height 仍是整个人的身高（头顶的参考点用它）
+   */
+  placement?: { scale: number; shift: Vec3 };
 }
 
 /** rig.json 的内容：身高，和要模拟的弹簧链（packages/game 的 actors/rigs.ts 读） */
@@ -237,6 +243,10 @@ export interface CharRigResult {
   skirt?: SkirtFit & { moved: number };
   /** 胳膊上的离群顶点 */
   strays: StrayReport;
+  /** 输入到成品的换算：成品坐标 = (输入坐标 + shift) × scale。形变（shapes.ts）按它把成品顶点对回输入 */
+  placement: { scale: number; shift: Vec3 };
+  /** 摆标准骨架用的参考点（成品坐标） */
+  landmarks: Landmarks;
 }
 
 /**
@@ -254,8 +264,8 @@ export function rigMixamoCharacter(input: ModelData, options: CharRigOptions): C
   const hips = pos.get('Hips');
   if (!hips) throw new Error(`${options.name}：找不到 mixamorig:Hips（不是 Mixamo 骨架？）`);
   const b = computeBounds(mesh.positions);
-  const k = options.height / (b.max[1] - b.min[1]);
-  const shift: Vec3 = [-hips[0], -b.min[1], -hips[2]];
+  const k = options.placement?.scale ?? options.height / (b.max[1] - b.min[1]);
+  const shift: Vec3 = options.placement?.shift ?? [-hips[0], -b.min[1], -hips[2]];
   const place = (p: ArrayLike<number>): Vec3 => [(p[0]! + shift[0]) * k, (p[1]! + shift[1]) * k, (p[2]! + shift[2]) * k];
 
   const n = mesh.positions.length / 3;
@@ -351,7 +361,7 @@ export function rigMixamoCharacter(input: ModelData, options: CharRigOptions): C
   };
   // —— 道具：烘进网格。静止姿势就是重绑后的 T 字站姿；挂点由 fitHumanoid 按手、胸、髋的位置算好 ——
   for (const { spec, prop } of options.props ?? []) attachProp(model, prop, spec);
-  return { model, rig: rigJson, unmapped, strays, ...(skirt ? { skirt } : {}) };
+  return { model, rig: rigJson, unmapped, strays, placement: { scale: k, shift }, landmarks, ...(skirt ? { skirt } : {}) };
 }
 
 /** 标准骨架的关节名（测试用） */
@@ -449,7 +459,7 @@ export async function runCharRig(src: string, dst: string, options: RunCharRigOp
     model.meshes[0] = simp.mesh;
     console.log(`${options.name}：减面 ${before} → ${simp.result.triangles} 三角形（目标 ${options.triangles}，相对误差 ${simp.result.error.toFixed(4)}）`);
   }
-  const result = rigMixamoCharacter(model, { name: options.name, height: options.height, props, ...(options.cloth ? { cloth: options.cloth } : {}) });
+  const result = rigMixamoCharacter(model, { name: options.name, height: options.height, props, ...(options.cloth ? { cloth: options.cloth } : {}), ...(options.placement ? { placement: options.placement } : {}) });
   if (result.strays.count) {
     const f = (v?: Vec3): string => (v ? v.map((x) => x.toFixed(2)).join(', ') : '');
     const fixed = options.cloth?.strayArms === 'fix';
@@ -463,7 +473,23 @@ export async function runCharRig(src: string, dst: string, options: RunCharRigOp
     console.log(formatKtx2Report(k.report));
   }
   ensureDir(dirname(dst));
-  writeModel(dst, result.model);
+  // 形变：GLB 旁边有同名的 .shapes（建模脚本写的源文件）就对到成品上，写成 <角色>.shapes。它按顶点编号存，所以这里先把网格排好、写的时候不再排
+  const shapeSrc = src.replace(/\.glb$/i, '.shapes');
+  if (existsSync(shapeSrc) && shapeSrc !== src) {
+    if (options.cloth?.skirt) throw new Error(`${options.name}：带形变的角色暂不支持 cloth.skirt（下摆关节的位置是量出来的，不随形变走）`);
+    const { reorderModel } = await import('../reorder');
+    const { bindShapes, parseShapeSource } = await import('./shapes');
+    const { encodeShapes } = await import('@dream/format');
+    const { readFileSync, writeFileSync } = await import('node:fs');
+    result.model = reorderModel(result.model);
+    const bound = bindShapes(parseShapeSource(new Uint8Array(readFileSync(shapeSrc))), { name: options.name, mesh: result.model.meshes[0]!, ...result.placement, landmarks: result.landmarks, landmarkSources: LANDMARK_SOURCES });
+    const out = encodeShapes(bound.set);
+    writeFileSync(dst.replace(/\.wxm$/, '.shapes'), out);
+    console.log(`${options.name}：形变 ${bound.set.shapes.length} 组（${(out.byteLength / 1e6).toFixed(1)} MB），没对上的顶点 ${bound.report.unmatched} 个，对位最大偏差 ${bound.report.worst.toExponential(1)}`);
+    writeModel(dst, result.model, { reorder: false });
+  } else {
+    writeModel(dst, result.model);
+  }
   writeJson(dst.replace(/\.wxm$/, '.rig.json'), result.rig);
   if (options.render) {
     const { loadClipLibrary, sheetClipsFor } = await import('../host');

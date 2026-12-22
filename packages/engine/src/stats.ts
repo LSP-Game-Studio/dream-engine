@@ -6,7 +6,7 @@ export interface RenderStats {
   gpuMs: number | null;
   /** 最近一次读回来的 GPU 帧时间的原始值（gpuMs 是平滑过的，量 99 分位和最慢一帧要用这个）；还没读到为 null */
   gpuSampleMs: number | null;
-  /** 最近一次读回来的各遍的显卡时间（毫秒）：shadow / main / composite / bloom / distort / final，那一帧没跑的遍没有这一项。
+  /** 最近一次读回来的各遍的显卡时间（毫秒）：shadow（开了级联时第 1 张起是 shadow1、shadow2……）/ main / composite / bloom / distort / final，那一帧没跑的遍没有这一项。
    *  一遍的时间按"它的结尾 − 上一遍的结尾"算，各遍加起来是整帧；上一遍收尾的活（多重采样的解析）算在下一遍头上。创建选项 passTiming 开着才有，否则为 null */
   gpuPassMs: Record<string, number> | null;
   /** 到现在读回来过多少次 GPU 帧时间（读回是异步的，不是每帧都有；压测页靠它知道 gpuSampleMs 是不是新的一个） */

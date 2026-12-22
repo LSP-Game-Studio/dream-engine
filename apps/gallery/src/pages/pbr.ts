@@ -1,7 +1,7 @@
 // 引擎测试页 · PBR 材质：三排球（非金属从光滑到粗糙、金属从光滑到粗糙、台球那样的亮面球）、一块木头、一块绿呢地面。
 // 检查：GGX 高光、解析式的环境反射和柔光箱、柔和的影子、按盒子取景的阴影图（压低镜头精度不变）、电影式色调映射、点光。
 // 参数：pitch / yaw / dist / fov（角度制）相机  t=秒（冻结时间）  shadow=0 关阴影  tonemap=soft 换回软夹  lamp=0 关柔光箱
-//       bounds=0 阴影图换回"贴合看得见的地面"（对比用）  env=studio（缺省，室内的灯）| sky（室外）| none（没有环境贴图，反射走解析式）
+//       bounds=0 阴影图换回"贴合看得见的地面"（对比用）；再加 cascades=2…4 分成几张级联，far=米 是 shadow.maxDistance  env=studio（缺省，室内的灯）| sky（室外）| none（没有环境贴图，反射走解析式）
 //       ground=stone 地面换成三向投影的石板（法线贴图 + 粗糙度贴图）  ao=0.8 开屏幕空间的环境遮蔽
 //       sky=1 把环境贴图画成天空  vol=1 体积光（另立一排柱子挡光）
 //       ssr=1 屏幕空间反射：地面变成湿的（光滑、会映出上面的球）；数是强度
@@ -73,6 +73,9 @@ export async function run(ctx: PageContext): Promise<void> {
   }
   if (params.get('shadow') === '0') r.shadow.enabled = false;
   if (params.get('bounds') !== '0') r.shadow.bounds = { min: [-5, 0, -4], max: [5, 1.5, 4] };
+  const cascades = Number(params.get('cascades') ?? 1);
+  if (cascades === 2 || cascades === 3 || cascades === 4) r.shadow.cascades = cascades;
+  if (Number(params.get('far')) > 0) r.shadow.maxDistance = Number(params.get('far'));
 
   const cam = r.camera;
   cam.near = 0.1;

@@ -227,10 +227,12 @@ describe('导入', () => {
       ['upperarm_r', 'lowerarm_r', 'RightArm', 'RightForeArm'],
       ['calf_r', 'foot_r', 'RightShin', 'RightFoot'],
       ['thigh_r', 'calf_r', 'RightLeg', 'RightShin'],
-      ['chest', 'upper_chest', 'Spine2', 'Chest'],
     ] as const) {
       close(boneDir(w, a, b), srcBone(pose.rot!, sa, sb), 0.01);
     }
+    // 躯干不按骨方向校正：标准骨架自己的静止骨方向转过同样的角度
+    const stand = worldRotations(std, { ...clip, tracks: [] }, 0);
+    close(boneDir(w, 'chest', 'upper_chest'), qRotate(qAxisAngle([1, 0, 0], 30 * DEG), boneDir(stand, 'chest', 'upper_chest')), 0.01);
     const arm = boneDir(w, 'upperarm_l', 'lowerarm_l');
     expect(arm[1]).toBeGreaterThan(0.8);
     expect(arm[2]).toBeGreaterThan(0.4);

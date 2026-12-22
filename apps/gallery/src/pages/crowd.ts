@@ -5,8 +5,8 @@
 //            rigid  不蒙皮：刚体网格，只靠实例矩阵上下颠（下限）
 //            half   同 each，但离场地中心超过 far=（米，缺省 10）的人隔帧才更新动画
 //       body=figure（缺省，测试小人，7 个关节）| mannequin（标准人形骨架的人台，45 个关节）| swordsman（.cache/models/swordsman.wxm，45 个关节）
-//       shadow=0|1（缺省 1）  shadowRes=阴影图边长  outline=0|1|hull|edge|mixed（缺省 1 = 渲染器的缺省）
-//       lights=N 撒 N 盏点光（最多 16）  lightgrid=0 不分格（对照）
+//       shadow=0|1（缺省 1）  shadowRes=阴影图边长  cascades=2…4 阴影分成几张级联  outline=0|1|hull|edge|mixed（缺省 1 = 渲染器的缺省）
+//       lights=N 撒 N 盏点光（最多 r.lights.max = 2048）  lightgrid=0 不分格（对照）
 //       samples= compact= ratio= compress=（各页共用，见 main.ts 的 rendererOptions）
 //       q=auto|low|mid|high 画质档（不给 = 不用，和原来一样；另认 sr= rt= dr=，见 main.ts 的 pageQuality）：状态行写档和此刻的 3D 像素比
 //        t=秒（冻结，截图用）  arena=场地半宽（米，缺省 20）
@@ -185,6 +185,8 @@ export async function run(ctx: PageContext): Promise<void> {
   else if (outline === 'hull' || outline === 'edge' || outline === 'mixed') r.outline.mode = outline;
   const shadowRes = Number(params.get('shadowRes') ?? '');
   if (shadowRes > 0) r.shadow.resolution = shadowRes;
+  const cascades = Number(params.get('cascades') ?? 1);
+  if (cascades === 2 || cascades === 3 || cascades === 4) r.shadow.cascades = cascades;
   // 点光：lights=N 在场地里撒 N 盏（位置和半径按序号定，每次一样）；lightgrid=0 不分格（每个像素算全部的灯，对照用）
   const lightCount = Math.max(0, Math.min(r.lights.max, Number(params.get('lights') ?? 0)));
   for (let i = 0; i < lightCount; i++) {

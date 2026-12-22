@@ -8,6 +8,8 @@
 //  · 给了 out（本地路径）就把产物写到那里，并在旁边写 <out>.gen.json：预设、变体、种子、提示词、参考图、ComfyUI 版本、日期。
 //    以后要重出同一张图、或者要查某个素材是哪个模型出的，看这份记录。量化方式不同的变体同一个种子出的东西不同，
 //    所以记录里写着变体；跨机器不保证能重出一模一样的。
+//  · 编辑和去背时，种子和参考图的来历撞上会出杂斑（seeds.mjs 的文件头）：自动换成后面第一个没用过的，日志里说一声，
+//    记录里 inputs.seed 是真正用的，inputs.requestedSeed 是原来要的。
 //  · 类型在 index.d.ts。
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -17,12 +19,14 @@ import { doctor as runDoctor } from './doctor.mjs';
 import { buildImageEdit, buildRemoveBackground, buildTextToAudio, buildTextToImage, buildTextToMusic } from './graphs.mjs';
 import { cleanAlpha } from './png.mjs';
 import { TIERS, resolvePreset, tierOf, variantFor } from './registry.mjs';
+import { avoidSeeds, seedsBehind } from './seeds.mjs';
 
 export { BUSY_PATTERN, ComfyError, DEFAULT_URL, createClient, summarizeExecutionError, summarizeRejection } from './client.mjs';
 export { comboOptions, doctor, formatDoctor } from './doctor.mjs';
 export { buildImageEdit, buildRemoveBackground, buildTextToAudio, buildTextToImage, buildTextToMusic, validateGraph } from './graphs.mjs';
-export { cleanAlpha, decodePng, encodePng } from './png.mjs';
+export { cleanAlpha, decodePng, encodePng, readPngText } from './png.mjs';
 export { CAPABILITIES, DEFAULTS, FILE_ROLES, PRESETS, TIERS, licenceCleared, modelsMarkdown, presetDigest, presetsFor, resolvePreset, tierOf, variantFor } from './registry.mjs';
+export { avoidSeeds, seedsBehind, seedsInGraph } from './seeds.mjs';
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
@@ -30,8 +34,9 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 export const sidecarPath = (out) => `${out}.gen.json`;
 
 /**
- * 一份生成记录。inputs 是这一次调用给的参数（提示词、种子、宽高……），references 是参考文件（名字 + 内容的摘要）。
- * @param {{ capability: string, preset: string, variant: { tier: string, files: object, params: object }, tier: string, inputs: object, references?: { name: string, sha256: string, bytes: number }[], comfyui: string | null, licence: object, output?: { file: string, bytes: number, sha256: string }, date?: string }} r
+ * 一份生成记录。inputs 是这一次调用给的参数（提示词、种子、宽高……），references 是参考文件（名字 + 内容的摘要），
+ * sourceSeeds 是参考图往上各代用过的种子（再拿这张图去编辑时要避开；没有就不写）。
+ * @param {{ capability: string, preset: string, variant: { tier: string, files: object, params: object }, tier: string, inputs: object, references?: { name: string, sha256: string, bytes: number }[], sourceSeeds?: number[], comfyui: string | null, licence: object, output?: { file: string, bytes: number, sha256: string }, date?: string }} r
  */
 export function makeRecord(r) {
   return {
@@ -44,6 +49,7 @@ export function makeRecord(r) {
     params: r.variant.params,
     inputs: r.inputs,
     references: r.references ?? [],
+    ...(r.sourceSeeds?.length ? { sourceSeeds: r.sourceSeeds } : {}),
     comfyui: r.comfyui,
     licence: { commercial: r.licence?.commercial ?? 'unchecked', name: r.licence?.name ?? null },
     output: r.output ?? null,
@@ -85,10 +91,18 @@ export function createComfy(options = {}) {
     const bytes = readFileSync(file);
     const hash = sha256(bytes);
     const remote = await client.upload(bytes, `dreamcomfy_${hash.slice(0, 12)}_${basename(file)}`);
-    return { remote, ref: { name: basename(file), sha256: hash, bytes: bytes.length } };
+    return { remote, ref: { name: basename(file), sha256: hash, bytes: bytes.length }, seeds: seedsBehind(file, bytes) };
   }
 
-  async function finish({ capability, prep, graph, inputs, references, out, kind, label, post }) {
+  /** 种子避开参考图的来历。seeds 是写进记录的那两栏，sourceSeeds 是要避开的全部 */
+  function pickSeed(label, requested, ups) {
+    const sourceSeeds = [...new Set(ups.flatMap((u) => u.seeds))].sort((a, b) => a - b);
+    const seed = avoidSeeds(requested, sourceSeeds);
+    if (seed !== requested) log(`[${label}] seed ${requested} was already used to make the input image, which ruins the result; using ${seed} instead`);
+    return { seed, sourceSeeds, seeds: seed === requested ? { seed } : { seed, requestedSeed: requested } };
+  }
+
+  async function finish({ capability, prep, graph, inputs, references, sourceSeeds, out, kind, label, post }) {
     const entry = await client.run(graph, { label });
     const files = client.outputsOf(entry).filter((f) => f.node === 'save' && (f.type ?? 'output') === 'output');
     if (files.length === 0) throw new Error(`${label}: ComfyUI finished but the save node reported no ${kind} (outputs: ${JSON.stringify(entry.outputs ?? {}).slice(0, 300)})`);
@@ -102,6 +116,7 @@ export function createComfy(options = {}) {
       tier: prep.e.tier,
       inputs: postInfo ? { ...inputs, post: postInfo } : inputs,
       references,
+      sourceSeeds,
       comfyui: prep.e.comfyui,
       licence: prep.preset.licence,
       output: out ? { file: basename(out), bytes: bytes.length, sha256: sha256(bytes) } : { file: files[0].filename, bytes: bytes.length, sha256: sha256(bytes) },
@@ -126,28 +141,32 @@ export function createComfy(options = {}) {
   }
 
   /** 图像编辑：references 是 1–16 个本地图片文件，提示词里按顺序叫它们 image 1、image 2 …… → PNG */
-  async function editImage({ preset, prompt, negative = '', references, width, height, resolution, seed = 1, out } = {}) {
+  async function editImage({ preset, prompt, negative = '', references, width, height, resolution, seed: requested = 1, out } = {}) {
     if (!prompt) throw new Error('editImage needs a prompt');
     if (!Array.isArray(references) || references.length === 0) throw new Error('editImage needs at least one reference image file');
     const prep = await prepare('edit', preset);
     const ups = [];
     for (const file of references) ups.push(await uploadReference(file));
+    const label = `edit ${out ? basename(out) : ''}`.trim();
+    const { seed, seeds, sourceSeeds } = pickSeed(label, requested, ups);
     const graph = buildImageEdit(prep.variant, { prompt, negative, references: ups.map((u) => u.remote), width, height, resolution, seed, prefix: prefixOf(out, 'edit') });
-    const inputs = { prompt, negative, seed, ...(width && height ? { width, height } : {}), ...(resolution !== undefined ? { resolution } : {}) };
-    return finish({ capability: 'edit', prep, graph, inputs, references: ups.map((u) => u.ref), out, kind: 'image', label: `edit ${out ? basename(out) : ''}`.trim() });
+    const inputs = { prompt, negative, ...seeds, ...(width && height ? { width, height } : {}), ...(resolution !== undefined ? { resolution } : {}) };
+    return finish({ capability: 'edit', prep, graph, inputs, references: ups.map((u) => u.ref), sourceSeeds, out, kind: 'image', label });
   }
 
   /**
    * 去背 → 带透明通道的 PNG，和原图一样大。alphaFloor > 0 时把不透明度低于它的像素压成全透明
    * （模型留下的薄雾；常用 16），记录里写着压掉了多少。
    */
-  async function removeBackground({ preset, image, instruction, alphaFloor = 0, seed = 1, out } = {}) {
+  async function removeBackground({ preset, image, instruction, alphaFloor = 0, seed: requested = 1, out } = {}) {
     if (!image) throw new Error('removeBackground needs an image file');
     const prep = await prepare('rgba', preset);
     const up = await uploadReference(image);
+    const label = `rgba ${out ? basename(out) : ''}`.trim();
+    const { seed, seeds, sourceSeeds } = pickSeed(label, requested, [up]);
     const graph = buildRemoveBackground(prep.variant, { image: up.remote, instruction, seed, prefix: prefixOf(out, 'rgba') });
     const post = alphaFloor > 0 ? (bytes) => { const c = cleanAlpha(bytes, alphaFloor); return { bytes: c.bytes, info: { alphaFloor, cleared: c.cleared, opaque: c.opaque } }; } : undefined;
-    return finish({ capability: 'rgba', prep, graph, inputs: { instruction: instruction ?? prep.variant.params.instruction, seed }, references: [up.ref], out, kind: 'image', label: `rgba ${out ? basename(out) : ''}`.trim(), post });
+    return finish({ capability: 'rgba', prep, graph, inputs: { instruction: instruction ?? prep.variant.params.instruction, ...seeds }, references: [up.ref], sourceSeeds, out, kind: 'image', label, post });
   }
 
   /** 文生音效。format：flac（缺省，无损，后面还要裁、要量的时候用）| mp3 | mp3-128k */

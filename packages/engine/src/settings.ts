@@ -197,6 +197,21 @@ export interface ShadowSettings {
    * 场景有界（一张球台、一座擂台）又要压低镜头看的时候给盒子：阴影图一直包住整个盒子，精度不随镜头变
    */
   bounds: { min: Vec3; max: Vec3 } | null;
+  /**
+   * 级联：由近到远几张阴影图（每张都是 resolution 见方）。缺省 1 = 一张，和原来一样。
+   * 2…4：近处的图小而细、远处的图大而粗——压低镜头站在街上时脚边的影子清楚，几百米外也还有影子（把 maxDistance 放到要的那么远）；
+   * 高空俯视一座城时几张图全用在看得见的那一片上。代价：阴影遍画几次（每张各自剔除），显存是几倍。给了 bounds 时不分（一张）
+   */
+  cascades: 1 | 2 | 3 | 4;
+  /** 级联的分界怎么取：0 = 按距离均分，1 = 按比例分（每张是上一张的同一个倍数）。缺省 0.8；越大近处越细、最远那张越粗 */
+  cascadeLambda: number;
+  /** 两张级联交界的地方混多宽：占前一张图边长的比例（0 = 不混，硬切）。缺省 0.1 */
+  cascadeBlend: number;
+  /**
+   * 林下的光斑（0…1，缺省 0 = 没有）：PBR 材质的影子里按这个量漏进一片片碎光，沿光的方向投下来、慢慢晃。
+   * 树冠画得密实时阴影图里一点光都漏不下来，靠它补；人在林子里时开，出来就关
+   */
+  dapple: number;
 }
 
 export interface FogSettings {
@@ -207,6 +222,10 @@ export interface FogSettings {
   /** 高度雾：y 低于 heightBottom 最浓，高于 heightTop 没有 */
   heightBottom: number;
   heightTop: number;
+  /** 高度雾离镜头多远（米）才到最浓：早晨贴着地的薄雾，脚边清、远处一层层的。0（缺省）= 不看距离，处处一样浓 */
+  heightFar: number;
+  /** heightFar > 0 时高度雾的浓度 0..1 */
+  heightAmount: number;
   /** 最大浓度 0..1 */
   opacity: number;
 }
@@ -219,8 +238,21 @@ export interface PostSettings {
   ao: number;
   aoRadius: number;
   aoDistance: number;
+  /**
+   * 遮蔽里用深度现算法线时，左右上下各跨几个像素（缺省 1）。G 缓冲的深度是半精度的，相对精度约 1/2048；镜头拉得很长（视角小、离得远）时
+   * 一级深度比一个像素盖的地面还宽，跨 1 个像素算出来的法线是乱的，平地上会出一道道横纹——这种镜头给 6–10。
+   * 大于 1 时另外按一级深度的大小放过一点高差
+   */
+  aoStep: number;
+  /**
+   * 接触阴影：受主光的面上，贴身的小东西（缸、石墩、草丛、脚）挡出来的那一圈影子，阴影贴图分辨率够不着的那部分。
+   * 在屏幕空间里朝主光走半米左右；强度 0..1（0 = 关，缺省；晴天 0.6–0.8，阴天小一些）。只能看见屏幕里的东西
+   */
+  contact: number;
   /** 天空：把环境贴图（r.setEnvironment）画在没有东西的像素上，这是它的亮度；0 = 不画，留清屏色（缺省） */
   sky: number;
+  /** 星星：叠在天空上的亮度（0 = 没有）。逐像素算出来的小点，不受环境贴图分辨率的限制；天空亮的地方（云、月亮边上）看不见。要 sky > 0 */
+  stars: number;
   /**
    * 体积光：被主光照亮的雾，柱子和人挡出一道道光柱（要开着阴影）。强度（0 = 关，缺省）、最远算到多远（米）、
    * 前向散射的偏向（0 = 各方向一样亮，0.6–0.8 = 逆光时才明显）、雾顶的高度（米；0 = 不随高度变薄）
@@ -305,6 +337,11 @@ export interface RendererOptions {
    * 画出来逐像素相同（三角形和每个角的位置都没变）；多占一点显存。false = 不建，这两遍照旧用完整的顶点（对照用）
    */
   depthStreams?: boolean;
+  /**
+   * 多画一遍运动矢量（每个像素上一帧在屏幕上的哪里），放在 Renderer.motionView 里给宿主的后处理用。
+   * 引擎自己不用它；开了每帧多一遍不透明网格的绘制和两次缓冲拷贝。缺省 false：不开时什么都不建，画面和耗时不变
+   */
+  motionVectors?: boolean;
   /**
    * 模型的贴图（createTexture / createTextureFromPixelsAsync）压成显卡的块格式再上传：桌面 BC7、手机 ASTC 4×4，显存是 RGBA8 的四分之一。
    * 下载的还是原来的图片；解图和压缩在后台线程里做（texcompress.ts），压好的记在本地（IndexedDB），下次启动直接取。
@@ -405,6 +442,10 @@ export function defaultShadow(): ShadowSettings {
     softRadius: 1.6,
     taps: 9,
     bounds: null,
+    cascades: 1,
+    cascadeLambda: 0.8,
+    cascadeBlend: 0.1,
+    dapple: 0,
   };
 }
 
@@ -415,6 +456,8 @@ export function defaultFog(): FogSettings {
     end: 90,
     heightBottom: -14,
     heightTop: -2,
+    heightFar: 0,
+    heightAmount: 1,
     opacity: 0.85,
   };
 }
@@ -426,7 +469,10 @@ export function defaultPost(): PostSettings {
     ao: 0,
     aoRadius: 0.5,
     aoDistance: 60,
+    aoStep: 1,
+    contact: 0,
     sky: 0,
+    stars: 0,
     volumetric: 0,
     volumetricDistance: 40,
     volumetricForward: 0.6,

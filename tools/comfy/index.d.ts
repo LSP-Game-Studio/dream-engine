@@ -119,7 +119,16 @@ export function validateGraph(graph: Graph, objectInfo: Record<string, any>): st
 
 export function decodePng(bytes: Uint8Array): { width: number; height: number; data: Uint8Array };
 export function encodePng(image: { width: number; height: number; data: Uint8Array }): Buffer;
+/** Text chunks of a PNG (tEXt, uncompressed iTXt): keyword → text. ComfyUI keeps the workflow under `prompt` */
+export function readPngText(bytes: Uint8Array): Record<string, string>;
 export function cleanAlpha(bytes: Uint8Array, threshold?: number): { bytes: Buffer; cleared: number; opaque: number };
+
+/** Seeds used by the nodes of a workflow in API format */
+export function seedsInGraph(graph: unknown): number[];
+/** Seeds used to make an image, from <file>.gen.json (all generations) and the workflow inside the PNG (the last one); ascending, empty when unknown */
+export function seedsBehind(file: string, bytes?: Uint8Array): number[];
+/** The first seed from `seed` upwards that is not in `used` */
+export function avoidSeeds(seed: number, used: Iterable<number>): number;
 
 export interface DoctorRow {
   preset: string;
@@ -154,8 +163,11 @@ export interface GenerationRecord {
   tier: Tier;
   files: Partial<Record<FileRole, string>>;
   params: Record<string, unknown>;
+  /** `seed` is the one that was used; `requestedSeed` is there when it had to be changed */
   inputs: Record<string, unknown>;
   references: { name: string; sha256: string; bytes: number }[];
+  /** Seeds behind the reference images, all generations known */
+  sourceSeeds?: number[];
   comfyui: string | null;
   licence: { commercial: Licence['commercial']; name: string | null };
   output: { file: string; bytes: number; sha256: string } | null;
@@ -169,6 +181,7 @@ export function makeRecord(r: {
   tier: Tier;
   inputs: Record<string, unknown>;
   references?: { name: string; sha256: string; bytes: number }[];
+  sourceSeeds?: number[];
   comfyui: string | null;
   licence: Licence;
   output?: { file: string; bytes: number; sha256: string };
@@ -198,6 +211,7 @@ export interface ComfyOptions {
 interface Common {
   /** Preset name. Required while the capability has no default */
   preset?: string;
+  /** Editing and background removal replace a seed that was already used to make an input image */
   seed?: number;
   /** Local path: the output is written there, with <out>.gen.json next to it */
   out?: string;

@@ -24,7 +24,7 @@ export function fistCombo1(rig: HumanoidRig): ClipBuilder {
     torso: { twist: 22, bend: 7 },
     legL: { at: [-0.15, 0.42], yaw: -4 },
     legR: { at: FOOT_R, yaw: 46, heel: 16 },
-    armL: { dir: [0.14, -0.05, 1], reach: 0.99, fist: 1, forward: 10 },
+    armL: { dir: [0.14, -0.05, 1], reach: 0.982, fist: 1, forward: 10 },
     armR: { space: 'chest', hand: [0.13, -0.02, 0.3], fist: 1 },
   });
   const hold = pose(contact, {
@@ -39,11 +39,11 @@ export function fistCombo1(rig: HumanoidRig): ClipBuilder {
   });
   return new ClipBuilder(rig, 'fist_combo_1')
     .key(0, g)
-    .key(0.1, windup, { ease: 'out' })
-    .key(0.16, contact, { ease: 'inCubic', step: { legL: 0.03 }, easeFor: { legL: 'out' }, delay: { hips: -0.008 } })
-    .key(0.23, hold, { ease: 'out' })
-    .key(0.34, pull, { ease: 'inOut', step: { legL: 0.02 } })
-    .key(0.44, g, { ease: 'inOutSine' })
+    .key(0.1, windup, { ease: 'inOutSine', delay: { hips: -0.012, torso: -0.006 } })
+    .key(0.16, contact, { ease: 'in', step: { legL: 0.03 }, easeFor: { legL: 'out' }, delay: { hips: -0.01, torso: -0.005 } })
+    .key(0.21, hold, { ease: 'out' })
+    .key(0.335, pull, { ease: 'spline', step: { legL: 0.02 } })
+    .key(0.44, g, { ease: 'spline' })
     .marker('windup_end', 0.1)
     .marker('hit', 0.16)
     .marker('recover_end', 0.36);
@@ -60,7 +60,7 @@ export function fistCombo2(rig: HumanoidRig): ClipBuilder {
     armR: { dir: [0.9, -0.1, -0.1], reach: 0.6, pole: [0.5, -0.2, -0.85], fist: 1, shrug: 6 },
     armL: { space: 'chest', hand: [-0.13, 0.0, 0.3], fist: 1 },
   });
-  // 命中：胯和肩一起甩过去，右拳横着扫到正前方，肘弯成直角、和拳一样高
+  // 命中：胯先转，带着肩甩过去，右拳横着扫到正前方，肘弯成直角、和拳一样高
   const contact = pose(g, {
     hips: { at: [-0.03, -0.22, 0.12], twist: -22, bend: 8 },
     torso: { twist: -24, bend: 6 },
@@ -73,7 +73,7 @@ export function fistCombo2(rig: HumanoidRig): ClipBuilder {
   const follow = pose(contact, {
     hips: { at: [-0.05, -0.24, 0.13], twist: -36, bend: 10 },
     torso: { twist: -30, bend: 8 },
-    armR: { hand: [-0.26, 1.3, 0.4], pole: [0.9, -0.4, 0.1], fist: 1 },
+    armR: { hand: [-0.2, 1.24, 0.48], pole: [0.6, -1, -0.3], fist: 1, forward: 7 },
   });
   const pull = pose(g, {
     hips: { at: [0, -0.16, 0.05], twist: 8, bend: 6 },
@@ -84,11 +84,11 @@ export function fistCombo2(rig: HumanoidRig): ClipBuilder {
   });
   return new ClipBuilder(rig, 'fist_combo_2')
     .key(0, g)
-    .key(0.11, windup, { ease: 'out', delay: { armR: 0.012 } })
-    .key(0.18, contact, { ease: 'in', delay: { hips: -0.012 }, step: { legL: 0.02 } })
-    .key(0.26, follow, { ease: 'outCubic' })
-    .key(0.37, pull, { ease: 'inOut', step: { legL: 0.02 } })
-    .key(0.46, g, { ease: 'inOutSine' })
+    .key(0.11, windup, { ease: 'inOutSine', delay: { hips: -0.014, torso: -0.006 } })
+    .key(0.18, contact, { ease: 'in', step: { legL: 0.02 }, delay: { hips: -0.012, torso: -0.006 } })
+    .key(0.25, follow, { ease: 'out' })
+    .key(0.385, pull, { ease: 'spline', step: { legL: 0.02 } })
+    .key(0.46, g, { ease: 'spline' })
     .marker('windup_end', 0.11)
     .marker('hit', 0.18)
     .marker('recover_end', 0.38);
@@ -111,7 +111,7 @@ export function fistCombo3(rig: HumanoidRig): ClipBuilder {
     torso: { twist: -24, bend: 9 },
     legL: { at: [-0.15, 0.58], yaw: -4 },
     legR: { at: FOOT_R, yaw: 38, heel: 18 },
-    armR: { dir: [-0.1, -0.04, 1], reach: 0.995, fist: 1, forward: 12 },
+    armR: { dir: [-0.1, -0.04, 1], reach: 0.983, fist: 1, forward: 12 },
     armL: { dir: [-0.3, -0.75, -0.45], reach: 0.55, pole: [-0.2, 0.1, -1], fist: 1 },
   });
   const hold = pose(contact, {
@@ -126,11 +126,11 @@ export function fistCombo3(rig: HumanoidRig): ClipBuilder {
   });
   return new ClipBuilder(rig, 'fist_combo_3')
     .key(0, g)
-    .key(0.14, windup, { ease: 'out', delay: { armR: 0.015 } })
-    .key(0.22, contact, { ease: 'inCubic', step: { legL: 0.05 }, easeFor: { legL: 'out' }, delay: { hips: -0.01 } })
-    .key(0.32, hold, { ease: 'out' })
-    .key(0.43, pull, { ease: 'inOut', step: { legL: 0.03 } })
-    .key(0.52, g, { ease: 'inOutSine', step: { legL: 0.02 } })
+    .key(0.14, windup, { ease: 'inOutSine', delay: { hips: -0.016, torso: -0.008 } })
+    .key(0.22, contact, { ease: 'in', step: { legL: 0.05 }, easeFor: { legL: 'out' }, delay: { hips: -0.012, torso: -0.006 } })
+    .key(0.28, hold, { ease: 'out' })
+    .key(0.425, pull, { ease: 'spline', step: { legL: 0.03 } })
+    .key(0.52, g, { ease: 'spline', step: { legL: 0.02 } })
     .marker('windup_end', 0.14)
     .marker('hit', 0.22)
     .marker('recover_end', 0.43);

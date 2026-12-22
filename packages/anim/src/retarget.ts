@@ -5,7 +5,7 @@
 //   2. 对每个映射上的关节，取源骨架"当前世界旋转 × 静止世界旋转⁻¹"——相对静止姿势的世界空间转动增量；
 //   3. 两副骨架的整体朝向不同（Z 向上、面朝 −Z 等）时，用髋→头、右肩→左肩两根轴对齐坐标系；
 //   4. 两副骨架的静止姿势不同（A 字 vs T 字、手臂下垂角度不同）时，按静止骨方向求一个校正旋转，
-//      让"源骨指向哪，目标骨就指向哪"；手另用拇指的方位定住掌心朝向；
+//      让"源骨指向哪，目标骨就指向哪"；手另用拇指的方位定住掌心朝向（躯干可以不校正，见 trunkCorrection）；
 //   5. 把增量套到目标骨架的静止世界旋转上，再换算回局部旋转。
 // 髋的位移按腿长比例缩放。标记、时长、循环标志原样保留。
 
@@ -251,6 +251,13 @@ export interface RetargetOptions {
   /** 是否按静止骨方向校正两副骨架静止姿势的差异。缺省 true */
   restCorrection?: boolean;
   /**
+   * 躯干（hips / spine / chest / upper_chest / neck）要不要也做上面的校正。缺省 true。
+   * 已知两副骨架静止时躯干都是直立的就给 false：躯干的骨方向取决于关节放在身体的哪个深度，不是姿势。
+   * 例如 MHR 的脊柱根长在骨盆后面，"骨盆 → 脊柱根"的方向和标准骨架差 58°，照着校正的话骨盆每一帧都往后翻 58°，
+   * 上胸再折回来，人是佝偻的。
+   */
+  trunkCorrection?: boolean;
+  /**
    * 是否用"髋→头、右肩→左肩"自动对齐两副骨架的坐标系。缺省 true。
    * 已知源骨架和目标同一套轴（Y 向上、面朝 +Z、左手 +X，例如 SMPL）时给 false：
    * 源骨架的脊柱在静止姿势里本来就前后倾几度，自动对齐会把这几度当成坐标系差异，让整段动作跟着歪。
@@ -275,6 +282,9 @@ for (const s of ['l', 'r']) {
   DIRECTION_CHILDREN[`calf_${s}`] = [`foot_${s}`];
   DIRECTION_CHILDREN[`foot_${s}`] = [`toe_${s}`];
 }
+
+/** 躯干的关节（见 RetargetOptions.trunkCorrection） */
+const TRUNK = new Set(['hips', 'spine', 'chest', 'upper_chest', 'neck']);
 
 /** 需要第二根轴来定滚转的关节：手用拇指 */
 const SECOND_AXIS_CHILD: Record<string, string> = { hand_l: 'thumb_l', hand_r: 'thumb_r' };
@@ -360,7 +370,8 @@ export function retargetClip(
   for (let i = 0; i < nT; i++) {
     let c: Quat = [0, 0, 0, 1];
     const children = DIRECTION_CHILDREN[target.joints[i]!.name];
-    if (options.restCorrection !== false && srcOf[i]! >= 0 && children) {
+    const trunk = TRUNK.has(target.joints[i]!.name);
+    if (options.restCorrection !== false && !(trunk && options.trunkCorrection === false) && srcOf[i]! >= 0 && children) {
       for (const childName of children) {
         const ci = tIndex(childName);
         if (ci < 0 || srcOf[ci]! < 0) continue;

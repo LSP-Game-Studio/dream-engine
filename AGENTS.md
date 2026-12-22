@@ -4,7 +4,7 @@ For AI coding agents working in this repository, or in a game that mounts it as 
 
 ## What this is
 
-A toolbox for stylized 3D web games on WebGPU: renderer, skeletal animation, GPU-drawn UI, procedural geometry, a screenshot tool and an asset pipeline. It is not a framework. There is no editor, no scene format, no rule kernel, no physics, no audio, no input layer and no build step. Games bring those.
+A toolbox for stylized 3D web games on WebGPU: renderer, skeletal animation, GPU-drawn UI, procedural geometry, a screenshot tool and an asset pipeline. It is not a framework. There is no editor, no scene format, no rule kernel, no physics, no audio and no build step. Games bring those. An input layer exists but is optional (`packages/input`).
 
 ```
 packages/format    data formats and the .wxm container           no renderer dependency
@@ -13,11 +13,12 @@ packages/anim      skeleton, clips, IK, pose language, feedback   no DOM, no GPU
 packages/ui        UI tree, layout, hit-testing, gestures         no DOM, no GPU
 packages/procgen   procedural geometry, mannequin, validation     outputs format data only
 packages/i18n      text lookup by source string, language choice  no DOM, no GPU
+packages/input     optional: actions over keys/gamepad/touch       only src/dom*.ts touch the DOM
 tools/shot         headless screenshots and storyboards
 tools/assets       GLB → .wxm, re-rigging, LODs, portraits, contact sheets (Node only)
 tools/i18n         extract translatable strings, check tables, probe a page for untranslated text
 tools/comfy        ComfyUI driver: client, model registry, doctor, image/sound generation (plain JS, no deps)
-apps/gallery       test pages: pbr, crowd, feedback, model, texcodec, ui, sprites
+apps/gallery       test pages: pbr, crowd, feedback, model, shapes, texcodec, ui, sprites
 ```
 
 Packages export `src/*.ts` directly. Nothing is compiled or published. Import generic moves and procgen tools by subpath: `@dream/anim/moves/locomotion`, `@dream/procgen/<file>`.
@@ -143,6 +144,41 @@ node engine/tools/i18n/probe.mjs --lang en --path "/?seed=7&at=30"   # open the 
 - `check.mjs` is static and cannot see a sentence assembled at run time or a `t(variable)` that was never wrapped; `probe.mjs` catches those on the page: it records text drawn to 2D canvases (all engine text goes through one), text in the DOM, and the page's `missing()` list. A language is done when both pass on every screen the game has, and the source-language build still renders the same pixels.
 - Translated text has a different length. Look at the screenshots `probe.mjs` saves; a table that passes the checks can still overflow a button.
 - Game-specific strings that live outside the code (content YAML) are exported by the game into a JSON array and listed under `"i18n": { "extra": […] }`.
+
+## Input: one action table for keys, gamepad and touch (optional)
+
+`@dream/input` (`packages/input`) is for games with movement and interactions. Nothing else depends on it; a game that needs only a tap or a drag should not use it. The parts also work alone: `PadReader` (dead zones, edges, d-pad repeat), `PadPointer` (gamepad cursor over any list of rectangles), `TouchPad` (touch layout and gestures without the DOM).
+
+```ts
+import { aimed, button, createInput, prompt, stick } from '@dream/input';
+import { attachDom } from '@dream/input/dom';
+import { attachTouch } from '@dream/input/domtouch';
+
+const input = createInput({
+  move:     stick({ keys: 'wasd', pad: 'left', in: ['play'] }),
+  fire:     aimed({ keys: ['Mouse0'], pad: ['RT'], padAim: 'right', touch: 'primary', in: ['play'] }),
+  dodge:    button({ keys: ['Space'], pad: ['B'], touch: 'ring', label: '翻滚', in: ['play'] }),
+  interact: prompt({ keys: ['KeyE'], pad: ['X'], in: ['play'] }),
+  close:    button({ keys: ['Escape'], fixed: true }),
+}, { contexts: ['play', 'menu'] });
+const dom = attachDom(input, canvas), touch = attachTouch(input, hudRoot, { icon, cooldown });
+
+dom.poll(frameDt);                                   // once per rendered frame, before the ticks
+input.use(menuOpen ? 'menu' : 'play');
+const f = input.tick(dt);                            // once per logic tick: f.move.x, f.fire.released, f.fire.aim
+input.prompt('interact', nearDeer ? '切肉' : null);   // the label is the prompt; null hides it
+touch.update();
+```
+
+- `f.fire.aim` is `point` (mouse, canvas pixels), `dir` (right stick or a drag on the touch button) or `auto` (nothing given: the game picks the target; the engine knows no rules). `f.move.y` is up-positive. On a tilted camera, turn a screen direction into a ground direction in the game.
+- A press lasts at least one tick, and its release is reported in a later tick. Losing focus or leaving a context reports `cancelled`, never `released`: do not fire on `cancelled`.
+- The device follows the last thing the player touched. Take key captions from `input.glyph(id)` / `input.hints()`, never from string literals; on touch the text is empty because the button itself carries the label.
+- Put the touch layer under the game's own HUD in z-order. It takes fingers only on its controls. Keep the lower left (stick) and lower right (buttons) of the HUD free when `input.device === 'touch'`.
+- Menus made of DOM: `attachPadMenu` (`@dream/input/dommenu`) gives the gamepad a cursor over the existing buttons. Menus drawn with `@dream/ui`: `attachPadMenuUi` from the same file (d-pad jumps between nodes with an `id` and `onTap`).
+- Rebinding: `attachBindings` / `restoreBindings` (`@dream/input/dombind`) is a ready settings panel (keys, gamepad, left-handed layout, button size) stored in `localStorage`. Conflicts swap; `fixed` actions keep their keys.
+- One-thumb portrait games: `TouchPad.resize({ stick: 'anywhere' })`.
+- Test with real events, not by calling the game: a fake `navigator.getGamepads` and CDP `Input.dispatchTouchEvent` (`touchEnd` carries the finger that lifted while others stay down).
+- Limits: no vibration on iOS Safari; a gamepad is invisible to the page until a button is pressed.
 
 ## Build version
 

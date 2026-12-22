@@ -1,7 +1,7 @@
-// 渲染器：前向渲染、卡通明暗、两种描边、一张正交阴影图、4×MSAA + HDR 后处理、最小特效。
+// 渲染器：前向渲染、卡通明暗、两种描边、正交阴影图（一张，或者由近到远几张级联）、4×MSAA + HDR 后处理、最小特效。
 //
 // 一帧的流程：
-//   1. 阴影遍       —— 深度图，静态 + 蒙皮投影体
+//   1. 阴影遍       —— 深度图，静态 + 蒙皮投影体（shadow.cascades > 1 时每张级联一遍，画进阴影图数组的各层）
 //   2. 主遍         —— 4×MSAA，输出 HDR 颜色 + G 缓冲（视图法线 xy, 1/深度, 物体 id）。顺序：
 //                      场景（不算角色的静态实例）→ 剪影（登记过的角色被场景挡住的部分，深度取"大于"、不写深度）
 //                      → 角色（蒙皮实例、标了外壳描边的、登记了剪影的）→ 淡出中的实例 → 外壳描边
@@ -22,6 +22,7 @@ import { SpriteGpu } from './spritegpu';
 import { SpriteSystem } from './sprites';
 import { ShapeSystem } from './shapes';
 import { BeamSystem } from './beams';
+import { StrandsGpu } from './strandsgpu';
 import { TopDownCamera } from './camera';
 import { PALETTE } from './color';
 import { extractFrustumPlanes } from './cull';
@@ -39,7 +40,7 @@ import { UiLayer } from './ui';
 import type { GpuContext } from './gpu';
 import { Instance, SkinnedInstance } from './instance';
 import type { GhostPalette, InstanceOptions, SkinnedInstanceOptions } from './instance';
-import { PointLightSystem } from './lights';
+import { LIGHT_GRID_FLOATS, PointLightSystem } from './lights';
 import { GroundMarkSystem } from './marks';
 import { Material, Mesh, isPbrMaterial } from './mesh';
 import type { MaterialOptions, MeshPart, Model, Texture } from './mesh';
@@ -58,7 +59,7 @@ import { MAX_MATERIAL_KINDS, SHADOW_FORMAT, pickTargetFormats, defaultEnv, defau
 import type { BloomSettings, EnvSettings, FogSettings, LightSettings, MaterialKind, OutlineSettings, PostSettings, RendererOptions, ShadowSettings, TargetFormats, ToonSettings } from './settings';
 import { packHalfRgba } from './envmap';
 import type { EnvMapData } from './envmap';
-import { fitShadow, type ShadowFit } from './shadow';
+import { MAX_SHADOW_CASCADES, fitShadow, fitShadowCascades, type ShadowFit } from './shadow';
 import { createQuality } from './quality';
 import type { QualityController, WindowLike } from './quality';
 import { WarmCounter, createRenderStats } from './stats';
@@ -67,7 +68,8 @@ import { createTargets, type Targets } from './targets';
 import { WaterState } from './water';
 import type { WaterSurface } from './water';
 import { WaterGpu } from './watergpu';
-import { BAR_INSTANCE_FLOATS, FRAME, FRAME_FLOATS, LIGHT_GRID_CELLS, INSTANCE_FLOATS, OVERLAY_FLOATS, PARTICLE_INSTANCE_FLOATS, POST_FLOATS, TEXT_INSTANCE_FLOATS } from './shaders';
+import { MotionGpu } from './motion';
+import { BAR_INSTANCE_FLOATS, FRAME, FRAME_FLOATS, TRAMPLE_MAX, LIGHT_GRID_U32, MAX_POINT_LIGHTS, POINT_LIGHT_FLOATS, INSTANCE_FLOATS, OVERLAY_FLOATS, PARTICLE_INSTANCE_FLOATS, POST_FLOATS, TEXT_INSTANCE_FLOATS } from './shaders';
 
 const FLAG_HULL = 1;
 const FLAG_RIM = 2;
@@ -110,6 +112,21 @@ export class Renderer {
    * 哪一片水由 setWater(…) 给（场景建好地形时设，拿掉时设 null）
    */
   readonly water = new WaterState();
+  /** 风：材质的 sway / flutter 照着它摆（草、灌木、树叶）。direction 是风往哪边吹（x、z），strength 0 = 没风（缺省），1 = 和风，2 以上是大风 */
+  readonly wind: { direction: [number, number]; strength: number } = { direction: [1, 0], strength: 0 };
+  /**
+   * 天气：snow 积雪、wet 淋湿（都是 0..1，缺省 0 = 不算）。所有不蒙皮的 PBR 材质照着变：朝天的面盖上雪，露天的面发暗发亮、平地上积水。
+   * 屋檐底下和屋里不落：镜头周围 shelter 米以内从正上方画一张深度图（占阴影图数组里多出来的一层，镜头挪开几米或者隔几十帧才重画一次），
+   * 0 = 不画，处处当敞着。要开着阴影才有
+   */
+  readonly weather: { snow: number; wet: number; shelter: number } = { snow: 0, wet: 0, shelter: 48 };
+  /** 把草木推开的东西（走在草里的人）：脚下的位置和半径（米；0 = 没有，缺省）。只有带 sway 的材质认 */
+  readonly pusher: { position: Vec3; radius: number } = { position: [0, 0, 0], radius: 0 };
+  /**
+   * 踩过的地方：TRAMPLE_MAX（12）处，每处四个数——x, y, z（脚下）和压倒几成（0..1；0 = 没有）。
+   * 带 sway 的材质（草）在这些地方伏倒；调用方自己往里写、自己让它随时间淡掉。要从头挨着排，遇到 0 着色器就不往后看了
+   */
+  readonly trample = new Float32Array(TRAMPLE_MAX * 4);
   /** 泛光。缺省关（strength = 0） */
   readonly bloom: BloomSettings = { strength: 0, threshold: 1, knee: 0.5 };
   /** 光束：两点之间朝向相机的带子（指力、剑气） */
@@ -250,6 +267,8 @@ export class Renderer {
   private readonly batches: BatchSet;
   private readonly fxGpu: FxGpu;
   private readonly waterGpu: WaterGpu;
+  /** 逐根的发丝（strands.ts）：strands.add(发丝, 外观) 加一份，返回的句柄每帧 setMatrix。没加时什么都不画 */
+  readonly strands: StrandsGpu;
   private readonly overlays: OverlayGpu;
   private readonly spriteGpu: SpriteGpu;
 
@@ -264,6 +283,7 @@ export class Renderer {
   /** 帧、后处理、泛光、屏幕叠层的 uniform：CPU 副本和缓冲（frame.ts 每帧写） */
   private readonly uniforms: FrameUniforms;
   private instanceBuffer!: GPUBuffer;
+  private readonly motion: MotionGpu | null;
   private visibleBuffer!: GPUBuffer;
   private jointBuffer!: GPUBuffer;
   private instanceGroup!: GPUBindGroup;
@@ -274,10 +294,16 @@ export class Renderer {
   private readonly envSampler: GPUSampler;
   /** 环境贴图的 mip 级数；没设环境是 0（反射走解析式） */
   envMips = 0;
-  private readonly frameShadowGroup: GPUBindGroup;
+  /** 阴影遍的帧绑定组：每张级联一个 */
+  private readonly frameShadowGroups: GPUBindGroup[];
   private shadowTexture!: GPUTexture;
+  /** 整个数组（采样用）和每一层（阴影遍往里画） */
   private shadowView!: GPUTextureView;
+  private shadowLayerViews: GPUTextureView[] = [];
   private shadowResolution = 0;
+  private shadowLayers = 0;
+  /** 这一帧用了几张级联 */
+  private cascadeCount = 1;
   private targets: Targets | null = null;
 
   private textBuffer: GPUBuffer;
@@ -296,13 +322,20 @@ export class Renderer {
   private bloomActive = false;
 
   private readonly camPlanes = new Float32Array(24);
-  private readonly lightPlanes = new Float32Array(24);
-  private fit: ShadowFit = {
+  /** 各张级联的光源视锥平面（每张 24 个数） */
+  private readonly lightPlanes = new Float32Array(24 * (MAX_SHADOW_CASCADES + 1));
+  /** 天空遮挡图（weather）：上次画的取景、当时镜头的位置、过了几帧、画在第几层（−1 = 没有这一层） */
+  private skyFit: ShadowFit = { viewProj: new Float32Array(IDENTITY), shadowMat: new Float32Array(IDENTITY), radius: 0, texel: 0 };
+  private readonly skyAt: Vec3 = [1e9, 0, 0];
+  private skyAge = 1e9;
+  private skyLayer = -1;
+  private readonly fits: ShadowFit[] = Array.from({ length: MAX_SHADOW_CASCADES }, () => ({
     viewProj: new Float32Array(IDENTITY),
     shadowMat: new Float32Array(IDENTITY),
     radius: 0,
     texel: 1,
-  };
+  }));
+  private readonly fitRadii = new Float32Array(MAX_SHADOW_CASCADES);
 
   private querySet: GPUQuerySet | null = null;
   private queryResolve: GPUBuffer | null = null;
@@ -327,6 +360,7 @@ export class Renderer {
       compactHdr: options.compactHdr ?? false,
       compressTextures: options.compressTextures ?? false,
       depthStreams: options.depthStreams ?? true,
+      motionVectors: options.motionVectors ?? false,
       passTiming: options.passTiming ?? false,
     };
     const blockFormat = this.options.compressTextures ? pickBlockFormat(device.features) : null;
@@ -351,6 +385,8 @@ export class Renderer {
     this.pipes = new Pipelines(gpu, this.stats, this.warmCounter, (message) => this.reportError(message), this.targetFormats);
     this.batches = new BatchSet(this.pipes, this.stats, this.outline);
     this.waterGpu = new WaterGpu(device, this.water, this.pipes, this.warmCounter);
+    this.strands = new StrandsGpu(device, this.pipes);
+    this.motion = this.options.motionVectors ? new MotionGpu(device, this.pipes.layouts) : null;
 
     this.mips = new MipGenerator(device, (format) => this.warmCounter.notePipeline(`mip ${format}`));
     this.materialSampler = device.createSampler({
@@ -388,21 +424,25 @@ export class Renderer {
       size: FRAME_FLOATS * 4,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
-    const shadowFrameBuffer = device.createBuffer({
-      label: 'frame-shadow',
-      size: FRAME_FLOATS * 4,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    const shadowFrameBuffers = Array.from({ length: MAX_SHADOW_CASCADES + 1 }, (_, i) =>
+      device.createBuffer({
+        label: `frame-shadow-${i}`,
+        size: FRAME_FLOATS * 4,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      }),
+    );
     const postBuffer = device.createBuffer({
       label: 'post',
       size: POST_FLOATS * 4,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
-    this.frameShadowGroup = device.createBindGroup({
-      label: 'frame-shadow',
-      layout: this.pipes.layouts.frameShadow,
-      entries: [{ binding: 0, resource: { buffer: shadowFrameBuffer } }],
-    });
+    this.frameShadowGroups = shadowFrameBuffers.map((buffer, i) =>
+      device.createBindGroup({
+        label: `frame-shadow-${i}`,
+        layout: this.pipes.layouts.frameShadow,
+        entries: [{ binding: 0, resource: { buffer } }],
+      }),
+    );
     // 带子、粒子、地面标记的缓冲，地形高度图，特效贴图
     this.fxGpu = new FxGpu(device, this.pipes.layouts, this.warmCounter, this.fx, this.options.maxParticles);
 
@@ -424,9 +464,14 @@ export class Renderer {
     const frameData = new Float32Array(FRAME_FLOATS);
     this.uniforms = {
       frameData,
-      lightCells: new Uint32Array(frameData.buffer, FRAME.lightCells * 4, LIGHT_GRID_CELLS),
       frameBuffer,
-      shadowFrameBuffer,
+      lightData: new Float32Array(MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS),
+      lightSent: new Float32Array(MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS),
+      lightBuffer: device.createBuffer({ label: 'point-lights', size: MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }),
+      lightGridData: new Uint32Array(LIGHT_GRID_U32),
+      lightGridBuffer: device.createBuffer({ label: 'point-light-grid', size: LIGHT_GRID_U32 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }),
+      lightState: { count: -1, all: false, grid: new Float32Array(LIGHT_GRID_FLOATS) },
+      shadowFrameBuffers,
       postData: new Float32Array(POST_FLOATS),
       postBuffer,
       bloomData: new Float32Array(4),
@@ -938,7 +983,7 @@ export class Renderer {
     this.instanceBuffer = this.device.createBuffer({
       label: 'instances',
       size: this.instanceCapacity * INSTANCE_FLOATS * 4,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
     this.instDirtyMin = 0;
     this.instDirtyMax = Math.max(this.slotHigh - 1, 0);
@@ -956,6 +1001,24 @@ export class Renderer {
     this.createInstanceGroup();
   }
 
+  /**
+   * 这一帧的运动矢量（RendererOptions.motionVectors 开了、并且画过一帧之后才有）：rg 是这个像素上一帧在哪
+   *（uv 的偏移，y 向下），b 是这个值可不可信。和画布同样大小，rgba16float
+   */
+  get motionView(): GPUTextureView | null {
+    return this.motion?.view ?? null;
+  }
+
+  /** 运动矢量的参照帧由外面定（见 MotionGpu.hold）：开着时相对上一次 latchMotion() 的那一帧，不开时相对上一帧 */
+  set motionHold(on: boolean) {
+    if (this.motion) this.motion.hold = on;
+  }
+
+  /** 把刚画完的这一帧记成运动矢量的参照帧。render() 之后、下一次 render() 之前调 */
+  latchMotion(): void {
+    this.motion?.latch(this.device);
+  }
+
   private createInstanceGroup(): void {
     this.instanceGroup = this.device.createBindGroup({
       label: 'instances',
@@ -971,7 +1034,7 @@ export class Renderer {
     this.jointBuffer = this.device.createBuffer({
       label: 'joints',
       size: this.jointCapacity * 64,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
     this.skinGroup = this.device.createBindGroup({
       label: 'skin',
@@ -984,16 +1047,26 @@ export class Renderer {
 
   private ensureShadowMap(): void {
     const res = this.shadow.resolution;
-    if (res === this.shadowResolution) return;
+    // 级联：几张就几层（给了 bounds 时不分）。张数或者边长变了才重建
+    const layers = this.shadow.bounds ? 1 : Math.min(MAX_SHADOW_CASCADES, Math.max(1, Math.floor(this.shadow.cascades) || 1));
+    const w = this.weather;
+    const sky = (w.snow > 0 || w.wet > 0) && w.shelter > 0;
+    if (res === this.shadowResolution && layers === this.shadowLayers && sky === this.skyLayer >= 0) return;
+    this.skyLayer = sky ? layers : -1;
+    this.skyAge = 1e9;
     this.shadowTexture?.destroy();
     this.shadowResolution = res;
+    // 张数变了：各张的取景从头取（半径不沿用上一帧的）
+    if (layers !== this.shadowLayers) for (let i = 0; i < MAX_SHADOW_CASCADES; i++) this.fits[i]!.radius = 0;
+    this.shadowLayers = layers;
     this.shadowTexture = this.device.createTexture({
       label: 'shadow-map',
-      size: [res, res],
+      size: [res, res, layers + (sky ? 1 : 0)],
       format: SHADOW_FORMAT,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
-    this.shadowView = this.shadowTexture.createView();
+    this.shadowView = this.shadowTexture.createView({ dimension: '2d-array' });
+    this.shadowLayerViews = Array.from({ length: layers + (sky ? 1 : 0) }, (_, i) => this.shadowTexture.createView({ dimension: '2d', baseArrayLayer: i, arrayLayerCount: 1 }));
     this.bindFrameMain();
   }
 
@@ -1008,6 +1081,8 @@ export class Renderer {
         { binding: 2, resource: this.shadowSampler },
         { binding: 3, resource: this.envView },
         { binding: 4, resource: this.envSampler },
+        { binding: 5, resource: { buffer: this.uniforms.lightBuffer } },
+        { binding: 6, resource: { buffer: this.uniforms.lightGridBuffer } },
       ],
     });
   }
@@ -1307,7 +1382,8 @@ export class Renderer {
     const L = normalize(this.light.direction);
     if (shadowOn) {
       this.ensureShadowMap();
-      fitShadow(
+      for (let i = 0; i < MAX_SHADOW_CASCADES; i++) this.fitRadii[i] = this.fits[i]!.radius;
+      this.cascadeCount = fitShadowCascades(
         {
           invViewProj: this.camera.invViewProj,
           cameraPos: this.camera.position,
@@ -1317,11 +1393,32 @@ export class Renderer {
           casterHeight: this.shadow.casterHeight,
           backExtend: this.shadow.backExtend,
           bounds: this.shadow.bounds,
-          prevRadius: this.fit.radius > 0 ? this.fit.radius : undefined,
+          cascades: this.shadowLayers,
+          lambda: this.shadow.cascadeLambda,
+          prevRadii: this.fitRadii,
         },
-        this.fit,
+        this.fits,
       );
-      extractFrustumPlanes(this.fit.viewProj, this.lightPlanes);
+      // 这一帧没用上的那几张：半径清零，下次用上时重新取
+      for (let i = this.cascadeCount; i < MAX_SHADOW_CASCADES; i++) this.fits[i]!.radius = 0;
+      for (let i = 0; i < this.cascadeCount; i++) extractFrustumPlanes(this.fits[i]!.viewProj, this.lightPlanes.subarray(i * 24, i * 24 + 24));
+    }
+
+    // 天空遮挡图：镜头挪开几米、或者隔了几十帧（房子换了精细的模型）才重画
+    let skyDraw = false;
+    if (shadowOn && this.skyLayer >= 0) {
+      const p = this.camera.position;
+      const R = this.weather.shelter;
+      if (++this.skyAge > 50 || Math.hypot(p[0]! - this.skyAt[0], p[1]! - this.skyAt[1], p[2]! - this.skyAt[2]) > R * 0.15) {
+        skyDraw = true;
+        this.skyAge = 0;
+        this.skyAt[0] = p[0]!;
+        this.skyAt[1] = p[1]!;
+        this.skyAt[2] = p[2]!;
+        const box = { min: [p[0]! - R, p[1]! - 24, p[2]! - R] as Vec3, max: [p[0]! + R, p[1]! + 24, p[2]! + R] as Vec3 };
+        this.skyFit = fitShadow({ invViewProj: this.camera.invViewProj, cameraPos: p, lightDir: [0, 1, 0], resolution: this.shadowResolution, maxDistance: 1, casterHeight: 0, backExtend: 120, bounds: box }, this.skyFit);
+        extractFrustumPlanes(this.skyFit.viewProj, this.lightPlanes.subarray(this.cascadeCount * 24, this.cascadeCount * 24 + 24));
+      }
     }
 
     this.bloomActive =
@@ -1329,14 +1426,18 @@ export class Renderer {
       pipes.bloomPrefilterPipeline !== null &&
       pipes.bloomDownPipeline !== null &&
       pipes.bloomUpPipeline !== null;
-    this.cull(shadowOn);
+    this.cull(shadowOn, skyDraw);
     this.uploadScene();
     // 屏幕扭曲：有扭曲精灵（而且管线编好了）才画那一遍；没有的帧最终遍不取偏移缓冲
     const distortBuilt = this.distort.active && pipes.distortPipeline !== null ? this.distort.build() : null;
     const distortCount = distortBuilt?.count ?? 0;
     const distortOn = distortCount > 0;
     if (distortBuilt !== null && distortOn) device.queue.writeBuffer(this.distortBuffer, 0, distortBuilt.data as Float32Array<ArrayBuffer>, 0, distortCount * DISTORT_INSTANCE_FLOATS);
-    writeFrameUniforms(device.queue, this.uniforms, this, L, time, shadowOn, targets, this.fit, this.shadowResolution, this.clientH, this.bloomActive, distortOn ? this.distort.scale : 0);
+    writeFrameUniforms(device.queue, this.uniforms, this, L, time, shadowOn, targets, this.fits, shadowOn ? this.cascadeCount : 1, this.shadowResolution, this.clientH, this.bloomActive, distortOn ? this.distort.scale : 0, shadowOn && this.skyLayer >= 0 ? { fit: this.skyFit, layer: this.skyLayer } : null);
+    if (skyDraw) {
+      this.uniforms.frameData.set(this.skyFit.viewProj, FRAME.viewProj);
+      device.queue.writeBuffer(this.uniforms.shadowFrameBuffers[MAX_SHADOW_CASCADES]!, 0, this.uniforms.frameData);
+    }
 
     // 拖尾和光束是同一种带状几何，接在同一个顶点缓冲里一次画完
     const trail = this.trails.build();
@@ -1445,23 +1546,39 @@ export class Renderer {
     };
 
     // 1. 阴影遍
-    if (shadowOn) {
-      const ts = stamp(false, 'shadow');
+    // 级联：每张一遍（各自的光源矩阵、各自剔除出来的投影体）。这一帧没用上的层也清掉（深度 1 = 照得到），免得留着旧的影子
+    for (let c = 0; shadowOn && c < this.shadowLayers; c++) {
+      const ts = stamp(false, c === 0 ? 'shadow' : `shadow${c}`);
       const pass = encoder.beginRenderPass({
         label: 'shadow',
         colorAttachments: [],
         depthStencilAttachment: {
-          view: this.shadowView,
+          view: this.shadowLayerViews[c]!,
           depthClearValue: 1,
           depthLoadOp: 'clear',
           depthStoreOp: 'store',
         },
         ...(ts ? { timestampWrites: ts } : {}),
       });
-      pass.setBindGroup(0, this.frameShadowGroup);
+      if (c < this.cascadeCount) {
+        pass.setBindGroup(0, this.frameShadowGroups[c]!);
+        pass.setBindGroup(2, this.instanceGroup);
+        pass.setBindGroup(3, this.skinGroup);
+        this.batches.drawBatches(pass, 'shadow', c);
+        stats.drawCalls += this.strands.drawShadow(pass);
+      }
+      pass.end();
+    }
+    if (skyDraw) {
+      const pass = encoder.beginRenderPass({
+        label: 'sky-shelter',
+        colorAttachments: [],
+        depthStencilAttachment: { view: this.shadowLayerViews[this.skyLayer]!, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
+      });
+      pass.setBindGroup(0, this.frameShadowGroups[MAX_SHADOW_CASCADES]!);
       pass.setBindGroup(2, this.instanceGroup);
       pass.setBindGroup(3, this.skinGroup);
-      this.batches.drawBatches(pass, 'shadow');
+      this.batches.drawBatches(pass, 'shadow', this.cascadeCount);
       pass.end();
     }
     stats.shadowDraws = stats.drawCalls;
@@ -1512,6 +1629,12 @@ export class Renderer {
         this.batches.drawBatches(pass, 'top');
       }
       if (this.outline.mode === 'hull' || this.outline.mode === 'mixed') this.batches.drawBatches(pass, 'outline');
+      // 逐根的发丝：不透明的东西之后（深度已经有了头和身体），写深度
+      if (this.strands.count > 0) {
+        stats.drawCalls += this.strands.draw(pass);
+        pass.setBindGroup(2, this.instanceGroup);
+        pass.setBindGroup(3, this.skinGroup);
+      }
       // 水面：不透明的东西、角色和外壳描边之后（水下的那一截按透明度盖住），地面标记之前（标记画在水面上面）
       if (waterPipe !== null && waterGpu.waterGroup !== null && waterGpu.waterVertices !== null && waterGpu.waterIndices !== null) {
         pass.setPipeline(waterPipe);
@@ -1615,6 +1738,11 @@ export class Renderer {
       pass.draw(4, distortCount);
       pass.end();
       stats.drawCalls++;
+    }
+
+    // 运动矢量（缺省不开）：给宿主的后处理用，引擎自己的画面不读它
+    if (this.motion) {
+      this.motion.draw(encoder, targets.width, targets.height, this.camera.viewProj, this.instanceBuffer, this.jointBuffer, this.batches, this.instanceGroup, this.skinGroup);
     }
 
     // 5. 最终遍
@@ -1743,8 +1871,8 @@ export class Renderer {
   }
 
   /** 逐实例视锥剔除，把可见槽位分发到各批次（batches.ts），再把可见表传上去 */
-  private cull(shadowOn: boolean): void {
-    const total = this.batches.cull(this.instances, this.spheres, this.instanceData, this.camPlanes, this.lightPlanes, shadowOn, this.reserveVisible);
+  private cull(shadowOn: boolean, sky: boolean): void {
+    const total = this.batches.cull(this.instances, this.spheres, this.instanceData, this.camPlanes, this.lightPlanes, shadowOn ? this.cascadeCount + (sky ? 1 : 0) : 0, this.reserveVisible, sky ? this.cascadeCount : -1);
     if (total > 0) this.device.queue.writeBuffer(this.visibleBuffer, 0, this.visibleData, 0, total);
   }
 

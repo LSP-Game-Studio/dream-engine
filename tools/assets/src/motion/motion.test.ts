@@ -247,10 +247,12 @@ describe('导入', () => {
       ['upperarm_r', 'lowerarm_r', 'R_Shoulder', 'R_Elbow'],
       ['calf_r', 'foot_r', 'R_Knee', 'R_Ankle'],
       ['thigh_r', 'calf_r', 'R_Hip', 'R_Knee'],
-      ['chest', 'upper_chest', 'Spine2', 'Spine3'],
     ] as const) {
       close(boneDir(w, a, b), srcBone(pose.rot!, sa, sb), 0.01);
     }
+    // 躯干不按骨方向校正：标准骨架自己的静止骨方向转过同样的角度
+    const stand = worldRotations(std, { ...clip, tracks: [] }, 0);
+    close(boneDir(w, 'chest', 'upper_chest'), qRotate(qAxisAngle([1, 0, 0], 30 * DEG), boneDir(stand, 'chest', 'upper_chest')), 0.01);
     // 语义：左臂上举（上身前俯 30° 带着它往前倒）、右小腿向后、上身前俯
     const arm = boneDir(w, 'upperarm_l', 'lowerarm_l');
     expect(arm[1]).toBeGreaterThan(0.8);

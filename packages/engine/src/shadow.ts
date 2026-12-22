@@ -1,4 +1,6 @@
-// 阴影图拟合：一张正交阴影图，贴合相机看得见的那块地面，按纹素对齐防抖。纯数学。
+// 阴影图拟合：正交阴影图贴合相机看得见的那块地面，按纹素对齐防抖。纯数学。
+// 一张（fitShadow，缺省）或者由近到远几张（fitShadowCascades，级联）：近处的图小而细，远处的图大而粗，
+// 压低镜头站在街上时脚边的影子清楚、几百米外也还有影子；着色器从细到粗取第一张包住这个点的图。
 import { mat4 } from 'wgpu-matrix';
 import type { Vec3 } from '@dream/format';
 
@@ -65,6 +67,106 @@ export function fitShadow(input: ShadowFitInput, out?: ShadowFit): ShadowFit {
     const z = a[2] + dz * t;
     pts.push(x, groundY, z, x, groundY + input.casterHeight, z);
   }
+  return fitPoints(pts, input, input.prevRadius, out);
+}
+
+/** 级联的张数上限（帧 uniform 里留了这么多个矩阵，阴影图是这么多层的数组） */
+export const MAX_SHADOW_CASCADES = 4;
+
+/**
+ * 级联的分界：把 near…far 这段视线距离切成 count 段，返回 count + 1 个分界（头是 near，尾是 far，递增）。
+ * lambda 在均分（0）和按比例分（1，每段是上一段的同一个倍数——每张图上一个纹素在屏幕上差不多大）之间取：0.8 上下合用。
+ * 按比例分的近端不小于 far / 500（near 很小时不让头几段挤成一点）。
+ */
+export function cascadeSplits(near: number, far: number, count: number, lambda: number): number[] {
+  const n = Math.max(1, Math.floor(count));
+  const k = Math.min(1, Math.max(0, lambda));
+  const from = Math.max(near, far / 500);
+  const out: number[] = [near];
+  for (let i = 1; i < n; i++) {
+    const f = i / n;
+    const log = from * Math.pow(far / from, f);
+    const lin = near + (far - near) * f;
+    out.push(Math.min(far, Math.max(near, k * log + (1 - k) * lin)));
+  }
+  out.push(far);
+  return out;
+}
+
+export interface ShadowCascadeInput extends Omit<ShadowFitInput, 'prevRadius'> {
+  /** 要几张（1…MAX_SHADOW_CASCADES）。1 张、或者给了 bounds：就是 fitShadow */
+  cascades: number;
+  /** 分界怎么取（cascadeSplits 的 lambda） */
+  lambda: number;
+  /** 上一帧各张的半径（没有的填 0 或者不给） */
+  prevRadii?: ArrayLike<number>;
+}
+
+const RAYS: [number, number][] = [...CORNERS, [0, 0]];
+
+/**
+ * 级联：写进 out[0…]，返回这一帧用了几张。第 i 张包住"从看得见的最近处到第 i + 1 个分界"的那块地面和上面 casterHeight 以内的东西
+ * （后一张包着前一张：两张交界的地方后一张一定有数，着色器在前一张的边上往后一张混）。
+ * 视线距离从近裁剪面量起，和 fitShadow 一样；看得见的最近处 = 视锥最早碰到"地面到 casterHeight 那一层"的地方
+ * （镜头在这一层里面就是 0；高空俯视时是镜头到楼顶的距离——几张图全用在看得见的那一片上），最远处 = 视线落地的地方，不超过 maxDistance。
+ * 每张各自取包围球、各自按纹素对齐：镜头平移时哪一张都不抖。
+ */
+export function fitShadowCascades(input: ShadowCascadeInput, out: ShadowFit[]): number {
+  const count = Math.min(MAX_SHADOW_CASCADES, Math.max(1, Math.floor(input.cascades)));
+  const prev = input.prevRadii;
+  const prevOf = (i: number): number | undefined => {
+    const r = prev?.[i];
+    return r !== undefined && r > 0 ? r : undefined;
+  };
+  const single = (): number => {
+    out[0] = fitShadow({ ...input, prevRadius: prevOf(0) }, out[0]);
+    return 1;
+  };
+  if (count === 1 || input.bounds) return single();
+  const groundY = input.groundY ?? 0;
+  const top = groundY + input.casterHeight;
+  const inv = input.invViewProj;
+  // 每条视线（四角 + 正中）：起点、方向、落地的距离
+  const rays: number[] = [];
+  let near = Infinity;
+  let far = 0;
+  for (const [nx, ny] of RAYS) {
+    const a = unproject(inv, nx, ny, 0);
+    const b = unproject(inv, nx, ny, 1);
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let dz = b[2] - a[2];
+    const len = Math.hypot(dx, dy, dz) || 1;
+    dx /= len;
+    dy /= len;
+    dz /= len;
+    let ground = dy < -1e-5 ? (groundY - a[1]) / dy : Infinity;
+    if (!(ground >= 0) || ground > input.maxDistance) ground = input.maxDistance;
+    const enter = a[1] <= top ? 0 : dy < -1e-5 ? (top - a[1]) / dy : Infinity;
+    near = Math.min(near, Math.min(enter, input.maxDistance));
+    far = Math.max(far, ground);
+    rays.push(a[0], a[1], a[2], dx, dy, dz, ground);
+  }
+  if (!(far > near + 1e-3)) return single();
+  const splits = cascadeSplits(near, far, count, input.lambda);
+  const pts: number[] = [];
+  for (let i = 0; i < count; i++) {
+    pts.length = 0;
+    for (let r = 0; r < rays.length; r += 7) {
+      for (const d of [near, splits[i + 1]!]) {
+        const t = Math.min(d, rays[r + 6]!);
+        const x = rays[r]! + rays[r + 3]! * t;
+        const z = rays[r + 2]! + rays[r + 5]! * t;
+        pts.push(x, groundY, z, x, top, z);
+      }
+    }
+    out[i] = fitPoints(pts, input, prevOf(i), out[i]);
+  }
+  return count;
+}
+
+/** 一组点的包围球 → 对齐到纹素的正交投影 */
+function fitPoints(pts: number[], input: Pick<ShadowFitInput, 'lightDir' | 'resolution' | 'backExtend'>, prev: number | undefined, out?: ShadowFit): ShadowFit {
   // 包围球：相机只平移时半径不变，偏航旋转时也不变
   let cx = 0;
   let cy = 0;
@@ -83,7 +185,6 @@ export function fitShadow(input: ShadowFitInput, out?: ShadowFit): ShadowFit {
     raw = Math.max(raw, Math.hypot(pts[i * 3]! - cx, pts[i * 3 + 1]! - cy, pts[i * 3 + 2]! - cz));
   }
   let radius: number;
-  const prev = input.prevRadius;
   if (prev !== undefined && raw <= prev && raw > prev * 0.9) {
     radius = prev;
   } else {

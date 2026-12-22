@@ -18,7 +18,7 @@
 //      再用全部帧做 FK 和 keypoints3d 对一遍（自检误差应在 0.1 毫米量级——对不上就是旋转的约定读错了）；
 //   2. 搭一副 SMPL-H 的源骨架（T 字、单位旋转）和源片段（22 个关节的旋转轨 + 骨盆的平移轨）；
 //   3. 去掉第 0 帧的朝向偏差（让开头面朝 +Z），可选再转一个角；
-//   4. 走 @dream/anim 的 retargetClip（smplhMap，世界空间增量 + 按静止骨方向校正 + 髋位移按腿长缩放）；
+//   4. 走 @dream/anim 的 retargetClip（smplhMap，世界空间增量 + 四肢按静止骨方向校正、躯干不校正 + 髋位移按腿长缩放）；
 //   5. 手指、拇指的轨道丢掉（HY-Motion 不出手指的动作；握法由游戏里的握持姿势管）；
 //   6. 可选：循环（末尾一小段渐变回第 0 帧，或首尾交叉淡化，post.ts）；
 //   7. 在目标骨架上贴地：缺省全片最低的接触点（脚跟、脚掌、脚尖、膝盖前沿）落在 y = 0（整段平移一个常数，不逐帧锁脚）；
@@ -467,6 +467,8 @@ export function importMotion(m: HyMotion, target: SkeletonData, options: ImportO
     name: options.name,
     rootMotion: options.root ?? 'detrend',
     alignFrames: false,
+    // 三种来源的静止姿势躯干都是直立的：躯干照抄相对静止姿势的转动，不按骨方向校正（脊柱根的深浅各家不一样，校正会让人佝偻）
+    trunkCorrection: false,
   });
   if (!options.fingers) {
     const drop = new Set(target.joints.map((j, i) => (/^(fingers|thumb)_[lr]$/.test(j.name) ? i : -1)).filter((i) => i >= 0));

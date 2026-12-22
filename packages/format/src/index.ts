@@ -11,6 +11,8 @@ export type {
   ModelData,
   Quat,
   Rgba,
+  ShapeData,
+  ShapeSet,
   SkeletonData,
   SocketData,
   SubMesh,
@@ -19,4 +21,4 @@ export type {
   Transform,
   Vec3,
 } from './types';
-export { decodeModel, encodeModel } from './container';
+export { decodeModel, decodeShapes, encodeModel, encodeShapes } from './container';

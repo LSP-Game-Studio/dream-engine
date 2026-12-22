@@ -67,6 +67,8 @@ export class Instance {
   readonly batches: Batch[] = [];
   /** @internal */
   removed = false;
+  /** @internal 会动的（蒙皮的人和牲口）：不进天空遮挡图，不然人站过的地方留一块没落雪的印子 */
+  mover = false;
   /** @internal */
   boundsScale: number;
   /** @internal 算不算剪影的遮挡物（见 InstanceOptions.occluder） */
@@ -184,6 +186,7 @@ export class SkinnedInstance extends Instance {
     /** @internal */ readonly ownsPalette: boolean,
   ) {
     super(renderer, mesh, slot, o, true);
+    this.mover = true;
   }
 
   /**

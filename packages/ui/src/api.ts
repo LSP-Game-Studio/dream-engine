@@ -430,6 +430,8 @@ export interface UiProbe {
   /** 整个在屏幕里、没被滚动区裁光、没被上层盖住中心点 */
   visible: boolean;
   disabled: boolean;
+  /** （追加）点得动的（写了 onTap 或 onPress）：手柄的十字键在它们之间跳 */
+  tap?: boolean;
   /** text / glyphs 节点现在显示的字 */
   text?: string;
   /** （追加）滚动区现在滚到哪（u） */

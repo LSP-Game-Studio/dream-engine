@@ -1,7 +1,7 @@
 // 双手重兵器：头目的大刀、寨主的双刃大斧（另一个代理做成程序化模型，烘在角色网格的 weapon_r 挂点上）。
 // 待机、扛着跑、端着冲、竖劈、横斩、蓄力横扫、架势，以及寨主的怒吼、跃起砸地、发令、瘫痪。
 //
-// 握法照棍（staff.ts）：右手腕是挂点 weapon_r，柄身方向 = blade（柄尾 → 兵器头）；左手腕落在柄上离右手 along 米的地方，
+// 握法照棍（staff.ts）：右拳的握点是 weapon_r，柄身方向 = blade（柄尾 → 兵器头）；左手握在离右手 along 米的地方，
 // 负的往柄尾（两手并握，抡的时候用），正的往兵器头（一前一后分开握，端着、架着的时候用）。
 // 一拍和一拍之间左手的 along 不同，插值出来就是左手顺着柄滑过去——真人换握法也是这么滑的。
 // 兵器沿柄身的范围见 HEAVY_EXTENT（右手后面 0.36 米柄尾，前面 1.3 米到兵器头的尖），关节体检按它查兵器不穿身、不入地。
@@ -32,31 +32,27 @@ function unit(v: Ruf): Ruf {
 }
 
 /**
- * 双手握长柄：右手腕在 hand，柄身方向 blade（都在身体空间）；左手腕在柄上离右手 along 米处。
- * 左手只给位置（握拳），朝向由求解器挑最放松的——镜头下拳头贴着柄就够了（和棍一样）。
+ * 双手握长柄：右手腕在 hand，柄身方向 blade（都在身体空间）；左手握在离右手 along 米处。
+ * 左腕给出初始位置，双手握柄的动作再按挂点距离逐帧对齐。
  */
 export function twoHand(hand: Ruf, blade: Ruf, along = -STAFF_REAR, right: ArmSpec = {}, left: ArmSpec = {}): Pick<PoseSpec, 'armL' | 'armR'> {
   const b = unit(blade);
   return {
     armR: { hand, blade, ...right },
-    armL: { hand: [hand[0] + b[0] * along, hand[1] + b[1] * along, hand[2] + b[2] * along], fist: 1, ...left },
+    armL: { hand: [hand[0] + b[0] * along, hand[1] + b[1] * along, hand[2] + b[2] * along], fist: 1, gripAlong: along, ...left },
   };
 }
 
 /**
  * 双手握长柄，手的位置和柄身方向按**上胸的坐标系**写（和棍的 grip 一样）：横着抡的几下靠拧腰带出来，
- * 兵器在胸前只是从一侧倒到另一侧——拧腰多少、手在哪儿分开调。左手腕在柄上离右手 along 米处。
+ * 兵器在胸前只是从一侧倒到另一侧——拧腰多少、手在哪儿分开调。左手握在离右手 along 米处。
  */
 export function chestGrip(hand: Ruf, blade: Ruf, along = -STAFF_REAR, right: ArmSpec = {}, left: ArmSpec = {}): Pick<PoseSpec, 'armL' | 'armR'> {
-  const b = unit(blade);
-  return {
-    armR: { space: 'chest', hand, blade, ...right },
-    armL: { space: 'chest', hand: [hand[0] + b[0] * along, hand[1] + b[1] * along, hand[2] + b[2] * along], fist: 1, ...left },
-  };
+  return twoHand(hand, blade, along, { space: 'chest', ...right }, { space: 'chest', ...left });
 }
 
 /**
- * 重兵器戒备：左脚在前，右手握在柄的后段、贴着右胯，左手在前面 0.4 米处托着柄，兵器头斜指前上方——关刀、长斧的端法。
+ * 重兵器戒备：左脚在前，右手握在柄的后段、贴着右胯，左手在前面约 0.34 米处托着柄，兵器头斜指前上方——关刀、长斧的端法。
  * 兵器头在身前偏左（正对着前方的敌人），柄尾收在右胯后面。
  */
 export const GUARD_HEAVY: PoseSpec = {
@@ -64,7 +60,7 @@ export const GUARD_HEAVY: PoseSpec = {
   torso: { twist: 4, bend: 5 },
   legL: { at: [-0.18, 0.3], yaw: -8 },
   legR: { at: [0.22, -0.26], yaw: 45 },
-  ...twoHand([0.16, 1.0, 0.25], [-0.24, 0.5, 0.83], 0.4),
+  ...twoHand([0.16, 1.0, 0.25], [-0.24, 0.5, 0.83], 0.335),
 };
 
 // ───────────────────────── 待机、跑 ─────────────────────────
@@ -74,34 +70,30 @@ export function idleHeavy(rig: HumanoidRig): ClipBuilder {
   const inhale = pose(GUARD_HEAVY, {
     hips: { at: [0, -0.125, -0.03] },
     torso: { twist: 4, bend: 3 },
-    ...twoHand([0.16, 1.015, 0.25], [-0.24, 0.53, 0.81], 0.4, { shrug: 3 }, { shrug: 3 }),
+    ...twoHand([0.16, 1.015, 0.25], [-0.24, 0.53, 0.81], 0.335, { shrug: 3 }, { shrug: 3 }),
   });
   const exhale = pose(GUARD_HEAVY, {
     hips: { at: [0.004, -0.158, -0.026] },
     torso: { twist: 5, bend: 7 },
-    ...twoHand([0.16, 0.985, 0.255], [-0.24, 0.46, 0.85], 0.4),
+    ...twoHand([0.16, 0.985, 0.255], [-0.24, 0.46, 0.85], 0.335),
   });
   return new ClipBuilder(rig, 'idle_heavy', { loop: true })
     .key(0, GUARD_HEAVY)
-    .key(0.7, inhale, { ease: 'spline', delay: { armL: 0.08, armR: 0.1 } })
+    .key(0.7, inhale, { ease: 'spline', delay: { armL: 0.1, armR: 0.1 } })
     .key(1.4, GUARD_HEAVY, { ease: 'spline' })
-    .key(2.0, exhale, { ease: 'spline', delay: { armL: 0.08, armR: 0.1 } })
+    .key(2.0, exhale, { ease: 'spline', delay: { armL: 0.1, armR: 0.1 } })
     .key(2.6, GUARD_HEAVY, { ease: 'spline' });
 }
 
-/**
- * 扛着兵器跑：右手握在柄的后段、举在右肩前，柄身从右肩上方斜伸到身后，兵器头在背后高处；左臂照常摆。
- * 手和柄身按上胸的坐标系写（跟着跑动时上身的拧转一起晃），柄身离肩头留一拳（关节体检要兵器离身 2 厘米以上）。
- */
+/** 双手扛刀跑：右手在肩前托柄，左手握住胸前的柄尾，两手一同随胸转动。 */
 export function runHeavy(rig: HumanoidRig): ClipBuilder {
+  const carry = (phase: number) => chestGrip(
+    [0.13, 0.15 + 0.009 * Math.cos(Math.PI * 4 * (phase - 0.1)), 0.21],
+    [0.52, 0.58, -0.63], -0.19, { pole: [0.6, -0.7, -0.1], shrug: 5 },
+  );
   return run(rig, 'run_heavy', false, {
-    armR: (phase) => ({
-      space: 'chest',
-      hand: [0.17, 0.18 + 0.012 * Math.cos(Math.PI * 4 * (phase - 0.1)), 0.2],
-      blade: [0.08, 0.52, -0.85],
-      pole: [0.6, -0.7, -0.1],
-      shrug: 6,
-    }),
+    armR: (phase) => carry(phase).armR!,
+    armL: (phase) => carry(phase).armL!,
   });
 }
 
@@ -130,55 +122,62 @@ export function rushHeavy(rig: HumanoidRig): ClipBuilder {
  * 举到顶之后只留 0.1 秒劈下来：前摇被拉到 1 秒时，劈的那一下仍然是最后两成，抬得慢、落得快。
  */
 export function heavyChop(rig: HumanoidRig): ClipBuilder {
-  // 提起：左手顺着柄滑下来和右手并在一起，兵器竖到胸前
+  // 提起：左手顺着柄滑下来靠近右手，兵器竖到胸前
   const lift = pose(GUARD_HEAVY, {
     hips: { at: [0.02, -0.15, -0.06], twist: 14, bend: 3 },
     torso: { twist: 2, bend: 0 },
-    ...twoHand([0.12, 1.28, 0.34], [0.02, 0.96, 0.28], -STAFF_REAR, { shrug: 6 }, { shrug: 4 }),
+    ...twoHand([0.085, 1.16, 0.29], [-0.23, 0.94, 0.24], 0.2, { shrug: 6 }, { shrug: 4 }),
   });
-  // 举起：重心坐到后腿，上身后仰一点，两手并握举过头顶，兵器头斜指后上方
+  // 举起：重心坐到后腿，上身后仰一点，两手举至额前，兵器头斜指后上方
   const raise = pose(GUARD_HEAVY, {
     hips: { at: [0.03, -0.14, -0.1], twist: 12, bend: -3 },
     torso: { twist: 2, bend: -7 },
     look: [0, 0.1, 1],
     legL: { at: [-0.18, 0.3], yaw: -6, heel: 14 },
     legR: { at: [0.22, -0.26], yaw: 48 },
-    ...twoHand([0.08, 1.72, 0.04], [0.04, 0.72, -0.69], -STAFF_REAR, { shrug: 14, pole: [0.6, 0, 0.8] }, { shrug: 12, pole: [-0.6, 0, 0.8] }),
+    ...twoHand([0.065, 1.49, 0.205], [-0.18, 0.81, -0.55], 0.15, { shrug: 14, pole: [0.6, -0.5, 0.65] }, { shrug: 12, pole: [-0.6, -0.5, 0.65] }),
   });
   // 往下带的那一拍：两手往前上方送出去，兵器头从头顶上翻到前面（手不送出去，柄尾会从脸前擦过、右上臂会别到身前去）
   const over = pose(raise, {
     hips: { at: [0, -0.22, 0.06], twist: 6, bend: 8 },
     torso: { twist: 0, bend: 4 },
     look: [0, 0, 1],
-    ...twoHand([0.06, 1.42, 0.48], [0.02, 0.8, 0.6], -STAFF_REAR, { shrug: 8, pole: [0.8, -0.5, 0] }, { shrug: 6 }),
+    ...twoHand([0.15, 1.26, 0.39], [0.025, 0.76, 0.6], 0.14, { shrug: 8, pole: [0.6, -0.8, 0.25] }, { shrug: 6, forward: 10, pole: [-0.6, -0.8, 0.25] }),
   });
-  // 劈到地：左脚上一大步成弓步，两手压到膝前，兵器头贴着地面落在身前一米多
+  // 下劈到拔刀，右肘始终在柄的同一侧。左肩前送，避免矮个子抬肩去够握点。
+  const press = (hand: Ruf, blade: Ruf) => twoHand(hand, blade, 0.14,
+    { pole: [1, 0.18, -0.17] }, { forward: 12, pole: [-1, -0.1, -0.8] });
+  // 左脚上步成弓步，两手压到膝前，刀头劈向地面。
   const contact = pose(GUARD_HEAVY, {
     hips: { at: [-0.02, -0.36, 0.2], twist: 8, bend: 12 },
     torso: { twist: -4, bend: 10 },
     look: [0, -0.2, 1],
     legL: { at: [-0.18, 0.56], yaw: -6 },
     legR: { at: [0.22, -0.28], yaw: 40, heel: 30 },
-    ...twoHand([0.02, 0.7, 0.7], [0, -0.46, 0.89], -STAFF_REAR, { pole: [0.7, -0.2, -0.7] }),
+    ...press([0.11, 0.82, 0.52], [-0.28, -0.41, 0.84]),
   });
   // 砸实：再往下沉一点，兵器头弹一下
   const smash = pose(contact, {
     hips: { at: [-0.02, -0.39, 0.21], twist: 8, bend: 13 },
     torso: { twist: -4, bend: 10 },
-    ...twoHand([0.02, 0.7, 0.71], [0, -0.42, 0.91], -STAFF_REAR, { pole: [0.7, -0.2, -0.7] }),
+    ...press([0.11, 0.81, 0.52], [-0.28, -0.405, 0.84]),
   });
-  const [brace, tug, pull] = heaveOut(contact);
+  // 沿用跃劈的下盘和躯干，回收时左手仍在前，不越过右手。
+  const [lean, draw, rise] = heaveOut(contact);
+  const brace = pose(lean, press([0.11, 0.81, 0.52], [-0.28, -0.41, 0.84]));
+  const tug = pose(draw, press([0.116, 0.875, 0.45], [-0.32, -0.24, 0.89]));
+  const pull = pose(rise, twoHand([0.155, 0.95, 0.375], [-0.35, 0.16, 0.92], 0.21));
   return new ClipBuilder(rig, 'heavy_chop')
     .key(0, GUARD_HEAVY)
     .key(0.16, lift, { ease: 'inOut' })
     .key(0.34, raise, { ease: 'out', delay: { armR: 0.02, armL: 0.02 } })
-    .key(0.39, over, { ease: 'in' })
-    .key(0.44, contact, { ease: 'inCubic', step: { legL: 0.05 }, easeFor: { legL: 'out' }, delay: { hips: -0.02 } })
+    .key(0.39, over, { ease: 'spline' })
+    .key(0.44, contact, { ease: 'in', step: { legL: 0.05 }, easeFor: { legL: 'out' }, delay: { hips: -0.02 } })
     .key(0.52, smash, { ease: 'out' })
     .key(0.8, brace, { ease: 'inOutSine', delay: { torso: 0.03, head: 0.05 } })
-    .key(1.0, tug, { ease: 'inOut', delay: { armR: 0.02, armL: 0.02 } })
-    .key(1.18, pull, { ease: 'outCubic', step: { legL: 0.04 } })
-    .key(1.45, GUARD_HEAVY, { ease: 'inOutSine', step: { legL: 0.02 } })
+    .key(1.0, tug, { ease: 'spline', delay: { armR: 0.02, armL: 0.02 } })
+    .key(1.18, pull, { ease: 'spline', step: { legL: 0.04 } })
+    .key(1.45, GUARD_HEAVY, { ease: 'spline', step: { legL: 0.02 } })
     .marker('windup_end', 0.34)
     .marker('trail_on', 0.35)
     .marker('hit', 0.44)
@@ -209,7 +208,7 @@ function heaveOut(contact: PoseSpec): [PoseSpec, PoseSpec, PoseSpec] {
     legR: { at: [0.22, -0.27], yaw: 42, heel: 20 },
     ...twoHand([0.06, 0.79, 0.6], [-0.07, -0.17, 0.94], -STAFF_REAR, { pole: [0.7, -0.2, -0.7], shrug: 6 }),
   });
-  // 拔出来：收回半步，兵器头抬到身前，左手顺着柄往前滑
+  // 拔出来：收回半步，兵器头抬到身前，左手握稳柄身
   const pull = pose(GUARD_HEAVY, {
     hips: { at: [0, -0.22, 0.08], twist: 16, bend: 12 },
     torso: { twist: 2, bend: 9 },
@@ -299,26 +298,26 @@ export function heavySweep(rig: HumanoidRig): ClipBuilder {
     look: [0, -0.05, 1],
     legL: { at: [-0.24, 0.3], yaw: -2, heel: 10 },
     legR: { at: [0.3, -0.22], yaw: 58 },
-    ...chestGrip([0.12, 0.0, 0.28], [0.38, 0.88, -0.28], -STAFF_REAR, { shrug: 8 }, { shrug: 6 }),
+    ...chestGrip([0.09, 0.105, 0.34], [-0.12, 0.96, -0.25], 0.16, { shrug: 8 }, { shrug: 6 }),
   });
   // 蓄到顶：再沉、再拧一点——保持段里人是越绷越紧的
   const strain = pose(coil, {
     hips: { at: [0.07, -0.38, -0.12], twist: 54, bend: 11, side: 5 },
     torso: { twist: 31, bend: 7, side: 4 },
-    ...chestGrip([0.13, 0.02, 0.26], [0.42, 0.85, -0.3], -STAFF_REAR, { shrug: 12 }, { shrug: 9 }),
+    ...chestGrip([0.1, 0.12, 0.32], [-0.13, 0.94, -0.32], 0.16, { shrug: 12 }, { shrug: 9 }),
   });
-  // 命中：腰拧回来，两手送到身前、压到腰的高度，兵器头还偏右
+  // 命中：腰拧回来，刀头略过中线，柄尾留在右胯外侧。
   const contact = pose(GUARD_HEAVY, {
     hips: { at: [-0.03, -0.33, 0.12], twist: 0, bend: 12 },
     torso: { twist: -12, bend: 9 },
     legL: { at: [-0.24, 0.34], yaw: -14 },
     legR: { at: [0.3, -0.22], yaw: 34, heel: 30 },
-    ...chestGrip([0.0, -0.1, 0.43], [0.5, 0.0, 0.86]),
+    ...chestGrip([0.14, -0.05, 0.26], [-0.28, 0.27, 0.92], 0.135, {}, { forward: 16 }),
   });
   const through = pose(contact, {
     hips: { at: [-0.05, -0.34, 0.13], twist: -16, bend: 12 },
     torso: { twist: -20, bend: 10 },
-    ...chestGrip([-0.03, -0.04, 0.48], [-0.1, 0.2, 0.97]),
+    ...chestGrip([0.095, -0.04, 0.286], [-0.54, 0.27, 0.8], 0.135, {}, { forward: 14 }),
   });
   // 收势：拧到左边、压得更低，兵器带到左后方——比横斩多转小半圈
   const follow = pose(GUARD_HEAVY, {
@@ -326,41 +325,41 @@ export function heavySweep(rig: HumanoidRig): ClipBuilder {
     torso: { twist: -30, bend: 12 },
     legL: { at: [-0.24, 0.36], yaw: -18 },
     legR: { at: [0.3, -0.22], yaw: 16, heel: 52 },
-    ...chestGrip([-0.12, -0.12, 0.3], [-0.85, 0.06, 0.52]),
+    ...chestGrip([0.015, -0.07, 0.31], [-0.8, 0.19, 0.56], 0.17, {}, { forward: 8 }),
   });
   const settle = pose(follow, {
     hips: { at: [-0.07, -0.32, 0.11], twist: -36, bend: 12, side: -4 },
     torso: { twist: -24, bend: 10 },
-    ...chestGrip([-0.1, -0.11, 0.3], [-0.8, 0.14, 0.58]),
+    ...chestGrip([0.025, -0.07, 0.3], [-0.77, 0.23, 0.59], 0.17, {}, { forward: 8 }),
   });
   // 扫完的那一下劲没收住：身子再往下坠一点、吐一口气，兵器头垂到左前方的低处——读得出"抡空了、要缓一下"
   const sag = pose(settle, {
     hips: { at: [-0.07, -0.36, 0.12], twist: -34, bend: 12, side: -4 },
     torso: { twist: -21, bend: 10 },
     look: [0, -0.4, 1],
-    ...chestGrip([-0.09, -0.12, 0.35], [-0.72, 0.1, 0.68], -STAFF_REAR, { shrug: 8 }, { shrug: 6 }),
+    ...chestGrip([0.04, -0.09, 0.29], [-0.73, 0.21, 0.65], 0.16, { shrug: 5 }, { shrug: 4, forward: 8 }),
   });
   const raise = pose(GUARD_HEAVY, {
     hips: { at: [-0.02, -0.2, 0.06], twist: 0, bend: 8 },
     torso: { twist: -4, bend: 6 },
     legL: { at: [-0.2, 0.32], yaw: -8 },
     legR: { at: [0.24, -0.25], yaw: 40, heel: 8 },
-    ...chestGrip([-0.03, -0.1, 0.38], [-0.2, 0.8, 0.56], 0.1),
+    ...chestGrip([0.08, -0.085, 0.27], [-0.46, 0.73, 0.5], 0.17),
   });
   const t0 = 0.3;
   const t1 = 0.9;
   return new ClipBuilder(rig, 'heavy_sweep')
     .key(0, GUARD_HEAVY)
-    .key(t0, coil, { ease: 'outCubic', step: { legL: 0.04, legR: 0.03 }, delay: { armR: 0.03, armL: 0.03 } })
+    .key(t0, coil, { ease: 'inOutSine', step: { legL: 0.04, legR: 0.03 }, easeFor: { hips: 'outCubic', torso: 'out' } })
     .key(t0 + 0.3, strain, { ease: 'inOutSine' })
     .key(t1, coil, { ease: 'inOutSine' })
-    .key(t1 + 0.14, contact, { ease: 'inCubic', delay: { hips: -0.03 } })
+    .key(t1 + 0.14, contact, { ease: 'in', delay: { hips: -0.03 } })
     .key(t1 + 0.18, through, { ease: 'spline' })
     .key(t1 + 0.27, follow, { ease: 'outCubic' })
     .key(t1 + 0.4, settle, { ease: 'inOutSine' })
     .key(t1 + 0.64, sag, { ease: 'inOutSine', delay: { torso: 0.03, head: 0.05 } })
-    .key(t1 + 0.88, raise, { ease: 'inOutSine', step: { legL: 0.03, legR: 0.02 } })
-    .key(2.0, GUARD_HEAVY, { ease: 'out' })
+    .key(t1 + 0.88, raise, { ease: 'spline', step: { legL: 0.03, legR: 0.02 } })
+    .key(2.0, GUARD_HEAVY, { ease: 'spline' })
     .marker('windup_end', t0)
     .marker('hold_start', t0)
     .marker('hold_end', t1)

@@ -28,14 +28,20 @@ export const SCROLL_EXTENT = { butt: -0.26, tip: 0.26 } as const;
 /** 账簿（拳握在下沿正中，书沿 +Y 立起来）沿挂点 +Y 的范围：procgen 的账簿高 0.3 米，下沿在拳下 0.03 */
 export const LEDGER_EXTENT = { butt: -0.04, tip: 0.27 } as const;
 
-/** 平常站着：两脚分开一点，两臂自然垂着 */
+// 肩稍沉，肘尖向后略向外。掌心向腿、拇指朝前，手指顺着前臂留一点弧度。
+const relaxedArm = (side: number): ArmSpec => ({
+  dir: [side * 0.15, -1, 0.065], reach: 0.978, pole: [side * 0.42, -0.1, -1],
+  fingers: [-side * 0.035, -1, 0.15], palm: [-side, 0, -0.12], fist: 0.2, shrug: -3, forward: 3,
+});
+
+/** 平常站着：两脚稍错开，膝盖留一点弯，两臂自然垂着 */
 export const STAND: PoseSpec = {
-  hips: { at: [0, -0.02, 0], twist: 0, bend: 2 },
-  torso: { twist: 0, bend: 0 },
+  hips: { at: [0.012, -0.009, -0.004], twist: 2, bend: 3, side: -0.7 },
+  torso: { twist: -2, bend: -3, side: 1 },
   legL: { at: [-0.11, 0.04], yaw: -8 },
   legR: { at: [0.12, -0.03], yaw: 12 },
-  armL: { dir: [-0.14, -1, 0.08], reach: 0.9, fist: 0.35 },
-  armR: { dir: [0.14, -1, 0.08], reach: 0.9, fist: 0.35 },
+  armL: relaxedArm(-1),
+  armR: relaxedArm(1),
 };
 
 /**

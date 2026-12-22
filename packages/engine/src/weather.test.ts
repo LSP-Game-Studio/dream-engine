@@ -1,0 +1,43 @@
+// 天气（renderer.weather）：结构上钉住三件事——蒙皮的人不积雪也不查遮挡；没有天气时整段不算；粒子里只有从天上落的才查遮挡
+import { describe, expect, it } from 'vitest';
+import { FRAME, FRAME_FLOATS, PARTICLE_SHADER, meshShader } from './shaders';
+import { fitShadow } from './shadow';
+
+const main = (skinned: boolean, mask = false): string => meshShader({ pass: 'main', kind: 'pbr', skinned, mask });
+
+describe('天气', () => {
+  it('不蒙皮的 PBR 材质才有积雪、淋湿那一段，而且包在开关里', () => {
+    const still = main(false);
+    const at = still.indexOf('if (frame.weather.x + frame.weather.y > 0.0)');
+    expect(at).toBeGreaterThan(0);
+    expect(still.indexOf('skyOpen(in.worldPos')).toBeGreaterThan(at);
+    expect(main(true)).not.toContain('skyOpen(in.worldPos');
+    expect(main(false, true)).toContain('let card = 0.5;');
+  });
+
+  it('粒子：只有标了 fromSky 的查天空遮挡图', () => {
+    expect(PARTICLE_SHADER).toContain('if (in.params.y > 7.0) { a *= skyOpen(in.worldPos); }');
+  });
+
+  it('帧 uniform 放得下遮挡图的矩阵和天气', () => {
+    expect(FRAME.weather).toBe(FRAME.skyMat + 16);
+    expect(FRAME.weather + 4).toBe(FRAME_FLOATS);
+  });
+
+  it('遮挡图正着往下看：高的东西深度小（挡在前面），框外的不算', () => {
+    const fit = fitShadow({
+      invViewProj: new Float32Array(16), cameraPos: [10, 2, -5], lightDir: [0, 1, 0], resolution: 1024, maxDistance: 1, casterHeight: 0, backExtend: 120,
+      bounds: { min: [-38, -22, -53], max: [58, 26, 43] },
+    });
+    const at = (x: number, y: number, z: number): [number, number, number] => {
+      const m = fit.shadowMat;
+      return [m[0]! * x + m[4]! * y + m[8]! * z + m[12]!, m[1]! * x + m[5]! * y + m[9]! * z + m[13]!, m[2]! * x + m[6]! * y + m[10]! * z + m[14]!];
+    };
+    const roof = at(10, 6, -5), floor = at(10, 0, -5);
+    expect(roof[2]).toBeLessThan(floor[2]);
+    expect(roof[0]).toBeCloseTo(floor[0], 5);
+    expect(floor[0]).toBeGreaterThan(0.4);
+    expect(floor[0]).toBeLessThan(0.6);
+    expect(at(300, 0, -5)[0] < 0 || at(300, 0, -5)[0] > 1).toBe(true);
+  });
+});

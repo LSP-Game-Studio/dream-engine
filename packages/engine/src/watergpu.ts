@@ -13,7 +13,7 @@ export class WaterGpu {
   // ---- 水面（water.ts）：网格、场的贴图、uniform、每档一条管线 ----
   private waterLayout: GPUBindGroupLayout | null = null;
   private waterPipelineLayout: GPUPipelineLayout | null = null;
-  private readonly waterPipelines = new Map<WaterQuality, { pipeline: GPURenderPipeline | null }>();
+  private readonly waterPipelines = new Map<string, { pipeline: GPURenderPipeline | null }>();
   /** 上一条画过的管线：换档时新管线编好之前照旧用它 */
   private waterLast: GPURenderPipeline | null = null;
   waterVertices: GPUBuffer | null = null;
@@ -119,19 +119,20 @@ export class WaterGpu {
   }
 
   /** 这一档的水面管线（第一次要的时候异步编；编好之前返回 null） */
-  waterPipeline(q: WaterQuality): GPURenderPipeline | null {
-    const have = this.waterPipelines.get(q);
+  waterPipeline(q: WaterQuality, mirror = false): GPURenderPipeline | null {
+    const key = mirror ? `${q}:mirror` : q;
+    const have = this.waterPipelines.get(key);
     if (have !== undefined) return have.pipeline;
     const entry: { pipeline: GPURenderPipeline | null } = { pipeline: null };
-    this.waterPipelines.set(q, entry);
+    this.waterPipelines.set(key, entry);
     const tier = WATER_TIERS[q];
     this.waterPipelineLayout ??= this.device.createPipelineLayout({ label: 'water', bindGroupLayouts: [this.pipes.layouts.frameMain, this.waterBindLayout()] });
     const module = this.pipes.shaderModule('water', WATER_SHADER);
-    const constants: Record<string, number> = { DETAIL: tier.detail, CAUSTICS: tier.caustics ? 1 : 0, GLINTS: tier.glints ? 1 : 0, MAX_RIPPLES: tier.ripples, SHADOW_TAPS: tier.shadowTaps };
+    const constants: Record<string, number> = { DETAIL: tier.detail, CAUSTICS: tier.caustics ? 1 : 0, GLINTS: tier.glints ? 1 : 0, MAX_RIPPLES: tier.ripples, SHADOW_TAPS: tier.shadowTaps, MIRROR: mirror ? 1 : 0 };
     this.pipes.buildPipeline(
-      `water:${q}`,
+      `water:${key}`,
       {
-        label: `water:${q}`,
+        label: `water:${key}`,
         layout: this.waterPipelineLayout,
         vertex: { module, entryPoint: 'vs', constants, buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }] },
         fragment: {
@@ -142,7 +143,8 @@ export class WaterGpu {
             { format: this.pipes.formats.color, blend: { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } } },
             // G 缓冲：法线、深度保持水下的东西（水面切开的地方一写就会被边缘检测描成墨线）；物体 id 乘 (1 − 水的不透明度)：
             // 不透明的水底下不描边（地面网格的边、水下的坡）
-            { format: this.pipes.formats.gbuf, blend: { color: { srcFactor: 'zero', dstFactor: 'one' }, alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha' } } },
+            // mirror（接屏幕空间反射）：水面把自己的法线、深度、反射的量整格写进去
+            mirror ? { format: this.pipes.formats.gbuf } : { format: this.pipes.formats.gbuf, blend: { color: { srcFactor: 'zero', dstFactor: 'one' }, alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha' } } },
           ],
         },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
@@ -160,7 +162,7 @@ export class WaterGpu {
     // 水面：这一档的管线（编好之前用上一条），uniform 每帧打包（时钟、涨落、涟漪在变）
     let waterPipe: GPURenderPipeline | null = null;
     if (this.water.surface !== null && this.water.enabled && this.waterGroup !== null && this.waterUniform !== null) {
-      waterPipe = this.waterPipeline(this.water.quality) ?? this.waterLast;
+      waterPipe = this.waterPipeline(this.water.quality, this.water.mirror) ?? this.waterLast;
       if (waterPipe !== null) {
         this.waterLast = waterPipe;
         this.device.queue.writeBuffer(this.waterUniform, 0, this.water.pack(this.waterData, this.water.time ?? time));

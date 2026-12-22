@@ -260,4 +260,26 @@ describe('重定向：已知同一套轴时不自动对齐坐标系', () => {
     const aligned = retargetClip(leaning, clip, std, { map: identityMap() });
     expect(angleTo(hipsWorld(aligned))).toBeGreaterThan(0.05);
   });
+
+  it('trunkCorrection: false：脊柱根长在骨盆后面的源骨架，骨盆不跟着往后翻', () => {
+    // 脊柱根往后、往下挪：骨盆 → 脊柱根的方向和标准骨架差几十度，但人站着一样是直的
+    const back: SkeletonData = {
+      ...std,
+      joints: std.joints.map((j) => (j.name === 'spine' ? { ...j, rest: { ...j.rest, t: [j.rest.t[0], 0.04, j.rest.t[2] - 0.08] } } : j)),
+    };
+    const clip: ClipData = {
+      name: 'stand',
+      duration: 1,
+      loop: false,
+      tracks: [{ joint: rig.index.hips, r: { times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1]) } }],
+      markers: [],
+    };
+    const tilt = (c: ClipData): number => {
+      const q = matRotation(computeWorldMatrices(std, sampleClip(std, c, 0.5, createPose(std))), rig.index.hips * 16);
+      return 2 * Math.acos(Math.min(1, Math.abs(q[3])));
+    };
+    const options = { map: identityMap(), alignFrames: false };
+    expect(tilt(retargetClip(back, clip, std, { ...options, trunkCorrection: false }))).toBeLessThan(1e-3);
+    expect(tilt(retargetClip(back, clip, std, options))).toBeGreaterThan(0.5);
+  });
 });

@@ -12,6 +12,8 @@ export * from './ik';
 export * from './spring';
 export * from './author';
 export * from './anatomy';
+export * from './shapes';
+export * from './wardrobe';
 export * from './retarget';
 export * from './player';
 export * from './crowd';

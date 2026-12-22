@@ -74,6 +74,8 @@ importers:
 
   packages/i18n: {}
 
+  packages/input: {}
+
   packages/procgen:
     dependencies:
       '@dream/format':

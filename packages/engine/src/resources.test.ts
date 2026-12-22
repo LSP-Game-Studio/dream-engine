@@ -1,3 +1,4 @@
+import { packPbr as packPbrDetail } from './mesh';
 import { describe, expect, it } from 'vitest';
 import type { MeshData } from '@dream/format';
 import { SKIN_STRIDE, VERTEX_FLOATS, depthStream, maxJointIndex, mipLevelCount, packSkin, packVertices, textureBytes } from './resources';
@@ -12,7 +13,7 @@ import {
   COMPOSITE_SHADER,
   FINAL_SHADER,
   FRAME,
-  FRAME_FLOATS, LIGHT_GRID_CELLS,
+  FRAME_FLOATS, LIGHT_CELL_COUNT_BITS, LIGHT_GRID_CELLS, LIGHT_GRID_U32,
   INSTANCE_FLOATS,
   MATERIAL_FLOATS,
   MARK_INSTANCE_FLOATS,
@@ -114,10 +115,13 @@ describe('着色器数据布局', () => {
   it('uniform 的字段偏移不重叠，总长和常量一致', () => {
     const frameOffsets = Object.values(FRAME).sort((a, b) => a - b);
     for (let i = 1; i < frameOffsets.length; i++) expect(frameOffsets[i]! - frameOffsets[i - 1]!).toBeGreaterThanOrEqual(4);
-    // 末尾三样：点光数组（定长）、分格的原点、每格的掩码
-    expect(frameOffsets.slice(-3)).toEqual([FRAME.lights, FRAME.lightGrid, FRAME.lightCells]);
-    expect(FRAME.lights + MAX_POINT_LIGHTS * POINT_LIGHT_FLOATS).toBe(FRAME.lightGrid);
-    expect(FRAME.lightCells + LIGHT_GRID_CELLS).toBe(FRAME_FLOATS);
+    // 点光的分格占两个 vec4：原点和每米几格、各方向几格（灯和格子的内容在存储缓冲里，不在帧 uniform 里）
+    expect(FRAME.lightGrid + 4).toBe(FRAME.lightGridSize);
+    expect(frameOffsets[frameOffsets.length - 1]! + 4).toBeLessThanOrEqual(FRAME_FLOATS);
+    // 一格的条目里盏数那几位放得下上限；分格的缓冲放得下"一格、全部的灯"
+    expect(1 << LIGHT_CELL_COUNT_BITS).toBeGreaterThan(MAX_POINT_LIGHTS);
+    expect(LIGHT_GRID_U32).toBeGreaterThanOrEqual(LIGHT_GRID_CELLS + MAX_POINT_LIGHTS);
+    expect(POINT_LIGHT_FLOATS).toBe(8);
     // uniform 缓冲的大小要是 16 字节的整数倍
     expect((FRAME_FLOATS * 4) % 16).toBe(0);
     const overlayOffsets = Object.values(OVERLAY).sort((a, b) => a - b);
@@ -155,8 +159,9 @@ describe('着色器数据布局', () => {
     expect(FINAL_SHADER).not.toContain('gbufTex');
     expect(COMPOSITE_SHADER).toContain('gbufTex');
     expect(COMPOSITE_SHADER).not.toContain('bloomTex');
-    // 点光数组的长度写进了 WGSL
-    expect(MARK_SHADER).toContain(`array<PointLightData, ${MAX_POINT_LIGHTS}>`);
+    // 点光在存储缓冲里（不定长的数组），分格的条目和下标表在另一块
+    expect(MARK_SHADER).toContain('var<storage, read> pointLightData: array<PointLightData>;');
+    expect(MARK_SHADER).toContain('var<storage, read> lightGridData: array<u32>;');
     for (const entry of ['fsPrefilter', 'fsDown', 'fsUp']) expect(BLOOM_SHADER).toContain(`fn ${entry}(`);
   });
 
@@ -323,5 +328,19 @@ describe('depthStream（阴影、外壳描边用的精简顶点）', () => {
     expect(depthStream(packVertices(m), null, m.indices)!.count).toBe(9);
     const tri: MeshData = { name: 't', positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0]), normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]), indices: new Uint32Array([0, 1, 2, 2, 1, 3]), submeshes: [{ start: 0, count: 6, material: 0 }], bounds: { min: [0, 0, 0], max: [1, 1, 0] } };
     expect(depthStream(packVertices(tri), null, tri.indices)).toBeNull();
+  });
+});
+
+describe('细节纹理和皮肤透光的参数', () => {
+  it('写在 params5.yzw 和 params6.x；给了种类没给强度时强度是 1；不碰别的', () => {
+    const d = new Float32Array(MATERIAL_FLOATS);
+    packPbrDetail(d, { detail: 'twill', detailScale: 3000 });
+    expect(Array.from(d.subarray(24, 29))).toEqual([0, 2, 3000, 1, 0]);
+    packPbrDetail(d, { detailStrength: 0.5, subsurface: 0.6 });
+    expect(d[27]).toBe(0.5);
+    expect(d[28]).toBeCloseTo(0.6, 6);
+    for (let i = 0; i < 24; i++) expect(d[i]).toBe(0);
+    packPbrDetail(d, { detail: 'none' });
+    expect(d[25]).toBe(0);
   });
 });

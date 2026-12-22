@@ -162,3 +162,36 @@ export interface ModelData {
   skeleton?: SkeletonData;
   clips: ClipData[];
 }
+
+/**
+ * 一组形变：在基础形上叠加的顶点位移（捏脸、身材的一个滑杆的一头）。只列出动了的顶点。
+ * 权重 w（通常 0…1）下：位置 += w × positions × scale，法线 += w × normals / 64（加完归一），关节静止位置 += w × joints。
+ */
+export interface ShapeData {
+  /** 一个滑杆两头各是一组，名字以 - 和 + 结尾（'noselong-'、'noselong+'）；只有一头的只有 + */
+  name: string;
+  /** 动了的顶点下标，升序 */
+  indices: Uint32Array;
+  /** 位移，xyz × indices 的个数，量化成整数：米 = 数 × scale */
+  positions: Int16Array;
+  scale: number;
+  /** 着色法线的变化，xyz × indices 的个数：实际值 = 数 / 64 */
+  normals: Int8Array;
+  /** 各关节静止位置（模型空间，米）的位移，xyz × 关节数。省略 = 骨架不动 */
+  joints?: Float32Array;
+}
+
+/**
+ * 一个角色的全部形变，单独一个文件（<角色>.shapes），和 <角色>.wxm 的第一个网格、骨架配套：
+ * 顶点下标、关节下标指的就是那个文件里的。不捏脸的时候不用读它。
+ */
+export interface ShapeSet {
+  name: string;
+  /** 配套网格的顶点数、骨架的关节数（对不上就是文件不配套） */
+  vertexCount: number;
+  jointCount: number;
+  /** 模型由哪几件拼成（皮肤、头发、上衣…），和每个顶点属于哪一件（parts 的下标）。按件藏起来、染色用 */
+  parts: string[];
+  part: Uint8Array;
+  shapes: ShapeData[];
+}

@@ -14,6 +14,6 @@
     }
   },
   "scripts": {
-    "typecheck": "node --check index.mjs && node --check client.mjs && node --check registry.mjs && node --check graphs.mjs && node --check doctor.mjs && node --check png.mjs && node --check cli.mjs"
+    "typecheck": "node --check index.mjs && node --check client.mjs && node --check registry.mjs && node --check graphs.mjs && node --check doctor.mjs && node --check png.mjs && node --check seeds.mjs && node --check cli.mjs"
   }
 }

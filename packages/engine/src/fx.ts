@@ -275,6 +275,8 @@ export interface ParticleSpawn {
   /** 0 = 半透明，1 = 加色 */
   additive?: number;
   shape?: ParticleShape;
+  /** 从天上落下来的（雨、雪）：屋檐底下、屋里不画（要开着 renderer.weather 的天空遮挡图） */
+  fromSky?: boolean;
   rotation?: number;
   /** 旋转速度，弧度/秒 */
   spin?: number;
@@ -409,7 +411,7 @@ export class ParticleSystem {
     p[o + 18] = s.gravity ?? 0;
     p[o + 19] = s.drag ?? 0;
     p[o + 20] = s.additive ?? 0;
-    p[o + 21] = SHAPE_INDEX[s.shape ?? 'dot'];
+    p[o + 21] = SHAPE_INDEX[s.shape ?? 'dot'] + (s.fromSky ? 8 : 0);
     p[o + 22] = s.rotation ?? 0;
     p[o + 23] = s.spin ?? 0;
     p[o + 24] = s.stretch ?? 0;

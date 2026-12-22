@@ -371,6 +371,10 @@ async function main(options: CliOptions): Promise<void> {
       const attachments = parseAttachments(meta.attachments, metaPath ?? 'meta.json');
       const cloth = parseCloth(meta.cloth, metaPath ?? 'meta.json');
       const height = Number(flag('height') ?? (typeof meta.height === 'number' ? meta.height : 1.75));
+      // 拆成几个文件的角色：每个文件的 meta.json 写同一份 fit（缩放和平移），不按各自的包围盒量
+      const rawFit = meta.fit as { scale?: unknown; shift?: unknown } | undefined;
+      const fit = rawFit && typeof rawFit.scale === 'number' && Array.isArray(rawFit.shift) && rawFit.shift.length === 3 && rawFit.shift.every((x) => typeof x === 'number') ? { scale: rawFit.scale, shift: rawFit.shift as [number, number, number] } : undefined;
+      if (rawFit && !fit) throw new Error(`${metaPath}：fit 要写成 { "scale": 数, "shift": [x, y, z] }`);
       // 身体的目标面数：--triangles 优先，缺省取 meta.json 的 triangles；都没有不减面
       const trianglesRaw = flag('triangles') ?? (typeof meta.triangles === 'number' ? String(meta.triangles) : undefined);
       const triangles = trianglesRaw === undefined ? undefined : Number(trianglesRaw);
@@ -396,6 +400,7 @@ async function main(options: CliOptions): Promise<void> {
         ...(flag('normal-map') === 'true' || meta.normalMap === true ? { normalMap: true } : {}),
         ...(typeof meta.weldNormals === 'boolean' ? { weldNormals: meta.weldNormals } : {}),
         ...(cloth ? { cloth } : {}),
+        ...(fit ? { placement: fit } : {}),
         ...(triangles !== undefined ? { triangles } : {}),
         ...(sheet ? { sheet: fromRoot(sheet) } : {}),
         ...(sheetClips ? { sheetClips } : {}),

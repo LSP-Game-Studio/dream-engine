@@ -6,7 +6,7 @@
 //       env=studio（缺省）| sky | none   sun=方位角_仰角（角度制，缺省 -40_55）  t=秒（冻结时间）
 //       nm=0 不用法线贴图  ns=法线贴图的强度（缺省 1）  orm=0 不用遮蔽粗糙金属贴图  toon=1 全按卡通材质画（带法线贴图的照样用它；对比用）
 //       rough= metal= 覆盖粗糙度、金属度的系数   ao=强度 开屏幕空间环境遮蔽
-//       clip=相对 .cache 的 .wxm（资产工具 motion-import 写的那种：骨架 + 片段；骨架的关节顺序要和模型的一样）放一段动作，
+//       clip=相对 .cache 的 .wxm（资产工具 motion-import 写的那种：骨架 + 片段；骨架的关节顺序要和模型的一样）放一段动作（髋的平移按两副骨架的腿长比例换算），
 //         clipname=片段名（缺省第一个）  speed=倍速（缺省 1）  t= 冻结时就是片段里的时刻；不给 clip 还是静止姿势
 //       weapon=相对 .cache 的 .wxm 挂一件兵器  socket=挂点名（缺省 weapon_r）
 import { computeSkinPalette, computeWorldMatrices, createPose, sampleClip, socketMatrix, wrapClipTime } from '@dream/anim';
@@ -146,6 +146,17 @@ export async function run(ctx: PageContext): Promise<void> {
       return;
     }
     const p = createPose(skeleton);
+    // 髋的平移是按片段自己那副骨架的腿长写的：换到这个模型的腿长上，不然腿短的人浮在空中、腿长的人陷进地里
+    const hips = skeleton.joints.findIndex((j) => j.name === 'hips');
+    const legOf = (s: typeof skeleton): number => {
+      let sum = 0;
+      for (const name of ['calf_l', 'foot_l', 'calf_r', 'foot_r']) sum += Math.hypot(...(s.joints.find((j) => j.name === name)?.rest.t ?? [0, 0, 0]));
+      return sum;
+    };
+    const legFile = file.skeleton ? legOf(file.skeleton) : 0;
+    const legScale = legFile > 0 ? legOf(skeleton) / legFile : 1;
+    const hipsModel = skeleton.joints[hips]?.rest.t;
+    const hipsFile = file.skeleton?.joints[hips]?.rest.t;
     const world = new Float32Array(skeleton.joints.length * 16);
     const weaponSrc = params.get('weapon');
     let weapon: { setMatrix(m: ArrayLike<number>): void }[] = [];
@@ -157,6 +168,7 @@ export async function run(ctx: PageContext): Promise<void> {
     const hand = new Float32Array(16);
     pose = (time) => {
       sampleClip(skeleton, clip, clip.loop ? wrapClipTime(clip, time) : time % (clip.duration + 0.5), p);
+      if (hipsModel && hipsFile) for (let k = 0; k < 3; k++) p.t[hips * 3 + k] = hipsModel[k]! + (p.t[hips * 3 + k]! - hipsFile[k]!) * legScale;
       computeWorldMatrices(skeleton, p, world);
       computeSkinPalette(skeleton, world, palette);
       for (const inst of skinned) inst.setPalette(palette);

@@ -1,7 +1,7 @@
 // @dream/comfy 的单元测试：都不需要 ComfyUI。节点说明用的是一份录下来的 /object_info（fixtures/object_info.json：
 // ComfyUI 0.48.2，只留了预设用到的节点，权重文件的清单只留了注册表里写的那些）。
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,7 @@ import {
   DEFAULTS,
   PRESETS,
   TIERS,
+  avoidSeeds,
   buildImageEdit,
   buildRemoveBackground,
   buildTextToAudio,
@@ -26,7 +27,10 @@ import {
   licenceCleared,
   modelsMarkdown,
   presetDigest,
+  readPngText,
   resolvePreset,
+  seedsBehind,
+  seedsInGraph,
   sidecarPath,
   tierOf,
   validateGraph,
@@ -290,6 +294,82 @@ describe('generation record', () => {
     const r = await comfy.textToImage({ preset: 'qwen-image-2.1@1', prompt: 'x' });
     expect(graph.clip.inputs.clip_name).toBe('qwen3vl_8b_w4a8.safetensors');
     expect(r.record).toMatchObject({ variant: '12gb', tier: '12gb' });
+  });
+});
+
+/** 往 PNG 里插一段文字块（CRC 不核，写 0）：模仿 ComfyUI 存工作流 */
+function withText(png: Uint8Array, type: 'tEXt' | 'iTXt', key: string, text: string): Buffer {
+  const body = type === 'tEXt' ? Buffer.from(`${key}\0${text}`, 'latin1') : Buffer.concat([Buffer.from(`${key}\0\0\0\0\0`, 'latin1'), Buffer.from(text, 'utf8')]);
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(body.length, 0);
+  head.write(type, 4, 'latin1');
+  const at = 8 + 12 + 13; // 签名 + IHDR
+  return Buffer.concat([png.subarray(0, at), head, body, Buffer.alloc(4), png.subarray(at)]);
+}
+
+describe('seeds already used to make an input image', () => {
+  const png = encodePng({ width: 1, height: 1, data: new Uint8Array([1, 2, 3, 255]) });
+  const graphOf = (seed: unknown) => JSON.stringify({ '3': { class_type: 'KSampler', inputs: { seed } }, '7': { class_type: 'PrimitiveInt', inputs: { value: 21 } } });
+
+  function setup() {
+    const done = { status: { completed: true }, outputs: { save: { images: [{ filename: 'x.png', subfolder: '', type: 'output' }] } } };
+    const sent: number[] = [];
+    const log: string[] = [];
+    const { fetch } = fakeFetch({
+      'GET /system_stats': { system: {}, devices: [{ vram_total: 15.9 * GB }] },
+      'POST /upload/image': { name: 'up.png' },
+      'POST /prompt': { prompt_id: 'p1' },
+      'GET /history/p1': { p1: done },
+      'GET /view': new Uint8Array(png),
+    });
+    const spy: typeof fetch = (async (url: any, init: any) => {
+      if (init?.method === 'POST' && String(url).endsWith('/prompt')) sent.push(JSON.parse(init.body).prompt.sample.inputs.seed);
+      return fetch(url, init);
+    }) as typeof fetch;
+    return { dir: mkdtempSync(join(tmpdir(), 'dream-comfy-seed-')), sent, log, comfy: createComfy({ client: createClient({ fetch: spy, sleep: async () => {} }), log: (l) => log.push(l) }) };
+  }
+
+  it('reads the workflow ComfyUI stores in a PNG, including a seed wired from another node', () => {
+    expect(readPngText(withText(png, 'tEXt', 'prompt', graphOf(9))).prompt).toBe(graphOf(9));
+    expect(readPngText(withText(png, 'iTXt', 'note', '种子')).note).toBe('种子');
+    expect(seedsInGraph(JSON.parse(graphOf(9)))).toEqual([9]);
+    expect(seedsInGraph(JSON.parse(graphOf(['7', 0])))).toEqual([21]);
+    expect(seedsInGraph(null)).toEqual([]);
+  });
+
+  it('unknown or unreadable sources count as no seeds', () => {
+    const { dir } = setup();
+    const file = join(dir, 'a.jpg');
+    writeFileSync(file, 'not a png');
+    writeFileSync(sidecarPath(file), '{ broken');
+    expect(seedsBehind(file)).toEqual([]);
+    expect(avoidSeeds(4, [])).toBe(4);
+    expect(avoidSeeds(4, [5, 4, 7])).toBe(6);
+  });
+
+  it('with default seeds, generate → edit → edit → cut out never repeats one', async () => {
+    const { dir, sent, log, comfy } = setup();
+    const at = (n: string) => join(dir, n);
+    await comfy.textToImage({ preset: 'qwen-image-2.1@1', prompt: 'x', out: at('a.png') });
+    await comfy.editImage({ preset: 'qwen-image-2.1-edit@1', prompt: 'x', references: [at('a.png')], out: at('b.png') });
+    await comfy.editImage({ preset: 'qwen-image-2.1-edit@1', prompt: 'x', references: [at('b.png')], out: at('c.png') });
+    const r = await comfy.removeBackground({ preset: 'qwen-image-2.1-rgba@1', image: at('c.png'), out: at('d.png') });
+    expect(sent).toEqual([1, 2, 3, 4]);
+    expect(r.record).toMatchObject({ inputs: { seed: 4, requestedSeed: 1 }, sourceSeeds: [1, 2, 3] });
+    expect(log.filter((l) => l.includes('already used'))).toHaveLength(3);
+  });
+
+  it('checks every reference, and leaves a free seed alone', async () => {
+    const { dir, sent, comfy } = setup();
+    const a = join(dir, 'a.png');
+    const b = join(dir, 'b.png');
+    writeFileSync(a, png);
+    writeFileSync(b, withText(png, 'tEXt', 'prompt', graphOf(9)));
+    const hit = await comfy.editImage({ preset: 'qwen-image-2.1-edit@1', prompt: 'x', references: [a, b], seed: 9 });
+    const free = await comfy.editImage({ preset: 'qwen-image-2.1-edit@1', prompt: 'x', references: [a, b], seed: 8 });
+    expect(sent).toEqual([10, 8]);
+    expect(hit.record.inputs).toMatchObject({ seed: 10, requestedSeed: 9 });
+    expect(free.record.inputs).not.toHaveProperty('requestedSeed');
   });
 });
 

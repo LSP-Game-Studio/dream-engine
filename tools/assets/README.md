@@ -92,6 +92,26 @@ pnpm --filter @dream/assets-tool exec tsx src/cli.ts <命令> [参数]     # 在
 两种在游戏的镜头下看不出差别。减面之后顶点数 ÷ 三角形数会升到 1 上下（原样 0.6–0.8）：贴图接缝上的顶点减不掉，只能删贴图岛里面的。
 贴图岛特别碎的模型（树）要靠跨接缝折叠才减得下去，报告里会写"跨接缝折叠过"，这种看接触表时多看一眼叶子。
 
+## 形变：捏脸、身材（`src/rig/shapes.ts`）
+
+`char-rig` 读输入的 GLB 时，旁边有同名的 `.shapes`（`model.glb` → `model.shapes`，建模脚本写的源文件，格式见 `src/rig/shapes.ts` 的文件头）就把它对到成品上，在 `<角色>.wxm` 旁边写一个 `<角色>.shapes`。
+
+- 源文件按建模软件里的顶点编号存位移；GLB 导出、减面、重排之后编号都变了，所以按顶点位置对回去。命令行会打印没对上的顶点数和对位的最大偏差。
+- 关节：源文件给各 Mixamo 关节的位移，工具把参考点挪过去重摆一次标准骨架，存各标准关节的位移。
+- 运行时用 `@dream/anim` 的 `applyShapes`（叠加位移、重摆骨架）、`hideParts`（按件藏）、`tintParts`（按件染色），`@dream/format` 的 `decodeShapes` 读文件。只在改滑杆和进场景时算一次。
+- 形变文件按顶点编号配套 `<角色>.wxm`（LOD0）；LOD1、LOD2 没有对应的形变。带形变的角色暂不支持 `cloth.skirt`。
+- 测试页：`apps/gallery` 的 `?page=shapes&src=<相对 .cache 的 .wxm>`。
+
+### 一个角色拆成几个文件（衣柜）
+
+身体、发型、上衣、裤子、鞋、面饰各出一个 `model.glb` + `model.shapes`，各自跑一次 `char-rig`，得到 `<件名>.wxm` + `<件名>.shapes`。
+
+- 每件的 `meta.json` 写同一份 `"fit": { "scale": 数, "shift": [x, y, z] }`（成品坐标 = (输入坐标 + shift) × scale）和整个人的 `"height"`：单量一件衣服的包围盒得不到整个人的比例。各件的 GLB 带同一副骨架，所以摆出来的标准骨架相同。
+- 建模脚本另写一份清单 `wardrobe.json`（槽位、零件、盖住身体的哪几个区、可以染的几处和原色；类型见 `@dream/anim` 的 `Wardrobe`），和各件的文件放在一起。
+- 贴图是按件去了色的，颜色在清单里，运行时乘在顶点色上，所以染色不受原色深浅的限制。
+- 运行时：`@dream/anim` 的 `defaultLook` / `lookItems` / `dress`。`dress` 返回一组网格和一副骨架；画的时候各件共用身体那一份关节矩阵（`addSkinned` 的 `sharePaletteWith`）。
+- 测试页：`?page=shapes&set=<相对 .cache 的 wardrobe.json>`。
+
 ## 三角形的顺序（`src/reorder.ts`）
 
 减面器和图生模型吐出来的索引没有顺序：相邻的三角形在索引里隔得很远，用到的顶点满缓冲区乱跳。显卡处理顶点靠"刚算过的那几个还留着"，乱序让它每个三角形都重算。

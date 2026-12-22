@@ -45,11 +45,12 @@
 // 测试用的程序化几何在 '@dream/engine/testkit'。
 
 export { createGpuContext, WebGpuUnavailableError } from './gpu';
+export type { GpuContextOptions } from './gpu';
 export type { GpuContext } from './gpu';
 
 export { Renderer } from './renderer';
 export { Material, Mesh, packPbr, packShading } from './mesh';
-export type { MaterialPbr } from './mesh';
+export type { MaterialDetail, MaterialPbr } from './mesh';
 export type { MaterialOptions, MaterialShading, MeshPart, Model, Texture } from './mesh';
 export { Instance, SkinnedInstance } from './instance';
 export type { InstanceOptions, SkinnedInstanceOptions } from './instance';
@@ -163,7 +164,7 @@ export type { FrameClock, FrameLoop, FrameLoopOptions, FrameTimings } from './lo
 
 export { PALETTE, hexToLinear, hexToSrgb, linearToSrgb, mixColor, srgbToLinear } from './color';
 export { extractFrustumPlanes, sphereInFrustum } from './cull';
-export { fitShadow } from './shadow';
+export { MAX_SHADOW_CASCADES, cascadeSplits, fitShadow, fitShadowCascades } from './shadow';
 // 程序化贴图：高度图 → 法线贴图，三张灰度 → 遮蔽 / 粗糙度 / 金属度贴图
 export { normalFromHeight, packOrm } from './texgen';
 // PBR 的环境贴图：r.setEnvironment(buildEnvMap(64, studioEnv({ … })))
@@ -175,8 +176,11 @@ export { MARK_GRID, MARK_TERRAIN_LIFT, sampleTerrain } from './terrain';
 // 2026-11-30 水面：r.setWater({ field, level })、r.water.look / quality / time、每帧 r.water.beginRipples() + ripple(…)
 export { DEFAULT_WATER_LOOK, MAX_RIPPLES, WATER_TIERS, WAVES, WaterState, buildWaterField, buildWaterMesh, sampleWaterField, tideOffset, waveAtten, waveField } from './water';
 export type { WaterField, WaterLook, WaterQuality, WaterSurface, WaterTier } from './water';
+export { STRAND_BONES, STRAND_BONE_OFFSET, STRAND_FLOATS, STRAND_VERTEX_FLOATS, buildStrandMesh, packStrandLook } from './strands';
+export type { StrandLook, StrandSet } from './strands';
+export { Strands, StrandsGpu } from './strandsgpu';
 export type { TerrainGrid } from './terrain';
-export type { ShadowFit, ShadowFitInput } from './shadow';
+export type { ShadowCascadeInput, ShadowFit, ShadowFitInput } from './shadow';
 
 // 贴图的块压缩（自己写的 BC7 / ASTC 4×4 编码器；压缩贴图的上传在 Renderer 里，见 RendererOptions.compressTextures）
 export { BLOCK_BYTES, decodeAstc4x4, decodeBc7, encodeAstc4x4, encodeBc7, encodeMipChain, halve, psnr, usesAlpha } from './texcodec';
@@ -186,3 +190,4 @@ export type { CompressStats, TexWorkerLike } from './texcompress';
 export { CODEC_VERSION, cacheKey, fingerprint, runJob } from './texjob';
 export type { CachedTex, TexEnv, TexJob, TexResult } from './texjob';
 export { blockBytes, blockTextureFormat } from './resources';
+export { MOTION_FORMAT } from './motion';

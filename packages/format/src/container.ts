@@ -1,7 +1,8 @@
 // 二进制容器 .wxm：一段 JSON 头 + 拼接的二进制块。
 // 布局：'WXM1'(4 字节) | u32 小端 JSON 字节数 | JSON(UTF-8，补齐到 4 字节) | 各二进制块(各自补齐到 4 字节)
 // JSON 里的类型化数组被替换成 { $buf: [类型名, 相对二进制区的字节偏移, 元素个数] }。
-import type { ModelData } from './types';
+// 形变文件（ShapeSet，*.shapes）用同一种容器：encodeShapes / decodeShapes。
+import type { ModelData, ShapeSet } from './types';
 
 const MAGIC = 0x314d5857; // 'WXM1' 小端
 
@@ -10,15 +11,19 @@ const ARRAY_TYPES = {
   u32: Uint32Array,
   u16: Uint16Array,
   u8: Uint8Array,
+  i16: Int16Array,
+  i8: Int8Array,
 } as const;
 
 type ArrayTypeName = keyof typeof ARRAY_TYPES;
-type AnyTypedArray = Float32Array | Uint32Array | Uint16Array | Uint8Array;
+type AnyTypedArray = Float32Array | Uint32Array | Uint16Array | Uint8Array | Int16Array | Int8Array;
 
 function typeNameOf(value: AnyTypedArray): ArrayTypeName {
   if (value instanceof Float32Array) return 'f32';
   if (value instanceof Uint32Array) return 'u32';
   if (value instanceof Uint16Array) return 'u16';
+  if (value instanceof Int16Array) return 'i16';
+  if (value instanceof Int8Array) return 'i8';
   return 'u8';
 }
 
@@ -27,13 +32,15 @@ function isTypedArray(value: unknown): value is AnyTypedArray {
     value instanceof Float32Array ||
     value instanceof Uint32Array ||
     value instanceof Uint16Array ||
-    value instanceof Uint8Array
+    value instanceof Uint8Array ||
+    value instanceof Int16Array ||
+    value instanceof Int8Array
   );
 }
 
 const pad4 = (n: number): number => (n + 3) & ~3;
 
-export function encodeModel(model: ModelData): Uint8Array {
+function encode(model: unknown): Uint8Array {
   const blobs: { bytes: Uint8Array; offset: number }[] = [];
   let binLength = 0;
 
@@ -68,7 +75,7 @@ export function encodeModel(model: ModelData): Uint8Array {
   return out;
 }
 
-export function decodeModel(bytes: Uint8Array): ModelData {
+function decode(bytes: Uint8Array): unknown {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (bytes.byteLength < 8 || view.getUint32(0, true) !== MAGIC) {
     throw new Error('不是 .wxm 文件：文件头不匹配');
@@ -97,5 +104,23 @@ export function decodeModel(bytes: Uint8Array): ModelData {
     return value;
   };
 
-  return restore(header) as ModelData;
+  return restore(header);
+}
+
+export function encodeModel(model: ModelData): Uint8Array {
+  return encode(model);
+}
+
+export function decodeModel(bytes: Uint8Array): ModelData {
+  return decode(bytes) as ModelData;
+}
+
+export function encodeShapes(set: ShapeSet): Uint8Array {
+  return encode(set);
+}
+
+export function decodeShapes(bytes: Uint8Array): ShapeSet {
+  const set = decode(bytes) as ShapeSet;
+  if (!Array.isArray(set.shapes) || typeof set.vertexCount !== 'number') throw new Error('不是形变文件：没有 shapes');
+  return set;
 }

@@ -68,6 +68,7 @@ node cli.mjs music --preset ace-step-1.5-xl-turbo@1 --tags "…" --seconds 60 --
 ## Notes that came from use
 
 - Qwen Image 2.1 runs at `cfg = 1`, where the negative prompt does next to nothing: write what you do not want into the positive prompt. The template's prompt-rewriting step is left out; your prompt is used as written.
+- Editing or background removal with a seed that was already used to make the input image gives a speckled, off-colour result: the starting noise lines up with the image. It also happens with any one of several references, and with a seed from an earlier generation. `editImage` and `removeBackground` look the seeds up (`<image>.gen.json`, then the workflow ComfyUI stores in the PNG), move to the next unused one, log it, and record both `seed` and `requestedSeed`. Images without either are not checked; the workflow in the PNG only shows the last generation.
 - Background removal leaves a faint haze (alpha 1–15) around the subject. `alphaFloor: 16` clears it.
 - Decoded audio often peaks above 1.0. Both audio graphs lower the level by 6 dB before saving.
 - Another job holding the GPU makes a run fail with an out-of-memory error; `client.run` waits and retries those, and only those.

@@ -46,7 +46,13 @@ describe('着色器：强度为 0 的不算', () => {
   });
 
   it('受影面的阴影：核的半径来自帧 uniform（缺省 3 × 3），除数跟着核的大小', () => {
-    const sh = block(toon, 'fn shadowVisibility(worldPos: vec3f, n: vec3f)');
+    // 取样在 shadowTaps 里（级联：一张图取一次，交界处两张各取一次）；只有一张时 shadowVisibility 只调它一次
+    const sh = block(toon, 'fn shadowTaps(sp: ShadowPick)');
+    const vis = block(toon, 'fn shadowVisibility(worldPos: vec3f, n: vec3f)');
+    expect(vis.indexOf('var v = shadowTaps(sp);')).toBeGreaterThan(0);
+    expect(vis.indexOf('if (sp.fade < 1.0)')).toBeGreaterThan(vis.indexOf('var v = shadowTaps(sp);'));
+    expect(vis.split('shadowTaps(').length - 1).toBe(2);
+    expect(defaultShadow().cascades).toBe(1);
     expect(sh).toContain('let r = i32(frame.hurtColor.w);');
     expect(sh).toContain('for (var y = -r; y <= r; y++)');
     expect(sh).toContain('let side = f32(2 * r + 1);');

@@ -76,6 +76,10 @@ export interface WaterLook {
   /** 单位脚下的涟漪：圈的间距（米）、强度 */
   rippleSpacing: number;
   rippleStrength: number;
+  /** 写实的倒影（缺省 0）：1 = 水面按菲涅耳映出环境贴图里的天（r.setEnvironment 给的，带云），近看透出水色、远看是天；0 = 掠射角往 sky 那个固定的颜色走（卡通的画面） */
+  reflect: number;
+  /** 水边的渐隐（米，按场里的到岸距离，缺省 0）：水从岸线起在这么宽的一段里从全透明长到该有的不透明度——静水没有一条硬的水线；0 = 照旧切一刀 */
+  edgeFade: number;
 }
 
 export const DEFAULT_WATER_LOOK: WaterLook = {
@@ -116,6 +120,8 @@ export const DEFAULT_WATER_LOOK: WaterLook = {
   causticDepth: 0.45,
   rippleSpacing: 0.32,
   rippleStrength: 0.8,
+  reflect: 0,
+  edgeFade: 0,
 };
 
 /** 画质档 */
@@ -391,6 +397,11 @@ export class WaterState {
   time: number | null = null;
   /** 调试：关掉水面这一遍（量开销用） */
   enabled = true;
+  /**
+   * 水面接屏幕空间反射：映出画面里的岸、树、房子（要开 r.post.ssr，look.reflect 大于 0；打不中的地方仍是环境图里的天）。
+   * 开了以后水面把自己的法线、深度写进 G 缓冲，所以不能和边缘检测的描边一起用。缺省关
+   */
+  mirror = false;
   /** 当前的水（渲染器的 setWater 设） */
   surface: WaterSurface | null = null;
   readonly ripples = new Float32Array(MAX_RIPPLES * 8);
@@ -467,15 +478,15 @@ export class WaterState {
     // 7 泡沫：白边宽, 浪线道数, 间距, 速度
     row(Math.max(0.01, L.foamWidth), Math.max(0, L.foamLines), Math.max(0.05, L.foamSpacing), L.foamSpeed);
     // 8 泡沫：碎的程度, 涟漪间距, 涟漪强度, 未用
-    row(clamp01(L.foamBreakup), Math.max(0.05, L.rippleSpacing), Math.max(0, L.rippleStrength), 0);
+    row(clamp01(L.foamBreakup), Math.max(0.05, L.rippleSpacing), Math.max(0, L.rippleStrength), clamp01(L.reflect));
     // 9 起伏：波高, 波长, 波速, 法线夸张
     row(Math.max(0, L.waveHeight), Math.max(0.05, L.waveLength), L.waveSpeed, Math.max(0, L.waveNormal));
     // 10 细节法线：频率, 强度, 流速, 未用
     row(Math.max(0.01, L.detailScale), Math.max(0, L.detailStrength), L.detailSpeed, 0);
     // 11 光：高光阈值, 高光强度, 碎光密度, 碎光强度
     row(L.highlight, Math.max(0, L.highlightStrength), clamp01(L.glintDensity), Math.max(0, L.glintStrength));
-    // 12 湿沙：宽, 压暗, 反光, 未用
-    row(Math.max(0.01, L.wetWidth), clamp01(L.wetDarken), Math.max(0, L.wetSheen), 0);
+    // 12 湿沙：宽, 压暗, 反光, 水边渐隐的宽
+    row(Math.max(0.01, L.wetWidth), clamp01(L.wetDarken), Math.max(0, L.wetSheen), Math.max(0, L.edgeFade));
     // 13 焦散：颜色, 强度
     row(L.caustic[0], L.caustic[1], L.caustic[2], Math.max(0, L.causticStrength));
     // 14 焦散：频率, 到多深看不见, 涟漪个数, 未用

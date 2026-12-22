@@ -16,6 +16,11 @@ export interface MaterialOptions {
   texture?: Texture | null;
   alphaMode?: AlphaMode;
   alphaCutoff?: number;
+  /**
+   * 贴花：贴图的透明度当混合的比例（污渍、青苔、水洼压在地面上，地面的纹理还透得出来）。排在不透明的东西之后画，
+   * 不写深度、不写法线缓冲（环境遮蔽和反射读到的还是底下的地面），深度往镜头这边偏一点，贴着地也不闪。不投影子
+   */
+  decal?: boolean;
   doubleSided?: boolean;
   /** 是否画外壳描边 */
   outline?: boolean;
@@ -54,7 +59,27 @@ export interface MaterialOptions {
    * 所以粗糙度贴图里光滑的地方（水洼）才映得出东西；非金属正对着看只有百分之几，想要明显的倒影给 2–4
    */
   reflect?: number;
+  /** PBR 材质：布料的绒面、发丝的高光（见 MaterialPbr；都缺省 0 = 不算） */
+  sheen?: number;
+  sheenRoughness?: number;
+  hair?: number;
+  hairShift?: number;
+  hairFlow?: 'down' | 'uv';
+  /** PBR 材质：细节纹理和皮肤的透光（见 MaterialPbr；都缺省不算） */
+  detail?: MaterialDetail;
+  detailScale?: number;
+  detailStrength?: number;
+  subsurface?: number;
+  /** 按噪声分层、随风摆、细抖：见 MaterialPbr 里同名的几项 */
+  layerNoise?: number;
+  sway?: number;
+  swayBy?: 'height' | 'v';
+  flutter?: number;
 }
+
+/** 细节纹理的种类：表面在贴图分辨率以下的小起伏，着色器里现算（不占贴图） */
+export type MaterialDetail = 'none' | 'weave' | 'twill' | 'leather' | 'skin';
+const DETAIL_INDEX: Record<MaterialDetail, number> = { none: 0, weave: 1, twill: 2, leather: 3, skin: 4 };
 
 /**
  * 模型文件里的这个材质是不是按物理参数做的（带遮蔽粗糙金属贴图，或写了粗糙度、金属度）：uploadModel 据此在 pbr 和 toon 之间选。
@@ -73,6 +98,41 @@ export interface MaterialPbr {
   envScale?: number;
   /** 屏幕空间反射的量（见 MaterialOptions.reflect） */
   reflect?: number;
+  /** 布料的绒面：量（缺省 0 = 不算）和它的粗糙度（缺省 0.5；越小那圈光越贴边） */
+  sheen?: number;
+  sheenRoughness?: number;
+  /** 发丝的高光：量（缺省 0 = 不算）和沿发丝挪多少（缺省 0.05；正的往发梢） */
+  hair?: number;
+  hairShift?: number;
+  /** 发丝的方向怎么取：'down'（缺省）= 往下垂在表面上的那一份；'uv' = 贴图坐标 v 增大的方向（发片、发束的 uv 顺着发丝摆时用） */
+  hairFlow?: 'down' | 'uv';
+  /**
+   * 细节纹理：哪一种（缺省 'none'）、一个贴图坐标单位里铺几格（= 每米几格 × 这个网格一个贴图坐标单位是几米）、强度（缺省 1）。
+   * 细节纹理只有 'pbr' 这一种画法认。三向投影的 pbr3 把 detailScale / detailStrength 当成"大尺度的深浅"：
+   * 同一张贴图按 detailScale 倍的密度（比如 0.12 = 放大八倍）再取一遍、调制底色，远看不是一格格重复的花纹。一格小到不足两个像素时自己淡出
+   */
+  detail?: MaterialDetail;
+  detailScale?: number;
+  detailStrength?: number;
+  /** 皮肤的透光：明暗交界往暗处渗一截、偏红（缺省 0 = 不算；皮肤用 0.6 上下） */
+  subsurface?: number;
+  /**
+   * 按噪声分层（只有 pbr3 认；缺省 0 = 不分）：每米几格噪声。几种料共用一张网格、各建一个网格各画一份，
+   * 顶点的 uv 写这种料在 0..1 里占的一段 [u, v)（各种料的段首尾相接、加起来是 [0, 1)），噪声落在这一段里的像素归它——
+   * 料和料的交界是噪声的形状。最后一种料的 v 要大于 1（比如 2），不然噪声正好是 1 的像素没人画
+   */
+  layerNoise?: number;
+  /** 随风摆（缺省 0 = 不动）：风强 1 时，离模型自己的地面每高一米往风向偏多少米；要 r.wind.strength > 0 才动 */
+  sway?: number;
+  /** 摆多少看什么：'height'（缺省）= 顶点在模型里的 y；'v' = 贴图坐标（v = 1 是根，越往上摆得越多；顶点直接摆在世界坐标里的草片用） */
+  swayBy?: 'height' | 'v';
+  /** 细碎的抖动：每高一米来回抖多少米（叶子、草尖各抖各的） */
+  flutter?: number;
+  /**
+   * 树叶、草的卡片：网格自己给了整团的法线（从树冠中心往外），从背面看也用这一份，不翻面。
+   * 不开的话露着背面的卡片法线朝里，和旁边的一明一暗，树冠像一片片折纸。和 hairFlow 占同一格，两样不同时用
+   */
+  roundNormals?: boolean;
 }
 
 /** 把 PBR 参数写进材质 uniform 的 CPU 副本（纯函数，单测用）：自发光 → color2.rgb，粗糙度、金属度、反射率、环境倍数 → params2，屏幕空间反射的量 → params3.z */
@@ -83,6 +143,22 @@ export function packPbr(data: Float32Array, o: MaterialPbr): Float32Array {
   if (o.specular !== undefined) data[14] = Math.max(0, o.specular);
   if (o.envScale !== undefined) data[15] = Math.max(0, o.envScale);
   if (o.reflect !== undefined) data[18] = Math.max(0, o.reflect);
+  if (o.sheen !== undefined) data[20] = Math.max(0, o.sheen);
+  if (o.sheenRoughness !== undefined) data[21] = Math.min(1, Math.max(0, o.sheenRoughness));
+  if (o.hair !== undefined) data[22] = Math.max(0, o.hair);
+  if (o.hairShift !== undefined) data[23] = o.hairShift;
+  if (o.hairFlow !== undefined) data[24] = o.hairFlow === 'uv' ? 1 : 0;
+  if (o.roundNormals !== undefined) data[24] = o.roundNormals ? 2 : 0;
+  if (o.detail !== undefined) {
+    data[25] = DETAIL_INDEX[o.detail];
+    if (data[27] === 0 && o.detailStrength === undefined) data[27] = 1;
+  }
+  if (o.detailScale !== undefined) data[26] = Math.max(0, o.detailScale);
+  if (o.detailStrength !== undefined) data[27] = Math.max(0, o.detailStrength);
+  if (o.subsurface !== undefined) data[28] = Math.max(0, o.subsurface);
+  if (o.layerNoise !== undefined) data[29] = Math.max(0, o.layerNoise);
+  if (o.sway !== undefined) data[30] = Math.max(0, o.sway) * (o.swayBy === 'v' ? -1 : 1);
+  if (o.flutter !== undefined) data[31] = Math.max(0, o.flutter);
   return data;
 }
 
@@ -106,6 +182,7 @@ export class Material {
   readonly name: string;
   readonly kind: MaterialKind;
   readonly mask: boolean;
+  readonly decal: boolean;
   readonly doubleSided: boolean;
   outline: boolean;
   castShadow: boolean;
@@ -128,9 +205,10 @@ export class Material {
     this.name = o.name ?? 'material';
     this.kind = o.kind ?? 'toon';
     this.mask = o.alphaMode === 'mask';
+    this.decal = o.decal ?? false;
     this.doubleSided = o.doubleSided ?? false;
     this.outline = o.outline ?? true;
-    this.castShadow = o.castShadow ?? true;
+    this.castShadow = (o.castShadow ?? true) && !this.decal;
     const base = o.baseColor ?? [1, 1, 1, 1];
     const c2 = o.color2 ?? [base[0] * 0.8, base[1] * 0.8, base[2] * 0.8];
     this.data.set(base, 0);
@@ -140,7 +218,7 @@ export class Material {
     // PBR：同一块 uniform 换一种读法（见 shaders.ts 主遍的 pbr 分支）
     // 最后一格：卡通材质用不用法线贴图（给了 normalTexture 才用；缺省 0，着色器里那一段不走，画面和没有这个功能时一样）
     this.data.set([o.normalStrength ?? 1, o.worldScale ?? 1, 0, this.kind === 'toon' && o.normalTexture ? 1 : 0], 16);
-    if (this.kind === 'pbr' || this.kind === 'pbr3') packPbr(this.data, { emissive: o.emissive ?? [0, 0, 0], roughness: o.roughness ?? 0.5, metallic: o.metallic ?? 0, specular: o.specular ?? 0.04, envScale: o.envScale ?? 1, reflect: o.reflect ?? 0 });
+    if (this.kind === 'pbr' || this.kind === 'pbr3') packPbr(this.data, { emissive: o.emissive ?? [0, 0, 0], roughness: o.roughness ?? 0.5, metallic: o.metallic ?? 0, specular: o.specular ?? 0.04, envScale: o.envScale ?? 1, reflect: o.reflect ?? 0, sheen: o.sheen ?? 0, sheenRoughness: o.sheenRoughness ?? 0.5, hair: o.hair ?? 0, hairShift: o.hairShift ?? 0.05, hairFlow: o.hairFlow ?? 'down', detail: o.detail ?? 'none', detailScale: o.detailScale ?? 0, detailStrength: o.detailStrength ?? 1, subsurface: o.subsurface ?? 0, layerNoise: o.layerNoise ?? 0, sway: o.sway ?? 0, swayBy: o.swayBy ?? 'height', flutter: o.flutter ?? 0 });
     this.buffer = device.createBuffer({
       label: `material ${this.name}`,
       size: MATERIAL_FLOATS * 4,
@@ -235,6 +313,19 @@ export class Mesh {
 
   get skinned(): boolean {
     return this.skinBuffer !== null;
+  }
+
+  /**
+   * 释放这个网格的显存。给运行时反复重建的网格用（捏脸：每改一次滑杆建一个新网格）。
+   * 调用前把用它的实例都 remove 掉；之后这个对象不能再用。贴图和材质不归网格管，不受影响
+   */
+  destroy(): void {
+    this.vertexBuffer.destroy();
+    this.skinBuffer?.destroy();
+    this.indexBuffer.destroy();
+    this.depth?.vertexBuffer.destroy();
+    this.depth?.skinBuffer?.destroy();
+    this.depth?.indexBuffer.destroy();
   }
 }
 

@@ -1,10 +1,11 @@
-// 点光：火盆、命中闪光、技能特效。不投影，只在卡通明暗里给朝着它的面加一层光。
-// 这里不碰 GPU：渲染器每帧调 pack 把生效的灯写进帧 uniform。时间走特效时钟。
+// 点光：火盆、灯笼、命中闪光、技能特效。不投影，只在卡通明暗 / PBR 里给朝着它的面加一层光。
+// 这里不碰 GPU：渲染器每帧调 pack 把生效的灯写进一块数组（传到存储缓冲），调 packLightGrid 把它们分格。时间走特效时钟。
 //
 // 衰减模型：窗函数 (1 − (d / 半径)²)²——到半径处正好为 0、中心不发散（没有平方反比那种"贴近就爆白"）。
-// 上限 MAX_POINT_LIGHTS 盏同时生效；常驻的和一次性的闪光共用这个上限，超了丢掉离注视点最远的。
+// 上限 MAX_POINT_LIGHTS 盏同时生效（一场灯会的量）；常驻的和一次性的闪光共用这个上限，超了丢掉离注视点最远的。
+// 每个像素花的工夫只跟照得到它那一格的灯数有关（分格），不跟场上的总数有关。
 import type { Vec3 } from '@dream/format';
-import { LIGHT_GRID, LIGHT_GRID_CELLS, MAX_POINT_LIGHTS, POINT_LIGHT_FLOATS } from './shaders';
+import { LIGHT_CELL_COUNT_BITS, LIGHT_GRID, LIGHT_GRID_U32, MAX_POINT_LIGHTS, POINT_LIGHT_FLOATS } from './shaders';
 
 export interface PointLightOptions {
   position: Vec3;
@@ -67,8 +68,9 @@ export class PointLightSystem {
   /** @internal */
   dirty = false;
   private readonly lights: PointLight[] = [];
-  private readonly picked: PointLight[] = [];
-  private readonly scores = new Float64Array(MAX_POINT_LIGHTS);
+  /** 超过上限时挑灯用：每盏的得分、找第 max 小的得分用的草稿 */
+  private scores = new Float64Array(64);
+  private scratch = new Float64Array(64);
 
   /** 加一盏常驻的灯（火盆）。闪烁由调用方每帧改 intensity */
   add(o: PointLightOptions): PointLight {
@@ -109,34 +111,57 @@ export class PointLightSystem {
   }
 
   /**
-   * 选出这一帧生效的灯，写进 out[offset…]（每盏 POINT_LIGHT_FLOATS 个数：位置 xyz、半径、颜色 × 亮度、未用）。
-   * 超过上限时按"到注视点的距离 − 半径"从小到大取。返回写了几盏。
+   * 选出这一帧生效的灯，写进 out[offset…]（每盏 POINT_LIGHT_FLOATS 个数：位置 xyz、半径、颜色 × 亮度、未用）。返回写了几盏。
+   * 没超过上限：全部写进去。超过上限：按"到注视点的距离 − 半径"留下最小的 max 盏（得分一样时先加的优先）。
+   * 写出来的次序总是加入的次序——镜头走动时只要选中的还是那些灯，写出来的数就一个不变，调用方据此省掉重传和重新分格。
    */
   pack(focus: ArrayLike<number>, out: Float32Array, offset: number): number {
     this.compact();
-    const picked = this.picked;
-    const scores = this.scores;
-    const fx = focus[0]!, fy = focus[1]!, fz = focus[2]!;
-    let n = 0;
-    for (const l of this.lights) {
-      if (this.level(l) <= 0 || l.radius <= 0) continue;
-      const score = Math.hypot(l.x - fx, l.y - fy, l.z - fz) - l.radius;
-      // 插入排序进前 max 名（场上的灯一般不到两位数）
-      let i = n < this.max ? n : this.max - 1;
-      if (n >= this.max && score >= scores[i]!) continue;
-      while (i > 0 && scores[i - 1]! > score) {
-        scores[i] = scores[i - 1]!;
-        picked[i] = picked[i - 1]!;
-        i--;
-      }
-      scores[i] = score;
-      picked[i] = l;
-      if (n < this.max) n++;
+    const lights = this.lights;
+    const total = lights.length;
+    const max = this.max;
+    // 先数亮着的；没超过上限（平常都是这样）就不用算得分
+    let live = 0;
+    for (let i = 0; i < total; i++) {
+      const l = lights[i]!;
+      if (this.level(l) > 0 && l.radius > 0) live++;
     }
-    for (let i = 0; i < n; i++) {
-      const l = picked[i]!;
-      const o = offset + i * POINT_LIGHT_FLOATS;
-      const k = this.level(l) * this.strength;
+    // limit：得分不超过它的才留；ties：得分正好等于它的还能留几盏
+    let limit = Infinity;
+    let ties = Infinity;
+    let scores = this.scores;
+    if (live > max) {
+      if (scores.length < total) {
+        scores = this.scores = new Float64Array(total * 2);
+        this.scratch = new Float64Array(total * 2);
+      }
+      const scratch = this.scratch;
+      const fx = focus[0]!, fy = focus[1]!, fz = focus[2]!;
+      let n = 0;
+      for (let i = 0; i < total; i++) {
+        const l = lights[i]!;
+        if (!(this.level(l) > 0 && l.radius > 0)) continue;
+        const score = Math.hypot(l.x - fx, l.y - fy, l.z - fz) - l.radius;
+        scores[i] = score;
+        scratch[n++] = score;
+      }
+      limit = nthSmallest(scratch, n, max - 1);
+      let below = 0;
+      for (let i = 0; i < n; i++) if (scratch[i]! < limit) below++;
+      ties = max - below;
+    }
+    let n = 0;
+    for (let i = 0; i < total && n < max; i++) {
+      const l = lights[i]!;
+      const level = this.level(l);
+      if (!(level > 0 && l.radius > 0)) continue;
+      if (live > max) {
+        const score = scores[i]!;
+        if (score > limit) continue;
+        if (score === limit && ties-- <= 0) continue;
+      }
+      const o = offset + n * POINT_LIGHT_FLOATS;
+      const k = level * this.strength;
       out[o] = l.x;
       out[o + 1] = l.y;
       out[o + 2] = l.z;
@@ -145,8 +170,8 @@ export class PointLightSystem {
       out[o + 5] = l.color[1] * k;
       out[o + 6] = l.color[2] * k;
       out[o + 7] = 0;
+      n++;
     }
-    picked.length = 0;
     return n;
   }
 
@@ -170,41 +195,69 @@ export class PointLightSystem {
   }
 }
 
+/** a[0…n) 里第 k 小的数（k 从 0 起）。原地挪动 a（快速选择，平均线性）。 */
+function nthSmallest(a: Float64Array, n: number, k: number): number {
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    // 三数取中当基准：已经排好的、全一样的输入都不退化
+    const mid = (lo + hi) >> 1;
+    const x = a[lo]!, y = a[mid]!, z = a[hi]!;
+    const pivot = x < y ? (y < z ? y : x < z ? z : x) : x < z ? x : y < z ? z : y;
+    let i = lo;
+    let j = hi;
+    while (i <= j) {
+      while (a[i]! < pivot) i++;
+      while (a[j]! > pivot) j--;
+      if (i <= j) {
+        const t = a[i]!;
+        a[i] = a[j]!;
+        a[j] = t;
+        i++;
+        j--;
+      }
+    }
+    if (k <= j) hi = j;
+    else if (k >= i) lo = i;
+    else return a[k]!;
+  }
+  return a[k]!;
+}
+
+/** 分格写进帧 uniform 的浮点数个数：原点 x、z，每米几格 x、z；x 方向几格，z 方向几格，两个未用 */
+export const LIGHT_GRID_FLOATS = 8;
+
 /**
- * 点光的分格：pack 写好的 count 盏灯（在 out[lights…]）照得到的那一块地面（世界 x、z 的包围盒）切成 LIGHT_GRID × LIGHT_GRID 格，
- * 每格记"哪几盏灯照得到"——写进 out[grid…]（原点 x、z，每米几格 x、z）和 cells（每格一个位掩码，按行：z 格 × LIGHT_GRID + x 格）。
- * 着色器按像素的世界 x、z 查自己那一格，只算那几盏。
+ * 点光的分格：lights 里前 count 盏灯（pack 写好的，每盏 POINT_LIGHT_FLOATS 个数）照得到的那一块地面（世界 x、z 的包围盒）
+ * 切成 nx × nz 格，每格记"哪几盏灯照得到"。着色器按像素的世界 x、z 查自己那一格，只算那几盏。
+ *
+ * 写出两样：
+ *  · out[grid…] 的 LIGHT_GRID_FLOATS 个数：原点 x、z，每米几格 x、z，nx，nz（进帧 uniform）；
+ *  · cells：前 nx × nz 个数是各格的条目（按行：z 格 × nx + x 格），条目 = 起点 << LIGHT_CELL_COUNT_BITS | 盏数，
+ *    起点是这一格的灯的下标在 cells 里从哪开始；条目后面紧跟着各格的下标表（每格里按灯的下标从小到大）。
+ * 返回 cells 用了多少个数（调用方只传这么多）。
+ *
+ * 格子多大：边长取灯的平均半径的一半左右，每边最多 LIGHT_GRID 格——格子比灯小，一格里就只有真照得到附近的那几盏；
+ * 下标表放不下时（很多大灯叠在一起）把格子放大到放得下为止，最粗是一格（每个像素算全部的灯）。
  *
  * 保守：一盏灯按它的包围方块（中心 ± 半径，不看高度）落格，四边各再放宽一点（格子边上的像素在显卡的单精度下可能被算进隔壁那一格）。
- * 所以多算不漏算——照不到的灯在着色器里本来就是加 0，分格前后的画面一样。没有灯时格子是空的（每米 0 格，所有像素都落在第 0 格、掩码 0）。
- * all = true：不分格，每个像素算全部的灯（PointLightSystem.grid = false；量"分格省了多少"、对照画面用）。
+ * 所以多算不漏算——照不到的灯在着色器里本来就是加 0，分格前后的画面一样。没有灯时 nx = nz = 0（所有像素都在格子外面）。
+ * all = true：不分格，一格、每米 0 格，每个像素算全部的灯（PointLightSystem.grid = false；量"分格省了多少"、对照画面用）。
  */
-export function packLightGrid(out: Float32Array, lights: number, count: number, grid: number, cells: Uint32Array, all = false): void {
-  cells.fill(0);
-  if (all && count > 0) {
-    // 不分格（对照用）：每米 0 格，所有像素都落在第 0 格，那一格记着全部的灯——就是分格之前"每个像素把所有的灯过一遍"
-    out[grid] = 0;
-    out[grid + 1] = 0;
-    out[grid + 2] = 0;
-    out[grid + 3] = 0;
-    cells[0] = count >= 32 ? 0xffffffff : ((1 << count) - 1) >>> 0;
-    return;
-  }
-  if (count <= 0) {
-    out[grid] = 0;
-    out[grid + 1] = 0;
-    out[grid + 2] = 0;
-    out[grid + 3] = 0;
-    return;
-  }
+export function packLightGrid(lights: Float32Array, count: number, out: Float32Array, grid: number, cells: Uint32Array, all = false): number {
+  for (let i = 0; i < LIGHT_GRID_FLOATS; i++) out[grid + i] = 0;
+  if (count <= 0) return 0;
+  if (count > MAX_POINT_LIGHTS) count = MAX_POINT_LIGHTS;
   let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+  let radiusSum = 0;
   for (let i = 0; i < count; i++) {
-    const o = lights + i * POINT_LIGHT_FLOATS;
-    const r = out[o + 3]!;
-    x0 = Math.min(x0, out[o]! - r);
-    x1 = Math.max(x1, out[o]! + r);
-    z0 = Math.min(z0, out[o + 2]! - r);
-    z1 = Math.max(z1, out[o + 2]! + r);
+    const o = i * POINT_LIGHT_FLOATS;
+    const r = lights[o + 3]!;
+    radiusSum += r;
+    x0 = Math.min(x0, lights[o]! - r);
+    x1 = Math.max(x1, lights[o]! + r);
+    z0 = Math.min(z0, lights[o + 2]! - r);
+    z1 = Math.max(z1, lights[o + 2]! + r);
   }
   // 包围盒自己也放宽一点：最外圈的像素不会因为舍入掉到格子外面
   const padX = (x1 - x0) * 1e-3 + 1e-3;
@@ -213,28 +266,93 @@ export function packLightGrid(out: Float32Array, lights: number, count: number, 
   x1 += padX;
   z0 -= padZ;
   z1 += padZ;
-  // 写进去的是单精度：格子的位置按写进去的那两个数算，和着色器里一致
-  out[grid] = x0;
-  out[grid + 1] = z0;
-  out[grid + 2] = LIGHT_GRID / (x1 - x0);
-  out[grid + 3] = LIGHT_GRID / (z1 - z0);
-  const ox = out[grid]!, oz = out[grid + 1]!, kx = out[grid + 2]!, kz = out[grid + 3]!;
-  const last = LIGHT_GRID - 1;
+  const capacity = cells.length;
+  let cell = Math.max((radiusSum / count) * 0.5, (x1 - x0) / LIGHT_GRID, (z1 - z0) / LIGHT_GRID);
+  let nx = 1;
+  let nz = 1;
+  let ox = 0, oz = 0, kx = 0, kz = 0;
+  for (;;) {
+    if (all) {
+      // 不分格（对照用）：每米 0 格，所有像素都落在第 0 格，那一格记着全部的灯
+      nx = 1;
+      nz = 1;
+      out[grid] = 0;
+      out[grid + 1] = 0;
+      out[grid + 2] = 0;
+      out[grid + 3] = 0;
+    } else {
+      nx = Math.max(1, Math.min(LIGHT_GRID, Math.ceil((x1 - x0) / cell)));
+      nz = Math.max(1, Math.min(LIGHT_GRID, Math.ceil((z1 - z0) / cell)));
+      // 写进去的是单精度：格子的位置按写进去的那几个数算，和着色器里一致
+      out[grid] = x0;
+      out[grid + 1] = z0;
+      out[grid + 2] = nx / (x1 - x0);
+      out[grid + 3] = nz / (z1 - z0);
+    }
+    ox = out[grid]!;
+    oz = out[grid + 1]!;
+    kx = out[grid + 2]!;
+    kz = out[grid + 3]!;
+    if (all || (nx === 1 && nz === 1)) break;
+    // 下标表要多长：每盏灯盖几格，加起来（不用真去填）
+    let need = nx * nz;
+    for (let i = 0; i < count && need <= capacity; i++) {
+      const o = i * POINT_LIGHT_FLOATS;
+      const r = lights[o + 3]!;
+      need += (cellAt(lights[o]! + r, ox, kx, 0.02, nx) - cellAt(lights[o]! - r, ox, kx, -0.02, nx) + 1) * (cellAt(lights[o + 2]! + r, oz, kz, 0.02, nz) - cellAt(lights[o + 2]! - r, oz, kz, -0.02, nz) + 1);
+    }
+    if (need <= capacity) break;
+    cell *= 1.5;
+  }
+  out[grid + 4] = nx;
+  out[grid + 5] = nz;
+  const n = nx * nz;
+  // 第一遍：数每格几盏
+  cells.fill(0, 0, n);
   for (let i = 0; i < count; i++) {
-    const o = lights + i * POINT_LIGHT_FLOATS;
-    const r = out[o + 3]!;
+    const o = i * POINT_LIGHT_FLOATS;
+    const r = lights[o + 3]!;
     // 格子坐标上四边各放宽 0.02 格
-    const cx0 = Math.max(0, Math.min(last, Math.floor((out[o]! - r - ox) * kx - 0.02)));
-    const cx1 = Math.max(0, Math.min(last, Math.floor((out[o]! + r - ox) * kx + 0.02)));
-    const cz0 = Math.max(0, Math.min(last, Math.floor((out[o + 2]! - r - oz) * kz - 0.02)));
-    const cz1 = Math.max(0, Math.min(last, Math.floor((out[o + 2]! + r - oz) * kz + 0.02)));
-    const bit = 1 << i;
+    const cx0 = cellAt(lights[o]! - r, ox, kx, -0.02, nx);
+    const cx1 = cellAt(lights[o]! + r, ox, kx, 0.02, nx);
+    const cz0 = cellAt(lights[o + 2]! - r, oz, kz, -0.02, nz);
+    const cz1 = cellAt(lights[o + 2]! + r, oz, kz, 0.02, nz);
     for (let z = cz0; z <= cz1; z++) {
-      const row = z * LIGHT_GRID;
-      for (let x = cx0; x <= cx1; x++) cells[row + x] = (cells[row + x]! | bit) >>> 0;
+      const row = z * nx;
+      for (let x = cx0; x <= cx1; x++) cells[row + x] = cells[row + x]! + 1;
     }
   }
+  // 各格的起点：条目里先放"起点 << 位数"，盏数填下标的时候一盏一盏加回去
+  let at = n;
+  for (let i = 0; i < n; i++) {
+    const c = cells[i]!;
+    cells[i] = (at << LIGHT_CELL_COUNT_BITS) >>> 0;
+    at += c;
+  }
+  const mask = (1 << LIGHT_CELL_COUNT_BITS) - 1;
+  for (let i = 0; i < count; i++) {
+    const o = i * POINT_LIGHT_FLOATS;
+    const r = lights[o + 3]!;
+    const cx0 = cellAt(lights[o]! - r, ox, kx, -0.02, nx);
+    const cx1 = cellAt(lights[o]! + r, ox, kx, 0.02, nx);
+    const cz0 = cellAt(lights[o + 2]! - r, oz, kz, -0.02, nz);
+    const cz1 = cellAt(lights[o + 2]! + r, oz, kz, 0.02, nz);
+    for (let z = cz0; z <= cz1; z++) {
+      const row = z * nx;
+      for (let x = cx0; x <= cx1; x++) {
+        const c = cells[row + x]!;
+        cells[(c >>> LIGHT_CELL_COUNT_BITS) + (c & mask)] = i;
+        cells[row + x] = c + 1;
+      }
+    }
+  }
+  return at;
 }
 
-/** 分格的掩码数组长度（给调用方开缓冲用） */
-export const LIGHT_GRID_LENGTH = LIGHT_GRID_CELLS;
+/** 世界坐标 v 落在第几格（原点 o、每米 k 格、放宽 pad 格），夹在 0…n − 1 */
+function cellAt(v: number, o: number, k: number, pad: number, n: number): number {
+  return Math.max(0, Math.min(n - 1, Math.floor((v - o) * k + pad)));
+}
+
+/** 分格那块缓冲的长度（u32 的个数；给调用方开缓冲用） */
+export const LIGHT_GRID_LENGTH = LIGHT_GRID_U32;

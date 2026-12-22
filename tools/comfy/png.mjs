@@ -20,6 +20,28 @@ function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+/** PNG 里的文字（tEXt 和没压缩的 iTXt）：关键字 → 内容。ComfyUI 把工作流存在 prompt 里 */
+export function readPngText(bytes) {
+  const buf = Buffer.from(bytes.buffer ?? bytes, bytes.byteOffset, bytes.byteLength);
+  if (buf.length < 8 || !buf.subarray(0, 8).equals(SIGNATURE)) throw new Error('not a PNG file');
+  const texts = {};
+  for (let at = 8; at + 8 <= buf.length; ) {
+    const length = buf.readUInt32BE(at);
+    const type = buf.toString('latin1', at + 4, at + 8);
+    const body = buf.subarray(at + 8, at + 8 + length);
+    const end = body.indexOf(0);
+    if (type === 'tEXt' && end > 0) texts[body.toString('latin1', 0, end)] = body.toString('latin1', end + 1);
+    else if (type === 'iTXt' && end > 0 && body[end + 1] === 0) {
+      // 关键字 0 压缩标志 压缩方法 语言 0 译名 0 正文（UTF-8）
+      const lang = body.indexOf(0, end + 3);
+      const translated = lang < 0 ? -1 : body.indexOf(0, lang + 1);
+      if (translated >= 0) texts[body.toString('latin1', 0, end)] = body.toString('utf8', translated + 1);
+    } else if (type === 'IEND') break;
+    at += 12 + length;
+  }
+  return texts;
+}
+
 /** @returns {{ width: number, height: number, data: Uint8Array }} data 是 RGBA，行优先 */
 export function decodePng(bytes) {
   const buf = Buffer.from(bytes);

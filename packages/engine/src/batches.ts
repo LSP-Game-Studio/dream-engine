@@ -21,9 +21,14 @@ export interface Batch {
   main: Uint32Array;
   mainCount: number;
   mainStart: number;
+  /** 阴影遍：第 0 张级联（只有一张时就是全部）的那一列 */
   shadow: Uint32Array;
   shadowCount: number;
   shadowStart: number;
+  /** 第 1 张起的级联各一列（没开级联时是空的，不占内存）：下标 = 第几张 − 1 */
+  shadowFar: Uint32Array[];
+  shadowFarCount: number[];
+  shadowFarStart: number[];
   /** 淡出中的实例单独一列：不写 G 缓冲，免得半透明的东西被边缘检测描成一团黑 */
   fadePipe: PipelineEntry;
   fade: Uint32Array;
@@ -85,7 +90,10 @@ export class BatchSet {
       shadow: new Uint32Array(4),
       shadowCount: 0,
       shadowStart: 0,
-      fadePipe: this.pipes.meshPipeline('main', material.kind, skinned, material.mask, material.doubleSided, false),
+      shadowFar: [],
+      shadowFarCount: [],
+      shadowFarStart: [],
+      fadePipe: this.pipes.meshPipeline('main', material.kind, skinned, material.mask, material.doubleSided, false, material.decal),
       fade: new Uint32Array(4),
       fadeCount: 0,
       fadeStart: 0,
@@ -133,7 +141,8 @@ export class BatchSet {
   }
 
   /**
-   * 逐实例视锥剔除，把可见槽位分发到各批次。s / d 是渲染器的包围球和实例数据，cam / light 是相机和光源的视锥平面。
+   * 逐实例视锥剔除，把可见槽位分发到各批次。s / d 是渲染器的包围球和实例数据，cam 是相机的视锥平面，
+   * light 是各张阴影级联的光源视锥平面（每张 24 个数，一共 cascades 张；0 张 = 不投影）：投影体对每一张各判一次，进各自的那一列。
    * 可见表由调用方给：reserve(格数) 返回至少那么长的表（不够长时调用方加大）。返回表里用了多少格，调用方据此上传
    */
   cull(
@@ -142,8 +151,10 @@ export class BatchSet {
     d: Float32Array,
     cam: Float32Array,
     light: Float32Array,
-    shadowOn: boolean,
+    cascades: number,
     reserve: (total: number) => Uint32Array,
+    /** 第几张是天空遮挡图（−1 = 没有）：会动的不进 */
+    skyAt = -1,
   ): number {
     if (this.batchesDirty) {
       this.sortedBatches = [...this.batches.values()].sort(
@@ -154,6 +165,7 @@ export class BatchSet {
     for (const b of this.sortedBatches) {
       b.mainCount = 0;
       b.shadowCount = 0;
+      for (let c = 0; c < b.shadowFarCount.length; c++) b.shadowFarCount[c] = 0;
       b.fadeCount = 0;
       b.lateCount = 0;
       b.silCount = 0;
@@ -189,7 +201,13 @@ export class BatchSet {
       if (d[base + 25]! >= 1) continue;
       const fade = d[base + 26]!;
       const inMain = fade > 0 && sphereInFrustum(cam, x, y, z, r);
-      const inShadow = shadowOn && inst.castShadow && sphereInFrustum(light, x, y, z, r);
+      // 第几张级联里有它：按位记（第 c 位 = 第 c 张）
+      let shadowBits = 0;
+      if (cascades > 0 && inst.castShadow) {
+        if (sphereInFrustum(light, x, y, z, r)) shadowBits = 1;
+        for (let c = 1; c < cascades; c++) if ((c !== skyAt || !inst.mover) && sphereInPlanes(light, c * 24, x, y, z, r)) shadowBits |= 1 << c;
+      }
+      const inShadow = shadowBits !== 0;
       if (!inMain && !inShadow) continue;
       if (inMain) mainInstances++;
       if (inShadow) shadowInstances++;
@@ -203,7 +221,7 @@ export class BatchSet {
         const b = batches[i]!;
         if (inMain) {
           if (top) b.top[b.topCount++] = slot;
-          else if (fade < 1) b.fade[b.fadeCount++] = slot;
+          else if (fade < 1 || b.material.decal) b.fade[b.fadeCount++] = slot;
           else if (late) b.late[b.lateCount++] = slot;
           else b.main[b.mainCount++] = slot;
           mainTotal++;
@@ -213,8 +231,25 @@ export class BatchSet {
           }
         }
         if (inShadow && b.material.castShadow) {
-          b.shadow[b.shadowCount++] = slot;
-          shadowTotal++;
+          if (shadowBits & 1) {
+            b.shadow[b.shadowCount++] = slot;
+            shadowTotal++;
+          }
+          for (let c = 1; c < cascades; c++) {
+            if (!(shadowBits & (1 << c))) continue;
+            if (c === skyAt && b.material.mask) continue; // 树叶、草、帘子这些镂空的挡不住雪和雨
+            // 这一列第一次用到、或者批次的实例变多了：容量跟上
+            let list = b.shadowFar[c - 1];
+            if (list === undefined || list.length < b.shadow.length) {
+              const grown = new Uint32Array(b.shadow.length);
+              if (list !== undefined) grown.set(list.subarray(0, b.shadowFarCount[c - 1] ?? 0));
+              list = b.shadowFar[c - 1] = grown;
+              b.shadowFarCount[c - 1] ??= 0;
+              b.shadowFarStart[c - 1] ??= 0;
+            }
+            list[b.shadowFarCount[c - 1]!++] = slot;
+            shadowTotal++;
+          }
         }
       }
     }
@@ -264,12 +299,21 @@ export class BatchSet {
       copySlots(v, offset, b.shadow, b.shadowCount);
       offset += b.shadowCount;
     }
+    for (let c = 1; c < cascades; c++) {
+      for (const b of this.sortedBatches) {
+        const count = b.shadowFarCount[c - 1] ?? 0;
+        if (count === 0) continue;
+        b.shadowFarStart[c - 1] = offset;
+        copySlots(v, offset, b.shadowFar[c - 1]!, count);
+        offset += count;
+      }
+    }
     return total;
   }
 
   /**
    * 按批次画一列实例。which：
-   *  main 遮挡物（场景）· late 不算遮挡物的（角色）· fade 淡出中的 · outline 外壳描边 · shadow 阴影遍 ·
+   *  main 遮挡物（场景）· late 不算遮挡物的（角色）· fade 淡出中的 · outline 外壳描边 · shadow 阴影遍（cascade = 第几张级联）·
    *  silhouette 剪影 · ghost 残影。
    *
    * top / silhouetteTop：登记时 over = true 的实例（主角）。别的角色（late、fade）画完之后，先用剪影管线画一遍
@@ -282,7 +326,7 @@ export class BatchSet {
    * 代价：每个有登记实例在画面里的批次多一次实例化绘制（顶点多蒙一次皮），片元只在被挡住的地方跑；
    * 没有额外的遍和渲染目标。没人登记时一次绘制都不多。
    */
-  drawBatches(pass: GPURenderPassEncoder, which: 'main' | 'late' | 'fade' | 'top' | 'outline' | 'shadow' | 'silhouette' | 'silhouetteTop' | 'ghost'): void {
+  drawBatches(pass: GPURenderPassEncoder, which: 'main' | 'late' | 'fade' | 'top' | 'outline' | 'shadow' | 'silhouette' | 'silhouetteTop' | 'ghost', cascade = 0): void {
     const mode = this.outline.mode;
     const list = this.sortedBatches;
     // 这一列的绘制状态从头记（每帧调九次：状态放在字段里，不为每次调用建一个闭包）
@@ -295,7 +339,11 @@ export class BatchSet {
     switch (which) {
       case 'shadow':
         // 精简顶点（Mesh.depth）：镂空材质的阴影要采贴图的 alpha、得用完整顶点的 uv，别的都用精简的
-        for (let i = 0; i < list.length; i++) this.drawBatch(list[i]!, list[i]!.shadowPipe.pipeline, list[i]!.shadowCount, list[i]!.shadowStart, !list[i]!.material.mask);
+        for (let i = 0; i < list.length; i++) {
+          const b = list[i]!;
+          if (cascade === 0) this.drawBatch(b, b.shadowPipe.pipeline, b.shadowCount, b.shadowStart, !b.material.mask);
+          else this.drawBatch(b, b.shadowPipe.pipeline, b.shadowFarCount[cascade - 1] ?? 0, b.shadowFarStart[cascade - 1] ?? 0, !b.material.mask);
+        }
         break;
       case 'outline':
         for (let i = 0; i < list.length; i++) {
@@ -347,6 +395,24 @@ export class BatchSet {
   private drawDepth = false;
 
   /** 画一个批次的一列实例（count 个，可见表里从 start 起） */
+  /** 运动矢量遍（motion.ts）：这一帧画出来的不透明实例各画一次，管线只分蒙皮和不蒙皮 */
+  drawMotion(pass: GPURenderPassEncoder, staticPipe: GPURenderPipeline, skinnedPipe: GPURenderPipeline): void {
+    const list = this.sortedBatches;
+    this.drawPass = pass;
+    this.drawTriangles = false;
+    this.drawPipeline = null;
+    this.drawMaterial = null;
+    this.drawMesh = null;
+    this.drawDepth = false;
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i]!;
+      const pipe = b.mesh.skinned ? skinnedPipe : staticPipe;
+      this.drawBatch(b, pipe, b.mainCount, b.mainStart);
+      this.drawBatch(b, pipe, b.lateCount, b.lateStart);
+      this.drawBatch(b, pipe, b.topCount, b.topStart);
+    }
+  }
+
   private drawBatch(b: Batch, pipeline: GPURenderPipeline | null, count: number, start: number, slim = false): void {
     if (count === 0 || !pipeline) return;
     const pass = this.drawPass!;
@@ -377,6 +443,14 @@ export class BatchSet {
     this.stats.drawCalls++;
     if (this.drawTriangles) this.stats.triangles += (b.part.count / 3) * count;
   }
+}
+
+/** 包围球是否和 planes[at…at + 24) 这六个平面围成的视锥相交（cull.ts 的 sphereInFrustum 带起点的写法） */
+function sphereInPlanes(planes: Float32Array, at: number, x: number, y: number, z: number, r: number): boolean {
+  for (let i = at; i < at + 24; i += 4) {
+    if (planes[i]! * x + planes[i + 1]! * y + planes[i + 2]! * z + planes[i + 3]! < -r) return false;
+  }
+  return true;
 }
 
 /** 把 src 的前 count 个槽位号抄到 dst 的 at 处（每帧每个批次七列：不用 subarray，免得每次建一个视图对象） */

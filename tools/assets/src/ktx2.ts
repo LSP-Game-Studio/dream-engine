@@ -39,6 +39,8 @@ export interface Ktx2Options {
   effort?: number;
   /** 最长边不超过它的贴图不压，缺省 256 */
   minSize?: number;
+  /** 按用处限制最长边：超过的先缩小再压（比如法线 1024、底色照旧）。不写 = 不缩 */
+  maxSize?: Partial<Record<TextureRole, number>>;
   /** 编好的文件记在这个目录里（不给就不记） */
   cacheDir?: string;
 }
@@ -253,7 +255,8 @@ export async function ktx2Texture(texture: TextureData, role: TextureRole, o: Kt
   const sw = meta.width ?? 0, sh = meta.height ?? 0;
   if (!sw || !sh) throw new Error(`贴图 ${texture.name} 解码失败`);
   if (Math.max(sw, sh) <= (o.minSize ?? 256)) return skip(sw, sh, `不大于 ${o.minSize ?? 256}，留着无损的`);
-  const w = ktx2Size(sw, block), h = ktx2Size(sh, block);
+  const fit = Math.min(1, (o.maxSize?.[role] ?? Infinity) / Math.max(sw, sh));
+  const w = ktx2Size(Math.round(sw * fit), block), h = ktx2Size(Math.round(sh * fit), block);
   const from = { width: sw, height: sh, bytes: texture.bytes.byteLength, mimeType: texture.mimeType };
   const done = (bytes: Uint8Array, cached: boolean): { texture: TextureData; report: Ktx2Report } => ({
     texture: { ...texture, mimeType: KTX2_MIME, bytes },

@@ -7,11 +7,11 @@ import { linearToSrgb } from './color';
 import { FLOAT_TEXT_DRAG } from './floattext';
 import type { FloatTextSystem } from './floattext';
 import type { GpuContext } from './gpu';
-import { packLightGrid } from './lights';
+import { LIGHT_GRID_FLOATS, packLightGrid } from './lights';
 import type { PointLightSystem } from './lights';
 import { edgeContourUniform, edgeInnerUniform, outlineFarUniform } from './outline';
 import type { BloomSettings, EnvSettings, FogSettings, LightSettings, OutlineMode, OutlineSettings, PostSettings, ShadowSettings, TargetFormats, ToonSettings } from './settings';
-import { FRAME, OVERLAY, POST } from './shaders';
+import { FRAME, OVERLAY, POINT_LIGHT_FLOATS, POST, SHADOW_CASCADES, TRAMPLE_MAX } from './shaders';
 import type { ShadowFit } from './shadow';
 import type { RenderStats } from './stats';
 import type { Targets } from './targets';
@@ -21,10 +21,18 @@ const OUTLINE_MODE_INDEX: Readonly<Record<OutlineMode, number>> = { none: 0, hul
 /** 各个 uniform 的 CPU 副本和缓冲（渲染器建好交过来） */
 export interface FrameUniforms {
   readonly frameData: Float32Array<ArrayBuffer>;
-  /** frameData 里点光分格的那一段（每格一个位掩码），按 u32 看的同一块内存 */
-  readonly lightCells: Uint32Array<ArrayBuffer>;
   readonly frameBuffer: GPUBuffer;
-  readonly shadowFrameBuffer: GPUBuffer;
+  /** 点光：这一帧生效的灯（MAX_POINT_LIGHTS × POINT_LIGHT_FLOATS）、上一次传上去的那一份、存储缓冲 */
+  readonly lightData: Float32Array<ArrayBuffer>;
+  readonly lightSent: Float32Array<ArrayBuffer>;
+  readonly lightBuffer: GPUBuffer;
+  /** 点光的分格：每格的条目 + 下标表（LIGHT_GRID_U32 个 u32）、存储缓冲 */
+  readonly lightGridData: Uint32Array<ArrayBuffer>;
+  readonly lightGridBuffer: GPUBuffer;
+  /** 上一次分格时的盏数（−1 = 还没分过）、是不是不分格、分格写进帧 uniform 的那几个数 */
+  readonly lightState: { count: number; all: boolean; grid: Float32Array };
+  /** 阴影遍的帧 uniform：每张级联一份（viewProj 是那一张的） */
+  readonly shadowFrameBuffers: readonly GPUBuffer[];
   readonly postData: Float32Array<ArrayBuffer>;
   readonly postBuffer: GPUBuffer;
   readonly bloomData: Float32Array<ArrayBuffer>;
@@ -47,6 +55,10 @@ export interface FrameSource {
   readonly fog: FogSettings;
   readonly post: PostSettings;
   readonly bloom: BloomSettings;
+  readonly wind: { direction: [number, number]; strength: number };
+  readonly weather: { snow: number; wet: number };
+  readonly pusher: { position: Vec3; radius: number };
+  readonly trample: Float32Array;
   /** 调色脉冲这一帧的量（gradepulse.ts）：乘在曝光、饱和度上的倍数，加在暗角强度上的量 */
   readonly grade: { readonly exposure: number; readonly saturation: number; readonly vignette: number };
   readonly edgeTint: { color: Vec3; strength: number };
@@ -59,7 +71,7 @@ export interface FrameSource {
 }
 
 /**
- * 写这一帧的 uniform。L 是归一化的光源方向，fit / shadowResolution 是这一帧阴影图的取景和边长，
+ * 写这一帧的 uniform。L 是归一化的光源方向，fits 的前 cascades 个 / shadowResolution 是这一帧各张阴影图的取景和边长，
  * clientH 是画布的 CSS 高度，bloomActive 是这一帧泛光跑不跑。顺手把生效的点光盏数记进 stats.pointLights
  */
 export function writeFrameUniforms(
@@ -70,11 +82,14 @@ export function writeFrameUniforms(
   time: number,
   shadowOn: boolean,
   targets: Targets,
-  fit: ShadowFit,
+  fits: readonly ShadowFit[],
+  cascades: number,
   shadowResolution: number,
   clientH: number,
   bloomActive: boolean,
   distortScale: number,
+  /** 天空遮挡图的取景和它在阴影图数组里的第几层；没有是 null */
+  sky: { fit: ShadowFit; layer: number } | null = null,
 ): void {
   const f = u.frameData;
   const cam = s.camera;
@@ -84,7 +99,19 @@ export function writeFrameUniforms(
   f.set(cam.view, FRAME.view);
   f.set(cam.proj, FRAME.proj);
   f.set(cam.invView, FRAME.invView);
+  const fit = fits[0]!;
   f.set(fit.shadowMat, FRAME.shadowMat);
+  // 级联：各张的矩阵、法线偏移、软边半径的倍数（纹素比第一张大几倍就缩几倍，最少留一个纹素）。只有一张时第 0 项就是原来的那些数
+  const softRadius = Math.max(s.shadow.softRadius, 1e-3);
+  for (let i = 0; i < SHADOW_CASCADES; i++) {
+    const c = fits[Math.min(i, cascades - 1)]!;
+    f.set(c.shadowMat, FRAME.cascadeMats + i * 16);
+    f[FRAME.cascadeBias + i] = c.texel * s.shadow.normalBias;
+    f[FRAME.cascadeSoft + i] = i === 0 ? 1 : Math.min(1, Math.max(fit.texel / c.texel, 1 / softRadius));
+  }
+  if (sky) f.set(sky.fit.shadowMat, FRAME.skyMat);
+  put4(f, FRAME.weather, Math.min(1, Math.max(0, s.weather.snow)), Math.min(1, Math.max(0, s.weather.wet)), sky ? sky.layer : -1, sky ? 0.3 / (sky.fit.radius * 2) : 0);
+  put4(f, FRAME.cascadeInfo, cascades, cascades > 1 ? Math.min(0.45, Math.max(0, s.shadow.cascadeBlend)) : 0, s.fog.heightAmount, Math.min(1, Math.max(0, s.shadow.dapple)));
   put4(f, FRAME.cameraPos, cam.position[0]!, cam.position[1]!, cam.position[2]!, time);
   put4(f, FRAME.viewport, targets.width, targets.height, 1 / targets.width, 1 / targets.height);
   put4(f, FRAME.lightDir, L[0], L[1], L[2], 2 / (cam.proj[5]! * targets.height));
@@ -94,6 +121,12 @@ export function writeFrameUniforms(
   put4(f, FRAME.ambientGround, light.ambientGround[0], light.ambientGround[1], light.ambientGround[2], shadowOn ? 1 : 0);
   put4(f, FRAME.ramp, toon.shadowThreshold, three ? Math.max(toon.midThreshold, toon.shadowThreshold) : toon.shadowThreshold, Math.max(toon.softness, 1e-4), Math.min(Math.max(s.shadow.softness, 0.02), 0.5));
   put4(f, FRAME.rim, toon.rimColor[0] * toon.rimStrength, toon.rimColor[1] * toon.rimStrength, toon.rimColor[2] * toon.rimStrength, toon.rimStart);
+  {
+    const wl = Math.hypot(s.wind.direction[0], s.wind.direction[1]) || 1;
+    put4(f, FRAME.wind, s.wind.direction[0] / wl, s.wind.direction[1] / wl, Math.max(0, s.wind.strength), Math.max(0, s.fog.heightFar));
+    put4(f, FRAME.pusher, s.pusher.position[0], s.pusher.position[1], s.pusher.position[2], Math.max(0, s.pusher.radius));
+    f.set(s.trample.subarray(0, TRAMPLE_MAX * 4), FRAME.trample);
+  }
   put4(f, FRAME.fogColor, fog.color[0], fog.color[1], fog.color[2], fog.opacity);
   put4(f, FRAME.fogParams, fog.start, Math.max(fog.end, fog.start + 1e-3), fog.heightBottom, Math.max(fog.heightTop, fog.heightBottom + 1e-3));
   put4(f, FRAME.flashColor, toon.flashColor[0], toon.flashColor[1], toon.flashColor[2], Math.max(toon.rimSoftness, 1e-3));
@@ -107,19 +140,44 @@ export function writeFrameUniforms(
   const far = outlineFarUniform(outline, targets.height, clientH, globalThis.devicePixelRatio || 1);
   put4(f, FRAME.outlineFar, far[0], far[1], far[2], far[3]);
   put4(f, FRAME.env, s.env.intensity, s.env.lamp, Math.cos((Math.min(89, Math.max(1, s.env.lampSize)) * Math.PI) / 180), s.shadow.softRadius);
-  // 点光：超过上限时留下离注视点近的
-  const lightCount = s.lights.pack(cam.target, f, FRAME.lights);
-  // 分格：每个像素只算照得到它那一格的灯（掩码是 u32，和浮点数共用这块缓冲）
-  packLightGrid(f, FRAME.lights, lightCount, FRAME.lightGrid, u.lightCells, !s.lights.grid);
+  // 点光：超过上限时留下离注视点近的。和上一次传上去的比：一个数都没变就不传；位置、半径、盏数没变就不重新分格
+  // （灯笼只是忽明忽暗时只传颜色；镜头走动而选中的灯没变时什么都不用做）
+  const lightCount = s.lights.pack(cam.target, u.lightData, 0);
+  const ls = u.lightState;
+  const lightAll = !s.lights.grid;
+  let lightsChanged = false;
+  let regrid = lightCount !== ls.count || lightAll !== ls.all;
+  {
+    const now = u.lightData;
+    const sent = u.lightSent;
+    const n = lightCount * POINT_LIGHT_FLOATS;
+    for (let i = 0; i < n; i++) {
+      if (now[i] === sent[i]) continue;
+      lightsChanged = true;
+      if ((i & 7) < 4) regrid = true;
+      sent[i] = now[i]!;
+    }
+    if (lightsChanged) queue.writeBuffer(u.lightBuffer, 0, now, 0, n);
+  }
+  if (regrid) {
+    // 分格：每个像素只算照得到它那一格的灯
+    const used = packLightGrid(u.lightData, lightCount, ls.grid, 0, u.lightGridData, lightAll);
+    if (used > 0) queue.writeBuffer(u.lightGridBuffer, 0, u.lightGridData, 0, used);
+    ls.count = lightCount;
+    ls.all = lightAll;
+  }
+  for (let i = 0; i < LIGHT_GRID_FLOATS; i++) f[FRAME.lightGrid + i] = ls.grid[i]!;
   f[FRAME.lightInfo] = lightCount;
   f[FRAME.lightInfo + 1] = s.envMips;
   f[FRAME.lightInfo + 2] = Math.min(1, Math.max(0, s.env.diffuse));
   s.stats.pointLights = lightCount;
   queue.writeBuffer(u.frameBuffer, 0, f);
   if (shadowOn) {
-    // 阴影遍用同一份数据，只把 viewProj 换成光源的
-    f.set(fit.viewProj, FRAME.viewProj);
-    queue.writeBuffer(u.shadowFrameBuffer, 0, f);
+    // 阴影遍用同一份数据，只把 viewProj 换成光源的（每张级联一份）
+    for (let i = 0; i < cascades; i++) {
+      f.set(fits[i]!.viewProj, FRAME.viewProj);
+      queue.writeBuffer(u.shadowFrameBuffers[i]!, 0, f);
+    }
   }
 
   const p = u.postData;
@@ -139,8 +197,8 @@ export function writeFrameUniforms(
   const keepOn = Number.isFinite(post.keepWidth) && post.keepWidth > 0;
   put4(p, POST.misc, post.paper, bloomOn ? s.bloom.strength / targets.bloom.length : 0, keepOn ? post.keepSaturation : 0, post.tonemap === 'filmic' ? 1 : 0);
   // 留色：半宽的余弦（夹到 0.17 以上 ≈ 80 度以内：0 留给"关"）
-  put4(p, POST.ao, post.ao, post.aoRadius, post.aoDistance, 0);
-  put4(p, POST.sky, post.sky, Number.isFinite(distortScale) ? Math.max(0, distortScale) : 0, 0, 0);
+  put4(p, POST.ao, post.ao, post.aoRadius, post.aoDistance, Math.min(1, Math.max(0, post.contact)));
+  put4(p, POST.sky, post.sky, Number.isFinite(distortScale) ? Math.max(0, distortScale) : 0, Math.max(0, post.stars), Math.max(1, post.aoStep));
   put4(p, POST.volume, post.volumetric, post.volumetricDistance, Math.min(0.95, Math.max(0, post.volumetricForward)), post.volumetricTop);
   put4(p, POST.ssr, post.ssr, Math.max(0.1, post.ssrDistance), Math.max(0.01, post.ssrThickness), 0);
   put4(p, POST.keep, post.keepColor[0], post.keepColor[1], post.keepColor[2], keepOn ? Math.max(0.17, Math.cos((Math.min(80, post.keepWidth) * Math.PI) / 180)) : 0);

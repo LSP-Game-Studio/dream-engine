@@ -8,6 +8,7 @@
 //   node cli.mjs t2i   --preset <名字> --prompt "…" --out a.png [--width 1024 --height 1024 --seed 1]
 //   node cli.mjs edit  --preset <名字> --prompt "…" --ref a.png [--ref b.png …] --out c.png [--width --height --seed]
 //   node cli.mjs rgba  --preset <名字> --in a.png --out b.png [--alpha-floor 16 --seed 1]
+//   （edit 和 rgba：--seed 和参考图的来历撞上会自动换一个，输出里的 seed 是真正用的，requestedSeed 是原来要的）
 //   node cli.mjs sfx   --preset <名字> --prompt "…" --seconds 2 --out a.flac [--seed 1]      （.mp3 结尾就存 MP3）
 //   node cli.mjs music --preset <名字> --tags "…" --seconds 60 --bpm 90 --key "D minor" --out a.flac [--seed 1]
 // 共用：--url <ComfyUI 的地址>（缺省 COMFYUI_URL，再缺省 http://127.0.0.1:8188）、--tier（不写按显存定）。
@@ -64,7 +65,7 @@ async function main() {
   else if (command === 'sfx') result = await comfy.textToAudio({ ...common, prompt: flags.prompt, seconds: num(flags.seconds, 'seconds'), format: audioFormat });
   else if (command === 'music') result = await comfy.textToMusic({ ...common, tags: flags.tags, seconds: num(flags.seconds, 'seconds'), bpm: num(flags.bpm, 'bpm'), keyscale: typeof flags.key === 'string' ? flags.key : undefined, format: audioFormat });
   else throw new Error(`unknown command "${command}"`);
-  console.log(JSON.stringify({ file: result.file, bytes: result.bytes.length, preset: result.record.preset, variant: result.record.variant, seed: result.record.inputs.seed }));
+  console.log(JSON.stringify({ file: result.file, bytes: result.bytes.length, preset: result.record.preset, variant: result.record.variant, seed: result.record.inputs.seed, requestedSeed: result.record.inputs.requestedSeed }));
   return 0;
 }
 
