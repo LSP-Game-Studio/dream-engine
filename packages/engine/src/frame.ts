@@ -136,7 +136,7 @@ export function writeFrameUniforms(
   const three = toon.bands === 3;
   put4(f, FRAME.lightColor, light.color[0], light.color[1], light.color[2], three ? toon.midLevel : 1);
   put4(f, FRAME.ambientSky, light.ambientSky[0], light.ambientSky[1], light.ambientSky[2], toon.aoStrength);
-  put4(f, FRAME.ambientGround, light.ambientGround[0], light.ambientGround[1], light.ambientGround[2], shadowOn ? 1 : 0);
+  put4(f, FRAME.ambientGround, light.ambientGround[0], light.ambientGround[1], light.ambientGround[2], shadowOn ? (s.shadow.softTaps === 4 ? 2 : 1) : 0);
   put4(f, FRAME.ramp, toon.shadowThreshold, three ? Math.max(toon.midThreshold, toon.shadowThreshold) : toon.shadowThreshold, Math.max(toon.softness, 1e-4), Math.min(Math.max(s.shadow.softness, 0.02), 0.5));
   put4(f, FRAME.rim, toon.rimColor[0] * toon.rimStrength, toon.rimColor[1] * toon.rimStrength, toon.rimColor[2] * toon.rimStrength, toon.rimStart);
   {

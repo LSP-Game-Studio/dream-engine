@@ -130,7 +130,7 @@ struct Frame {
   lightDir: vec4f,         // xyz 指向光源, w 每像素在单位距离处的世界尺寸
   lightColor: vec4f,       // rgb, w 中间档亮度
   ambientSky: vec4f,       // rgb, w 顶点 AO 强度
-  ambientGround: vec4f,    // rgb, w 阴影开关
+  ambientGround: vec4f,    // rgb, w 阴影开关（0 关，1 开，2 = 开着、PBR 的软影只取 4 次）
   ramp: vec4f,             // 暗/中分界, 中/亮分界, 软边宽度, 阴影边缘软度
   rim: vec4f,              // rgb 边缘光（已乘强度）, w 起点
   fogColor: vec4f,         // rgb, w 最大浓度
@@ -699,7 +699,7 @@ fn dapple(pos: vec3f) -> f32 {
   return gap * mix(spot, 0.3, far);
 }
 
-/** 柔和的影子：12 个点的圆盘采样，每个像素把圆盘转一个角度（转角来自屏幕噪声），半径 frame.env.w 个纹素 */
+/** 柔和的影子：12 个点（shadow.softTaps = 4 时 4 个）的圆盘采样，每个像素把圆盘转一个角度（转角来自屏幕噪声），半径 frame.env.w 个纹素 */
 fn shadowSoft(worldPos: vec3f, n: vec3f, fragPos: vec2f) -> f32 {
   if (frame.ambientGround.w < 0.5) { return 1.0; }
   let sp = shadowPick(worldPos, n, 0);
@@ -713,12 +713,21 @@ fn shadowSoft(worldPos: vec3f, n: vec3f, fragPos: vec2f) -> f32 {
   if (frame.cascadeInfo.w > 0.0) { v = max(v, dapple(worldPos) * frame.cascadeInfo.w); }
   return v;
 }
-/** 在选好的那张阴影图上取圆盘的 12 个点 */
+/** 在选好的那张阴影图上取圆盘的 12 个点；省的那一档取 4 个，排布一样，角度先算好（循环里不算三角函数） */
 fn shadowDisk(sp: ShadowPick, fragPos: vec2f) -> f32 {
   let r = frame.shadowParams.x * frame.env.w * frame.cascadeSoft[sp.layer];
   let a = ign(fragPos + frame.fxInfo.z) * 6.2831853;
   let rot = vec2f(cos(a), sin(a));
   var sum = 0.0;
+  if (frame.ambientGround.w > 1.5) {
+    let ax = rot * r;
+    let ay = vec2f(-rot.y, rot.x) * r;
+    sum += textureSampleCompareLevel(shadowMap, shadowSampler, sp.uv + ax * 0.12812 + ay * 0.32952, sp.layer, sp.depth);
+    sum += textureSampleCompareLevel(shadowMap, shadowSampler, sp.uv + ax * -0.54917 + ay * -0.27096, sp.layer, sp.depth);
+    sum += textureSampleCompareLevel(shadowMap, shadowSampler, sp.uv + ax * 0.75906 + ay * -0.22097, sp.layer, sp.depth);
+    sum += textureSampleCompareLevel(shadowMap, shadowSampler, sp.uv + ax * -0.48565 + ay * 0.79947, sp.layer, sp.depth);
+    return sum * 0.25;
+  }
   for (var i = 0; i < 12; i++) {
     // 向日葵排布：半径按 sqrt 走，角度按黄金角走
     let fi = f32(i) + 0.5;

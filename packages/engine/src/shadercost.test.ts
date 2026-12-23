@@ -60,6 +60,17 @@ describe('着色器：强度为 0 的不算', () => {
     expect(defaultShadow().taps).toBe(9);
   });
 
+  it('PBR 的软影：缺省取 12 次；取 4 次的那一档在进循环之前就返回，点都落在单位圆里', () => {
+    const disk = block(meshShader({ pass: 'main', kind: 'pbr', skinned: false, mask: false }), 'fn shadowDisk(sp: ShadowPick, fragPos: vec2f)');
+    expect(defaultShadow().softTaps).toBe(12);
+    const few = disk.slice(disk.indexOf('if (frame.ambientGround.w > 1.5)'), disk.indexOf('for (var i = 0; i < 12; i++)'));
+    const pts = [...few.matchAll(/ax \* (-?[\d.]+) \+ ay \* (-?[\d.]+)/g)].map((m) => Math.hypot(Number(m[1]), Number(m[2])));
+    expect(pts).toHaveLength(4);
+    expect(Math.max(...pts)).toBeLessThan(1);
+    expect(few).toContain('return sum * 0.25;');
+    expect(few).not.toContain('cos(');
+  });
+
   it('最终遍：泛光关着不取样，纸纹关着不算噪声', () => {
     expect(FINAL_SHADER).toContain('if (post.misc.y > 0.0) { c += textureSampleLevel(bloomTex');
     const paper = FINAL_SHADER.indexOf('if (post.misc.x != 0.0)');

@@ -198,6 +198,11 @@ export interface ShadowSettings {
   /** PBR 材质的影子边缘：软边的半径，纹素 */
   softRadius: number;
   /**
+   * PBR 材质的软影每个像素取几次阴影图：12（缺省）或 4。4 次的噪点多一些，开着时间抗锯齿时几帧一平均就看不出来——
+   * 像素着色吃紧的手机用。卡通材质、地面的归 taps 管
+   */
+  softTaps: 4 | 12;
+  /**
    * 卡通材质、地面的受影面取几次阴影图：9 = 3 × 3（缺省），1 = 只取一次（硬件的 2 × 2 比较；影子的边硬一点，
    * 整个画面的受影像素少取八次——手机的低档）。水面另有自己的档（water.quality），PBR 的软影不受它管
    */
@@ -474,6 +479,7 @@ export function defaultShadow(): ShadowSettings {
     softness: 0.22,
     normalBias: 1.5,
     softRadius: 1.6,
+    softTaps: 12,
     taps: 9,
     bounds: null,
     cascades: 1,
