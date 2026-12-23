@@ -1,5 +1,6 @@
 // 渲染器的设置项：描边方式、材质种类、灯光 / 卡通明暗 / 描边 / 阴影 / 雾 / 后处理 / 泛光的参数和它们的缺省值、建渲染器时的选项，
 // 以及渲染目标用的几种格式。只有类型、常量和缺省值，不碰 GPU。
+import type { TaaSettings } from './taa';
 import type { QualityTweak } from './quality';
 import type { Vec3 } from '@dream/format';
 import { hexToSrgb } from './color';
@@ -384,6 +385,8 @@ export interface RendererOptions {
    * 查"显卡的时间花在哪一遍"时开；画面不变，每遍多写两个时间戳。缺省 false（只量整帧）
    */
   passTiming?: boolean;
+  /** 时间抗锯齿一开始的设置（taa.ts）；之后改 renderer.taa。缺省关 */
+  taa?: Partial<TaaSettings>;
   /**
    * 画质档由渲染器自己管（quality.ts）：'auto' 按设备选——手机低档、平板中档、桌面高档（高档什么都不改，画面和不写这一项逐像素相同）；
    * 也可以直接点名 'low' | 'mid' | 'high'。低、中档：主遍不做多重采样、紧凑的渲染目标、3D 的分辨率按像素预算封顶并跟着帧时间调、

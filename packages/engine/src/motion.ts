@@ -7,12 +7,18 @@
 import type { BatchSet } from './batches';
 import type { Layouts as PipelineLayouts } from './pipelines';
 import { VERTEX_LAYOUT_SKINNED, VERTEX_LAYOUT_STATIC } from './resources';
-import { motionBackgroundShader, motionShader } from './shaders';
+import { motionBackgroundShader, motionShader, moversShader } from './shaders';
 
 /** rg：这个像素上一帧在哪（uv 的偏移，y 向下：上一帧的 uv = 这一帧的 uv + rg）；b：这个值可不可信（第一帧、缓冲刚重建时是 0） */
 export const MOTION_FORMAT: GPUTextureFormat = 'rgba16float';
 const MOTION_DEPTH: GPUTextureFormat = 'depth32float';
-const UNIFORM_FLOATS = 16 * 3 + 4;
+const UNIFORM_FLOATS = 16 * 4 + 4;
+
+/** 一帧里动过的缓冲段（起点、长度，字节），给 movers 模式只拷动过的 */
+export interface DirtyRanges {
+  instances: number[];
+  joints: number[];
+}
 
 export class MotionGpu {
   private readonly layout: GPUBindGroupLayout;
@@ -21,7 +27,7 @@ export class MotionGpu {
   private readonly prevViewProj = new Float32Array(16);
   private readonly staticPipe: GPURenderPipeline;
   private readonly skinnedPipe: GPURenderPipeline;
-  private readonly backgroundPipe: GPURenderPipeline;
+  private readonly backgroundPipe: GPURenderPipeline | null;
   private texture: GPUTexture | null = null;
   private depth: GPUTexture | null = null;
   private depthView: GPUTextureView | null = null;
@@ -43,6 +49,11 @@ export class MotionGpu {
   constructor(
     private readonly device: GPUDevice,
     layouts: PipelineLayouts,
+    /**
+     * 只画动了的东西（时间抗锯齿用，见 shaders.ts 的 moversShader）：不画背景，没动的批次不画，上一帧的缓冲只拷动过的段。
+     * 没画到的像素是 0，由用的人拿深度反推
+     */
+    private readonly movers = false,
   ) {
     this.layout = device.createBindGroupLayout({
       label: 'motion',
@@ -54,7 +65,7 @@ export class MotionGpu {
     });
     this.uniform = device.createBuffer({ label: 'motion', size: UNIFORM_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const pipe = (skinned: boolean): GPURenderPipeline => {
-      const module = device.createShaderModule({ label: `motion:${skinned ? 'skinned' : 'static'}`, code: motionShader(skinned) });
+      const module = device.createShaderModule({ label: `motion:${skinned ? 'skinned' : 'static'}`, code: movers ? moversShader(skinned) : motionShader(skinned) });
       const groups = [this.layout, layouts.material, layouts.instance];
       if (skinned) groups.push(layouts.skin);
       return device.createRenderPipeline({
@@ -69,6 +80,10 @@ export class MotionGpu {
     };
     this.staticPipe = pipe(false);
     this.skinnedPipe = pipe(true);
+    if (movers) {
+      this.backgroundPipe = null;
+      return;
+    }
     const background = device.createShaderModule({ label: 'motion:background', code: motionBackgroundShader() });
     this.backgroundPipe = device.createRenderPipeline({
       label: 'motion:background',
@@ -91,6 +106,9 @@ export class MotionGpu {
     batches: BatchSet,
     instanceGroup: GPUBindGroup,
     skinGroup: GPUBindGroup,
+    /** movers 模式：错开了的视图投影（和主遍光栅化到同一批像素）、这一帧的序号、这一帧上传过的段 */
+    sparse: { raster: Float32Array; clock: number; dirty: DirtyRanges } | null = null,
+    timestampWrites?: GPURenderPassTimestampWrites,
   ): void {
     const device = this.device;
     if (!this.texture || this.texture.width !== width || this.texture.height !== height) {
@@ -126,25 +144,36 @@ export class MotionGpu {
     multiply4(REPROJECT, this.valid ? this.prevViewProj : viewProj, INVERSE);
     d.set(REPROJECT, 32);
     d[48] = this.valid ? 1 : 0;
+    d.set(sparse?.raster ?? viewProj, 52);
     device.queue.writeBuffer(this.uniform, 0, d);
 
     const pass = encoder.beginRenderPass({
       label: 'motion',
       colorAttachments: [{ view: this.view!, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }],
       depthStencilAttachment: { view: this.depthView!, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+      ...(timestampWrites ? { timestampWrites } : {}),
     });
     pass.setBindGroup(0, this.group!);
-    pass.setPipeline(this.backgroundPipe);
-    pass.draw(3);
+    if (this.backgroundPipe) {
+      pass.setPipeline(this.backgroundPipe);
+      pass.draw(3);
+    }
     pass.setBindGroup(2, instanceGroup);
     pass.setBindGroup(3, skinGroup);
-    batches.drawMotion(pass, this.staticPipe, this.skinnedPipe);
+    batches.drawMotion(pass, this.staticPipe, this.skinnedPipe, sparse ? sparse.clock : undefined);
     pass.end();
 
     this.last = { instances, joints };
     this.lastViewProj.set(viewProj);
     // 这一帧的留给下一帧（参照帧由外面定的时候，只有第一帧自己记）
-    if (!this.hold || !this.valid) {
+    if (this.valid && sparse && !this.hold) {
+      const copy = (from: GPUBuffer, to: GPUBuffer, r: number[]): void => {
+        for (let i = 0; i < r.length; i += 2) encoder.copyBufferToBuffer(from, r[i]!, to, r[i]!, r[i + 1]!);
+      };
+      copy(instances, this.prevInstances!, sparse.dirty.instances);
+      copy(joints, this.prevJoints!, sparse.dirty.joints);
+      this.prevViewProj.set(viewProj);
+    } else if (!this.hold || !this.valid) {
       encoder.copyBufferToBuffer(instances, 0, this.prevInstances!, 0, instances.size);
       encoder.copyBufferToBuffer(joints, 0, this.prevJoints!, 0, joints.size);
       this.prevViewProj.set(viewProj);
@@ -161,6 +190,11 @@ export class MotionGpu {
     encoder.copyBufferToBuffer(last.joints, 0, this.prevJoints, 0, last.joints.size);
     device.queue.submit([encoder.finish()]);
     this.prevViewProj.set(this.lastViewProj);
+  }
+
+  /** 上一帧的不能用了（这一帧没画、隔了几帧才再画）：下一次整份重拷 */
+  invalidate(): void {
+    this.valid = false;
   }
 
   destroy(): void {

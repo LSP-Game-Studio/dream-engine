@@ -16,6 +16,7 @@ import { FRAME, OVERLAY, POINT_LIGHT_FLOATS, POST, SHADOW_CASCADES, TRAMPLE_MAX 
 import type { ShadowFit } from './shadow';
 import type { RenderStats } from './stats';
 import type { Targets } from './targets';
+import { offsetProjection } from './taa';
 
 const OUTLINE_MODE_INDEX: Readonly<Record<OutlineMode, number>> = { none: 0, hull: 1, edge: 2, mixed: 3 };
 
@@ -99,6 +100,8 @@ export function writeFrameUniforms(
   sky: { fit: ShadowFit; layer: number } | null = null,
   /** 天光的那块贴图；没开是 null */
   skylight: Skylight | null = null,
+  /** 时间抗锯齿：这一帧画面错开几个渲染像素；没开是 null */
+  jitter: readonly [number, number] | null = null,
 ): void {
   const f = u.frameData;
   const cam = s.camera;
@@ -109,6 +112,10 @@ export function writeFrameUniforms(
   f.set(cam.viewProj, FRAME.viewProj);
   f.set(cam.view, FRAME.view);
   f.set(cam.proj, FRAME.proj);
+  if (jitter) {
+    offsetProjection(f, FRAME.viewProj, jitter[0], jitter[1], targets.width, targets.height);
+    offsetProjection(f, FRAME.proj, jitter[0], jitter[1], targets.width, targets.height);
+  }
   f.set(cam.invView, FRAME.invView);
   const fit = fits[0]!;
   f.set(fit.shadowMat, FRAME.shadowMat);
@@ -205,7 +212,7 @@ export function writeFrameUniforms(
   put4(p, POST.levelsHigh, post.levelsHigh[0], post.levelsHigh[1], post.levelsHigh[2], 0);
   put4(p, POST.vignetteColor, post.vignetteColor[0], post.vignetteColor[1], post.vignetteColor[2], 0);
   // w：最终遍做不做 FXAA（主遍不做多重采样时）
-  put4(p, POST.vignette, Math.min(1, post.vignette + pulse.vignette), post.vignetteInner, Math.max(post.vignetteOuter, post.vignetteInner + 1e-3), s.targetFormats.samples === 1 ? 1 : 0);
+  put4(p, POST.vignette, Math.min(1, post.vignette + pulse.vignette), post.vignetteInner, Math.max(post.vignetteOuter, post.vignetteInner + 1e-3), s.targetFormats.samples === 1 && !jitter ? 1 : 0);
   // 泛光各级叠在一起，除以级数：强度 1 ≈ 把模糊后的亮部原样加回去一份
   const bloomOn = bloomActive && targets.bloom.length > 0;
   const keepOn = Number.isFinite(post.keepWidth) && post.keepWidth > 0;

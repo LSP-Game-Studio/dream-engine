@@ -107,6 +107,18 @@ q.rendered(r);                                                            // eve
 - URL overrides passed through `params`: `q=low|mid|high|auto`, `sr=<ratio>`, `rt=compact|full`, `dr=0`. The gallery's `crowd` and `pbr` pages take the same (`q` absent = off) and print the profile and scene ratio in their status line.
 - Phone numbers must be measured on a phone with `tools/shot/perf.mjs --device`. Headless runs on a desktop say nothing about phone GPU time.
 
+## Temporal anti-aliasing
+
+`renderer.taa` (`packages/engine/src/taa.ts`) blends the last frames, moved to where things are now. MSAA only smooths triangle edges; this also covers specular sparkle, normal maps, cut-outs, and distant tiles and railings thinner than a pixel, in motion. Off by default (nothing is allocated, same pixels). Switch it at run time or with `Renderer.create(gpu, { taa: { enabled: true, upscale: 1.4 } })`.
+
+- FXAA is skipped while it is on. MSAA still works with it but is usually not worth paying for twice.
+- `upscale` (1–2) keeps the 3D at its own resolution and accumulates a larger picture. On phones this is the point of it: lower the scene pixels a little and set 1.3–1.5. A quality profile can do it: `profiles: { low: { taa: 1.4 } }`; the URL switch is `taa=<upscale>|0`.
+- `mipBias` sharpens textures. Keep it at −0.3 or above on phones: a layered ground at −1 took the main pass on a Pixel 9a from 12 to 21 ms.
+- Only things that moved are drawn again for motion vectors, so static instances cost nothing extra. Move static instances through their setters, or the pass cannot know. Wind sway, hair strands, water and ground marks have no vectors of their own; neighbourhood clamping keeps them clean.
+- Sprites, ribbons, particles, float text and UI are drawn after the resolve: they do not smear and do not jitter.
+- Call `r.resetTaa()` after a camera cut or a scene change.
+- Judge it in motion against a supersampled reference, not from one still. Gallery pages take `taa=<upscale>`.
+
 ## 2D and 2.5D games: image sprites
 
 `renderer.sprites` (`packages/engine/src/sprites.ts`) draws RGBA images inside the scene: board tiles, cards, character art.
@@ -252,6 +264,21 @@ pnpm --filter @dream/assets-tool exec tsx src/cli.ts <command>
 - Normal maps: red points towards +u, green towards +v (down the image). PBR materials use them; a toon material uses one too when it is given `normalTexture` (off otherwise: no change for existing materials). A model material with only a normal texture is uploaded as toon; `ormTexture`, `roughness` or `metallic` make it PBR. Toon characters opt in with `normalMap: true` in `meta.json`; tune with `material.setNormalStrength` (about 0.5 keeps cel bands from breaking up on cloth).
 - After generating or re-rigging a character, open its contact sheet (`<id>.png`, `<id>.lods.png`) before using it. Broken generations are visible there and nowhere earlier.
 - Conventions: right-handed, Y up, metres, characters face +Z with feet at y = 0. A sword's grip is at the origin with the blade along +Y; a gun's barrel points along +X.
+
+## Ragdolls
+
+`packages/anim/src/ragdoll.ts` lets a humanoid skeleton fall by itself: 17 points with fixed bone lengths, joint limits, ground and prism obstacles. It is not a rigid-body engine; bodies do not collide with each other. Deterministic, no GPU or DOM.
+
+```ts
+const def = humanoidRagdoll(skeleton);                 // once per skeleton; null when it is not a humanoid
+const doll = createRagdoll(def);
+startRagdoll(doll, world, previousWorld, dt);          // takes over the animation's own speed
+pushRagdoll(doll, [vx, vy, vz], [wx, wy, wz]);
+stepRagdoll(doll, dt, { height: (x, z) => y, solids }); // every frame until doll.resting
+ragdollPose(doll, world);                              // joint matrices back, in world space
+```
+
+`doll.impact` is the speed of the last trunk hit (sound, dust). One body costs about 0.13 ms per frame on a desktop CPU while it moves and nothing once it rests; cap how many move at once on phones.
 
 ## Writing motion
 

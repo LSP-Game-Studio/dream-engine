@@ -3,6 +3,8 @@
 // 调子用五声音阶（宫商角徵羽）。旋律是一句一句的：起句上行、承句绕着走、转句到最高、合句落回宫音；句间留白，
 // 琴的低音在句头垫一下。白天是琴，夜里琴带箫，野外多箫少琴，过节快一倍、有鼓点。
 // compose() 只排谱（纯函数，测试查它），createMusic() 负责弹。
+import { later, toBuffer } from './later';
+import { pluckWave, runWave } from './waves';
 
 export type Mood = 'day' | 'night' | 'wild' | 'festival' | 'rain';
 export interface Note {
@@ -75,41 +77,14 @@ export function compose(mood: Mood, seed: number): { notes: Note[]; seconds: num
 
 const hz = (pitch: number): number => 440 * 2 ** ((pitch - 69) / 12);
 const plucks = new WeakMap<BaseAudioContext, Map<string, AudioBuffer>>();
-/** 拨弦：一小段噪声在一根"弦"里来回跑，每一趟磨平一点。琴暗而长，琵琶亮而短 */
+/** 拨弦（算过的留着）。createMusic 会让后台线程提前算好，这里只有没赶上的才当场算 */
 export function pluck(c: BaseAudioContext, pitch: number, kind: 'qin' | 'pipa'): AudioBuffer {
   let bank = plucks.get(c);
   if (!bank) plucks.set(c, (bank = new Map()));
   const key = `${kind}${pitch}`;
   const had = bank.get(key);
   if (had) return had;
-  const rate = c.sampleRate, f = hz(pitch), secs = kind === 'qin' ? 5 : 1.6, n = Math.floor(rate * secs);
-  const buf = c.createBuffer(1, n, rate), out = buf.getChannelData(0);
-  // 一圈 = 弦长 N + 1 格，减去提前读的 frac，加上磨平那一下自带的延迟；三样凑成正好一个周期，高音才不偏低
-  const period = rate / f - (kind === 'qin' ? 0.48 : 0.38), N = Math.ceil(period) - 1, frac = N + 1 - period;
-  const line = new Float32Array(N + 1);
-  let sd = pitch * 7919 + 13, soft = 0;
-  // 拨的那一下有多亮：琴暗、琵琶亮；低音弦粗，更暗，不然嗡嗡地带毛刺
-  const damp = kind === 'qin' ? 0.22 * Math.min(1, Math.max(0.2, f / 260)) : 0.75;
-  for (let i = 0; i <= N; i++) {
-    sd = (Math.imul(sd, 1664525) + 1013904223) >>> 0;
-    soft += damp * ((sd / 2147483648 - 1) - soft);
-    line[i] = soft;
-  }
-  // 拨在弦长的七分之一处：那几个泛音没有
-  const at = Math.max(1, Math.floor(N / 7)), src = line.slice();
-  for (let i = 0; i <= N; i++) line[i] = src[i]! - 0.85 * src[(i + at) % (N + 1)]!;
-  const keep = 0.5 ** (1 / (f * (kind === 'qin' ? 1.15 : 0.28)));
-  let p = 0, prev = 0, peak = 0;
-  for (let i = 0; i < n; i++) {
-    const a = line[p]!, b = line[(p + 1) % (N + 1)]!, x = a + (b - a) * frac;
-    const y = keep * (kind === 'qin' ? 0.52 * x + 0.48 * prev : 0.62 * x + 0.38 * prev);
-    prev = x;
-    line[p] = y;
-    p = (p + 1) % (N + 1);
-    out[i] = x;
-    peak = Math.max(peak, Math.abs(x));
-  }
-  for (let i = 0; i < n; i++) out[i] = (out[i]! / (peak || 1)) * Math.min(1, (n - i) / (rate * 0.4));
+  const buf = toBuffer(c, [pluckWave(c.sampleRate, pitch, kind)], c.sampleRate);
   bank.set(key, buf);
   return buf;
 }
@@ -177,27 +152,32 @@ export function sound(c: BaseAudioContext, out: AudioNode, note: Omit<Note, 't'>
 
 /** 一间屋子大小的回响（噪声按指数衰减），琴和箫有了它才不干 */
 export function hall(c: BaseAudioContext, seconds = 2.6): ConvolverNode {
-  const n = Math.floor(c.sampleRate * seconds), b = c.createBuffer(2, n, c.sampleRate);
-  for (let ch = 0; ch < 2; ch++) {
-    const d = b.getChannelData(ch);
-    let low = 0, sd = 77 + ch * 991;
-    for (let i = 0; i < n; i++) {
-      sd = (Math.imul(sd, 1664525) + 1013904223) >>> 0;
-      low += 0.35 * (sd / 2147483648 - 1 - low);
-      d[i] = low * Math.exp((-5.5 * i) / n);
-    }
-  }
   const v = c.createConvolver();
-  v.buffer = b;
+  v.buffer = toBuffer(c, runWave({ what: 'hall', rate: c.sampleRate, seconds }), c.sampleRate);
   return v;
+}
+/** 一段谱里还没算过的弦音，后台先算好：弹到的时候直接用，不卡画面 */
+function prime(c: BaseAudioContext, notes: readonly Note[]): void {
+  let bank = plucks.get(c);
+  if (!bank) plucks.set(c, (bank = new Map()));
+  const asked = new Set<string>(), store = bank;
+  for (const { voice: kind, pitch } of notes) {
+    const key = `${kind}${pitch}`;
+    if ((kind !== 'qin' && kind !== 'pipa') || asked.has(key) || store.has(key)) continue;
+    asked.add(key);
+    void later({ what: 'pluck', rate: c.sampleRate, pitch, kind }).then((w) => { if (!store.has(key)) store.set(key, toBuffer(c, w, c.sampleRate)); });
+  }
 }
 
 export interface Music {
   /** 每帧：现在是什么心境；false = 停在这一段弹完 */
   update(mood: Mood, on: boolean): void;
 }
+/** 排好一段以后隔多久才开始弹（秒）：后台线程趁这时候把头几个弦音算好 */
+const LEAD = 0.6;
 export function createMusic(c: AudioContext, out: AudioNode): Music {
-  const dry = c.createGain(), wet = c.createGain(), room = hall(c);
+  const dry = c.createGain(), wet = c.createGain(), room = c.createConvolver();
+  void later({ what: 'hall', rate: c.sampleRate, seconds: 2.6 }).then((w) => { room.buffer = toBuffer(c, w, c.sampleRate); });
   dry.gain.value = 0.75;
   wet.gain.value = 0.5;
   dry.connect(out);
@@ -213,7 +193,8 @@ export function createMusic(c: AudioContext, out: AudioNode): Music {
       if (now >= until) {
         const p = compose(mood, seed++);
         queue = p.notes;
-        origin = now + 0.15;
+        prime(c, queue);
+        origin = now + LEAD;
         until = origin + p.seconds;
         playing = mood;
       }

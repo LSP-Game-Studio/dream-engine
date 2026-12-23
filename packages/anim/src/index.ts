@@ -10,6 +10,8 @@ export * from './pose';
 export * from './timewarp';
 export * from './ik';
 export * from './spring';
+export * from './cloth';
+export * from './ragdoll';
 export * from './author';
 export * from './anatomy';
 export * from './shapes';

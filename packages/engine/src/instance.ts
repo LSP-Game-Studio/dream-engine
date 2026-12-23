@@ -165,6 +165,7 @@ export class Instance {
     s[q + 3] = radius * scale * this.boundsScale;
     r.instances.moved(this.at);
     r.markInstanceDirty(this.slot);
+    if (this.kind) this.kind.movedAt = r.motionClock;
   }
 
   /** 染色（相乘），线性 rgb */

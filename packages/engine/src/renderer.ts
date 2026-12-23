@@ -14,6 +14,7 @@
 //   settings.ts 设置项 · stats.ts 读数和热身的账 · mesh.ts 材质和网格 · instance.ts 实例 · pipelines.ts 布局和管线 ·
 //   targets.ts 渲染目标 · batches.ts 批次、剔除、按批次绘制 · frame.ts 帧 uniform · fxgpu.ts 特效和地面标记的缓冲与贴图 ·
 //   watergpu.ts 水面 · overlaygpu.ts 贴图标签、屏幕形状、界面层的同步
+import { CloudSeaGpu, type CloudSea, defaultCloudSea } from './cloudsea';
 import type { MaterialData, MeshData, ModelData, TextureData, Vec3 } from '@dream/format';
 import { WorldBarSystem } from './bars';
 import { BatchSet } from './batches';
@@ -78,6 +79,9 @@ import { WaterState } from './water';
 import type { WaterSurface } from './water';
 import { WaterGpu } from './watergpu';
 import { MotionGpu } from './motion';
+import type { DirtyRanges } from './motion';
+import { TaaGpu, defaultTaa, offsetProjection, taaJitter } from './taa';
+import type { TaaSettings } from './taa';
 import { POINT_SHADOW_FACES, POINT_SHADOW_MAX, PointShadowGpu, pointDepth, pointFaceMatrix, pointGuard } from './pointshadow';
 import { BAR_INSTANCE_FLOATS, FRAME, FRAME_FLOATS, TRAMPLE_MAX, LIGHT_GRID_U32, MAX_POINT_LIGHTS, POINT_LIGHT_FLOATS, INSTANCE_FLOATS, OVERLAY_FLOATS, PARTICLE_INSTANCE_FLOATS, POST_FLOATS, TEXT_INSTANCE_FLOATS } from './shaders';
 
@@ -163,6 +167,11 @@ export class Renderer {
    * 用的就是天气那张从正上方画的深度图，所以要开着阴影才有；会动的东西不挡
    */
   readonly skylight: SkylightSettings = defaultSkylight();
+  /** 时间抗锯齿（taa.ts）：缺省关，运行时随时可以开关 */
+  readonly taa: TaaSettings = defaultTaa();
+  /** 云海：铺在两个高度之间的一层厚云，看得透、飞得进（cloudsea.ts）。缺省关 */
+  readonly clouds: CloudSea = defaultCloudSea();
+  private cloudGpu: CloudSeaGpu | null = null;
   /** 把草木推开的东西（走在草里的人）：脚下的位置和半径（米；0 = 没有，缺省）。只有带 sway 的材质认 */
   readonly pusher: { position: Vec3; radius: number } = { position: [0, 0, 0], radius: 0 };
   /**
@@ -329,11 +338,23 @@ export class Renderer {
   private readonly uniforms: FrameUniforms;
   private instanceBuffer!: GPUBuffer;
   private readonly motion: MotionGpu | null;
+  /** 时间抗锯齿（taa.ts）用的：历史帧和两遍后处理、只画动了的东西的运动矢量遍。头一次开才建 */
+  private taaGpu: TaaGpu | null = null;
+  private movers: MotionGpu | null = null;
+  /** 这一帧上传过的段（字节）：运动矢量遍只拷这些 */
+  private readonly uploaded: DirtyRanges = { instances: [], joints: [] };
+  private taaLive = false;
+  private readonly raster = new Float32Array(16);
+  /** @internal 第几次 render：实例改变换时记在它的摆法上（batches.ts 的 Kind.movedAt） */
+  motionClock = 0;
   private visibleBuffer!: GPUBuffer;
   private jointBuffer!: GPUBuffer;
   private instanceGroup!: GPUBindGroup;
   private skinGroup!: GPUBindGroup;
   private frameMainGroup!: GPUBindGroup;
+  /** 相机没错开、分辨率按输出的那一份帧 uniform（时间抗锯齿开着时特效和最终遍用；没开过是 null） */
+  private steadyBuffer: GPUBuffer | null = null;
+  private steadyGroup: GPUBindGroup | null = null;
   private envTexture: GPUTexture;
   private envView: GPUTextureView;
   private readonly envSampler: GPUSampler;
@@ -411,6 +432,7 @@ export class Renderer {
     const device = gpu.device;
     this.device = device;
     this.onError = options.onError;
+    Object.assign(this.taa, options.taa);
     this.options = {
       debug: options.debug ?? true,
       autoResize: options.autoResize ?? true,
@@ -423,6 +445,7 @@ export class Renderer {
       depthStreams: options.depthStreams ?? true,
       motionVectors: options.motionVectors ?? false,
       passTiming: options.passTiming ?? false,
+      taa: this.taa,
     };
     const blockFormat = this.options.compressTextures ? pickBlockFormat(device.features) : null;
     // 后台线程用到才起（第一张贴图来的时候）
@@ -1074,6 +1097,10 @@ export class Renderer {
     return this.slotHigh++;
   }
 
+  private needClouds(): CloudSeaGpu {
+    return (this.cloudGpu ??= new CloudSeaGpu(this.device, this.pipes.layouts, this.targetFormats.composite));
+  }
+
   private allocJoints(count: number): number {
     const free = this.freeJoints.get(count)?.pop();
     if (free !== undefined) return free;
@@ -1189,11 +1216,16 @@ export class Renderer {
 
   /** 主遍的帧绑定组：帧 uniform、阴影图、环境贴图。阴影图重建或者换环境时重新绑 */
   private bindFrameMain(): void {
-    this.frameMainGroup = this.device.createBindGroup({
+    this.frameMainGroup = this.frameGroup(this.uniforms.frameBuffer);
+    this.steadyGroup = this.steadyBuffer ? this.frameGroup(this.steadyBuffer) : null;
+  }
+
+  private frameGroup(buffer: GPUBuffer): GPUBindGroup {
+    return this.device.createBindGroup({
       label: 'frame-main',
       layout: this.pipes.layouts.frameMain,
       entries: [
-        { binding: 0, resource: { buffer: this.uniforms.frameBuffer } },
+        { binding: 0, resource: { buffer } },
         { binding: 1, resource: this.shadowView },
         { binding: 2, resource: this.shadowSampler },
         { binding: 3, resource: this.envView },
@@ -1301,7 +1333,8 @@ export class Renderer {
    * 等所有在编译的管线就绪。加完实例、截图或开始计时之前调一次；
    * 不等也能画，只是没编好的批次会晚几帧出现。
    */
-  ready(): Promise<void> {
+  async ready(): Promise<void> {
+    if (this.clouds.enabled) await this.needClouds().ready;
     return this.pipes.ready();
   }
 
@@ -1421,9 +1454,15 @@ export class Renderer {
     this.shapes.ratio = this.labels.ratio;
     this.sprites.ratio = this.labels.ratio;
     this.ui.ratio = this.labels.ratio;
-    if (this.targets && this.targets.width === w && this.targets.height === h) return;
-    if (this.targets) for (const t of this.targets.textures) t.destroy();
-    this.targets = createTargets(this.device, this.pipes.layouts, this.linearSampler, this.uniforms.postBuffer, this.uniforms.bloomBuffer, w, h, this.targetFormats);
+    // 时间抗锯齿：输出 = 渲染分辨率 × upscale，不超过画布
+    const taa = this.taa.enabled;
+    const up = taa ? Math.min(2, Math.max(1, this.taa.upscale || 1)) : 1;
+    const outW = up > 1 ? Math.max(w, Math.min(canvas.width, Math.round(w * up))) : w;
+    const outH = up > 1 ? Math.max(h, Math.min(canvas.height, Math.round(h * up))) : h;
+    const now = this.targets;
+    if (now && now.width === w && now.height === h && now.outWidth === outW && now.outHeight === outH && (now.shaded !== null) === taa) return;
+    if (now) for (const t of now.textures) t.destroy();
+    this.targets = createTargets(this.device, this.pipes.layouts, this.linearSampler, this.uniforms.postBuffer, this.uniforms.bloomBuffer, w, h, this.targetFormats, taa ? { width: outW, height: outH } : null);
   }
 
   /**
@@ -1575,7 +1614,12 @@ export class Renderer {
     const distortCount = distortBuilt?.count ?? 0;
     const distortOn = distortCount > 0;
     if (distortBuilt !== null && distortOn) device.queue.writeBuffer(this.distortBuffer, 0, distortBuilt.data as Float32Array<ArrayBuffer>, 0, distortCount * DISTORT_INSTANCE_FLOATS);
-    writeFrameUniforms(device.queue, this.uniforms, this, L, time, shadowOn, targets, this.fits, shadowOn ? this.cascadeCount : 1, this.shadowResolution, this.clientH, this.bloomActive, distortOn ? this.distort.scale : 0, shadowOn && this.skyLayer >= 0 ? { fit: this.skyFit, layer: this.skyLayer } : null, this.skylight.strength > 0 ? this.skyVolume : null);
+    // 时间抗锯齿：这一帧的相机错开不到一个像素
+    const jitter = this.beginTaa(targets);
+    this.fxInfo[2] = jitter ? 5.588238 * (this.taaGpu!.frame % 64) : 0;
+    this.fxInfo[3] = jitter ? this.taa.mipBias : 0;
+    writeFrameUniforms(device.queue, this.uniforms, this, L, time, shadowOn, targets, this.fits, shadowOn ? this.cascadeCount : 1, this.shadowResolution, this.clientH, this.bloomActive, distortOn ? this.distort.scale : 0, shadowOn && this.skyLayer >= 0 ? { fit: this.skyFit, layer: this.skyLayer } : null, this.skylight.strength > 0 ? this.skyVolume : null, jitter);
+    if (jitter) this.writeSteady(targets);
     for (let i = 0; i < pointLights * POINT_SHADOW_FACES; i++) {
       this.uniforms.frameData.set(this.pointMats[i]!, FRAME.viewProj);
       device.queue.writeBuffer(this.pointShadows.frames[i]!, 0, this.uniforms.frameData);
@@ -1878,12 +1922,21 @@ export class Renderer {
       pass.end();
     }
 
+    // 3a. 云海（缺省关）：半分辨率走一遍，合成遍里叠上去
+    const cloudsOn =
+      this.clouds.enabled &&
+      this.clouds.opacity > 0 &&
+      this.needClouds().march(encoder, this.clouds, time, this.frameMainGroup, targets.gbuf, targets.width, targets.height, perPass ? stamp(false, 'clouds') : undefined);
+    if (cloudsOn) stats.drawCalls++;
+
     // 3. 合成遍：边缘检测墨线 + 特效
+    // 开着时间抗锯齿时拆成两截：合成先画在 shaded 上 → 解析（taa.ts）→ 铺进 composite 再画特效
+    const late = jitter ? this.steadyGroup! : this.frameMainGroup;
     {
       const ts = stamp(false, 'composite');
-      const pass = encoder.beginRenderPass({
+      let pass = encoder.beginRenderPass({
         label: 'composite',
-        colorAttachments: [{ view: targets.composite, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
+        colorAttachments: [{ view: jitter ? targets.shaded! : targets.composite, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
         ...(ts ? { timestampWrites: ts } : {}),
       });
       pass.setBindGroup(0, this.frameMainGroup);
@@ -1891,6 +1944,32 @@ export class Renderer {
       pass.setPipeline(pipes.compositePipeline);
       pass.draw(3);
       stats.drawCalls++;
+      if (cloudsOn) {
+        this.cloudGpu!.blend(pass);
+        stats.drawCalls++;
+      }
+      if (jitter) {
+        pass.end();
+        const cam = this.camera;
+        const movers = this.movers!;
+        this.raster.set(cam.viewProj);
+        offsetProjection(this.raster, 0, jitter[0], jitter[1], targets.width, targets.height);
+        movers.draw(encoder, targets.width, targets.height, cam.viewProj, this.instanceBuffer, this.jointBuffer, this.batches, this.instanceGroup, this.skinGroup, { raster: this.raster, clock: this.motionClock, dirty: this.uploaded }, perPass ? stamp(false, 'movers') : undefined);
+        this.taaGpu!.resolve(
+          encoder,
+          { shaded: targets.shaded!, gbuf: targets.gbuf, motion: movers.view!, width: targets.width, height: targets.height, outWidth: targets.outWidth, outHeight: targets.outHeight, viewProj: cam.viewProj, proj: cam.proj, jitter, settings: this.taa },
+          perPass ? stamp(false, 'taa') : undefined,
+        );
+        const fxTs = perPass ? stamp(false, 'effects') : undefined;
+        pass = encoder.beginRenderPass({
+          label: 'effects',
+          colorAttachments: [{ view: targets.composite, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
+          ...(fxTs ? { timestampWrites: fxTs } : {}),
+        });
+        this.taaGpu!.output(pass);
+        pass.setBindGroup(0, late);
+        stats.drawCalls += 2;
+      }
       // 图片精灵：在带状特效和粒子下面
       if (spriteCount > 0 && pipes.spritePipeline && this.spriteGpu.group && this.spriteGpu.buffer) {
         pass.setPipeline(pipes.spritePipeline);
@@ -1982,7 +2061,7 @@ export class Renderer {
         ...(ts ? { timestampWrites: ts } : {}),
       });
       pass.setPipeline(pipes.distortPipeline!);
-      pass.setBindGroup(0, this.frameMainGroup);
+      pass.setBindGroup(0, late);
       pass.setVertexBuffer(0, this.distortBuffer);
       pass.draw(4, distortCount);
       pass.end();
@@ -2004,7 +2083,7 @@ export class Renderer {
         ],
         ...(ts ? { timestampWrites: ts } : {}),
       });
-      pass.setBindGroup(0, this.frameMainGroup);
+      pass.setBindGroup(0, late);
       pass.setBindGroup(1, targets.finalGroup);
       pass.setBindGroup(2, targets.distortGroup);
       pass.setPipeline(pipes.finalPipeline);
@@ -2069,6 +2148,7 @@ export class Renderer {
         if (e) this.reportError(`帧验证错误：${e.message}`);
       });
     }
+    this.motionClock++;
     this.qualityControl?.rendered(this);
     stats.cpuMs = performance.now() - t0;
   }
@@ -2180,8 +2260,58 @@ export class Renderer {
 
   private uploadScene(): void {
     const q = this.device.queue;
-    this.instDirty.flush(this.slotHigh, (first, n) => q.writeBuffer(this.instanceBuffer, first * INSTANCE_FLOATS * 4, this.instanceData, first * INSTANCE_FLOATS, n * INSTANCE_FLOATS));
-    this.jointDirty.flush(this.jointHigh, (first, n) => q.writeBuffer(this.jointBuffer, first * 64, this.jointData, first * 16, n * 16));
+    const { instances, joints } = this.uploaded;
+    instances.length = joints.length = 0;
+    this.instDirty.flush(this.slotHigh, (first, n) => {
+      q.writeBuffer(this.instanceBuffer, first * INSTANCE_FLOATS * 4, this.instanceData, first * INSTANCE_FLOATS, n * INSTANCE_FLOATS);
+      instances.push(first * INSTANCE_FLOATS * 4, n * INSTANCE_FLOATS * 4);
+    });
+    this.jointDirty.flush(this.jointHigh, (first, n) => {
+      q.writeBuffer(this.jointBuffer, first * 64, this.jointData, first * 16, n * 16);
+      joints.push(first * 64, n * 64);
+    });
+  }
+
+  /** 时间抗锯齿开着：备好要用的，返回这一帧错开几个渲染像素。没开返回 null，什么都不建 */
+  private beginTaa(targets: Targets): readonly [number, number] | null {
+    if (targets.shaded === null) {
+      this.taaLive = false;
+      return null;
+    }
+    this.taaGpu ??= new TaaGpu(this.device, this.targetFormats.composite);
+    this.movers ??= new MotionGpu(this.device, this.pipes.layouts, true);
+    if (!this.taaLive) {
+      // 刚打开（或者关了一阵又打开）：上一帧的那几份都是旧的
+      this.taaGpu.reset();
+      this.movers.invalidate();
+      this.taaLive = true;
+    }
+    if (this.steadyBuffer === null) {
+      this.steadyBuffer = this.device.createBuffer({ label: 'frame-steady', size: this.uniforms.frameData.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this.steadyGroup = this.frameGroup(this.steadyBuffer);
+    }
+    return taaJitter(this.taaGpu.frame, targets.outWidth / targets.width);
+  }
+
+  /** 特效和最终遍用的帧 uniform：相机没错开、分辨率是输出的、抖点的图案不动。接着 writeFrameUniforms 调（借用它填好的那一份） */
+  private writeSteady(targets: Targets): void {
+    const f = this.uniforms.frameData;
+    const cam = this.camera;
+    f.set(cam.viewProj, FRAME.viewProj);
+    f.set(cam.proj, FRAME.proj);
+    f[FRAME.viewport] = targets.outWidth;
+    f[FRAME.viewport + 1] = targets.outHeight;
+    f[FRAME.viewport + 2] = 1 / targets.outWidth;
+    f[FRAME.viewport + 3] = 1 / targets.outHeight;
+    f[FRAME.lightDir + 3] = 2 / (cam.proj[5]! * targets.outHeight);
+    f[FRAME.fxInfo + 2] = 0;
+    f[FRAME.fxInfo + 3] = 0;
+    this.device.queue.writeBuffer(this.steadyBuffer!, 0, f);
+  }
+
+  /** 时间抗锯齿丢掉历史帧：切镜头、把人传送走之后调，头几帧就不会透出旧画面 */
+  resetTaa(): void {
+    this.taaGpu?.reset();
   }
 }
 

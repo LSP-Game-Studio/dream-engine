@@ -4,4 +4,4 @@ export type { Ambience, AmbienceOptions, Call, Env, Ground, Listen, Mix } from '
 export { SCALE, compose, createMusic, degree, hall, pluck, sound } from './music';
 export type { Mood, Music, Note } from './music';
 export { sfx } from './sfx';
-export { noise, open, tone } from './synth';
+export { noise, open, prepare, tone } from './synth';

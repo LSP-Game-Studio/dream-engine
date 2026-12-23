@@ -65,11 +65,12 @@ For large outdoor scenes, each of these is a setting you turn on:
 - **Point lights** in a clustered grid, up to 2,048 at once (`r.lights`).
 - **Weather** on every static material: snow on upward faces, wet surfaces and puddles, with sheltered places staying dry (`r.weather`).
 - **Foliage** that sways in the wind and bends around people, and grass that stays flattened where they walked (`r.wind`, `r.pusher`, `r.trample`).
+- **Temporal anti-aliasing** with upscaling, for distant detail that flickers in motion (`r.taa`).
 - **Water** that reflects the environment map and the scene, **ground mist** that thickens with distance, and **stars** drawn per pixel.
 
 New features are off by default, so a game that upgrades the engine renders the same pixels until it opts in.
 
-**What is not here:** a physics engine, audio files, networking, a rule kernel or ECS, a WebGL fallback, a runtime glTF loader. Games bring their own; several of the ones below synthesize all their sound in code and one ships its own deterministic billiard physics.
+**What is not here:** a general physics engine (there are humanoid ragdolls, cloth, spring chains and debris), audio files, networking, a rule kernel or ECS, a WebGL fallback, a runtime glTF loader. Games bring their own; several of the ones below synthesize all their sound in code and one ships its own deterministic billiard physics.
 
 ## Assets and ComfyUI
 

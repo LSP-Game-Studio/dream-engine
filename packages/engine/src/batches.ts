@@ -65,6 +65,8 @@ export interface Kind {
   ghost: Column;
   /** 阴影遍：第几张级联一列（最后可能还有一列天空遮挡图） */
   shadow: Column[];
+  /** 有实例改过变换的最近一帧（Renderer.motionClock）；时间抗锯齿只给这样的多画一遍位移 */
+  movedAt: number;
 }
 
 export interface Batch {
@@ -88,7 +90,7 @@ export interface Batch {
 }
 
 function newKind(key: string): Kind {
-  return { key, refs: 0, batches: [], direct: true, main: new Column(), runs: new Column(), near: false, late: new Column(), fade: new Column(), top: new Column(), sil: new Column(), ghost: new Column(), shadow: [new Column()] };
+  return { key, refs: 0, batches: [], direct: true, main: new Column(), runs: new Column(), near: false, late: new Column(), fade: new Column(), top: new Column(), sil: new Column(), ghost: new Column(), shadow: [new Column()], movedAt: -1 };
 }
 
 /** 由近到远分几桶（每一倍距离六桶，到 1500 米） */
@@ -539,8 +541,11 @@ export class BatchSet {
   private drawMesh: Mesh | null = null;
   private drawDepth = false;
 
-  /** 运动矢量遍（motion.ts）：这一帧画出来的不透明实例各画一次，管线只分蒙皮和不蒙皮 */
-  drawMotion(pass: GPURenderPassEncoder, staticPipe: GPURenderPipeline, skinnedPipe: GPURenderPipeline): void {
+  /**
+   * 运动矢量遍（motion.ts）：这一帧画出来的不透明实例各画一次，管线只分蒙皮和不蒙皮。
+   * since 给了：静态的只画从那一帧起有实例改过变换的批次（批次里没动的在顶点着色器里收掉）
+   */
+  drawMotion(pass: GPURenderPassEncoder, staticPipe: GPURenderPipeline, skinnedPipe: GPURenderPipeline, since = -Infinity): void {
     const list = this.sortedBatches;
     this.drawPass = pass;
     this.drawTriangles = false;
@@ -550,6 +555,7 @@ export class BatchSet {
     this.drawDepth = false;
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
+      if (!b.mesh.skinned && !b.kinds.some((k) => k.movedAt >= since)) continue;
       const pipe = b.mesh.skinned ? skinnedPipe : staticPipe;
       if (!b.material.decal) {
         this.drawBatch(b, pipe, b.from.main);

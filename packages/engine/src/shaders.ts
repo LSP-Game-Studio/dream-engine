@@ -106,7 +106,7 @@ export const FRAME = {
   weather: 308,
   /** 天光（skylight.ts）：贴图盖住的最小角 xyz、水平边长；高, 几成（0 = 没有）, 看不到天的地方留几成, 未用；晒着的地面反出来的颜色, 未用 */
   skylight: 312,
-  /** 这一帧有没有投影贴花（1 = 有：不印贴花的实例在 G 缓冲第四路写记号）, 其余未用 */
+  /** 这一帧有没有投影贴花（1 = 有：不印贴花的实例在 G 缓冲第四路写记号）, 雪的底色乘几, 抖点的图案挪多少（taa.ts）, 未用 */
   fxInfo: 324,
   /** 点光投影：半视野的正切, 软边（影子边缘的半径 / 到灯的距离）, 取几次, 未用 */
   pointShadowInfo: 328,
@@ -157,7 +157,7 @@ struct Frame {
   skyBox: vec4f,           // 天光：贴图盖住的最小角, 水平边长
   skyLook: vec4f,          // 天光：高, 几成（0 = 没有）, 看不到天的地方留几成, 未用
   skyBounce: vec4f,        // 天光：晒着的地面反出来的颜色, 未用
-  fxInfo: vec4f,           // x 这一帧有没有投影贴花, y 雪的底色乘几, 其余未用
+  fxInfo: vec4f,           // x 这一帧有没有投影贴花, y 雪的底色乘几, z 抖点的图案挪多少（时间抗锯齿开着时每帧不同，不开是 0）, w 贴图取清楚几档（mip 偏移，负 = 清楚；不开时间抗锯齿是 0）
   pointShadowInfo: vec4f,  // 点光投影：半视野的正切, 软边, 取几次, 未用
   pointShadow: array<vec4f, ${POINT_SHADOW_MAX}>, // 深度 = x + y / 距离, 影子有多浓, 每米法线偏移
 };
@@ -500,7 +500,7 @@ fn coverage(localPos: vec3f, slot: u32, fragPos: vec2f) -> vec2f {
   }
   if (fx.z < 1.0) {
     // 4×MSAA 的 alpha-to-coverage 只有 5 档，加屏幕抖动补出更多层次
-    alpha *= saturate(fx.z + (ign(fragPos) - 0.5) * 0.25);
+    alpha *= saturate(fx.z + (ign(fragPos + frame.fxInfo.z) - 0.5) * 0.25);
   }
   return vec2f(alpha, glow);
 }
@@ -716,7 +716,7 @@ fn shadowSoft(worldPos: vec3f, n: vec3f, fragPos: vec2f) -> f32 {
 /** 在选好的那张阴影图上取圆盘的 12 个点 */
 fn shadowDisk(sp: ShadowPick, fragPos: vec2f) -> f32 {
   let r = frame.shadowParams.x * frame.env.w * frame.cascadeSoft[sp.layer];
-  let a = ign(fragPos) * 6.2831853;
+  let a = ign(fragPos + frame.fxInfo.z) * 6.2831853;
   let rot = vec2f(cos(a), sin(a));
   var sum = 0.0;
   for (var i = 0; i < 12; i++) {
@@ -916,6 +916,23 @@ fn fs(in: VsOut) -> @location(0) vec4f {
 `;
 }
 
+/**
+ * 只画动了的（时间抗锯齿用，motion.ts 的 movers）：rg 同上，b = 上一帧可用，a = 1 / 深度（和 G 缓冲比，看这个像素是不是它）。
+ * 按错开了的相机光栅化（和主遍同一批像素），位移按没错开的算。世界矩阵和上一帧一样的静态实例收成一个点，不出像素
+ */
+export function moversShader(skinned: boolean): string {
+  return motionShader(skinned)
+    .replace('info: vec4f,', 'info: vec4f,\n  raster: mat4x4f,')
+    .replace('out.clip = motion.viewProj *', 'out.now = motion.viewProj *')
+    .replace(
+      'out.now = out.clip;',
+      `out.clip = motion.raster * (modelMatrix(in, slot) * local);${skinned ? '' : `
+  let p = prevInstances[slot].world; let q = instances[slot].world;
+  if (all(p[0] == q[0]) && all(p[1] == q[1]) && all(p[2] == q[2]) && all(p[3] == q[3])) { out.clip = vec4f(2.0, 2.0, 2.0, 1.0); }`}`,
+    )
+    .replace('return vec4f((b - a) * vec2f(0.5, -0.5), motion.info.x, 1.0);', 'let ok = in.before.w > 1e-4;\n  return vec4f(select(vec2f(0.0), (b - a) * vec2f(0.5, -0.5), ok), select(0.0, motion.info.x, ok), in.clip.w);');
+}
+
 /** 运动矢量遍的背景：没画到东西的像素按"无穷远的点只跟着相机转"算 */
 export function motionBackgroundShader(): string {
   return /* wgsl */ `${MOTION_UNIFORM}
@@ -1103,7 +1120,7 @@ struct FsOut {
 fn fs(in: VsOut) -> FsOut {
   ${
     o.mask
-      ? `let texA = textureSample(baseTex, baseSampler, in.uv).a * in.alpha * material.baseColor.a;
+      ? `let texA = textureSampleBias(baseTex, baseSampler, in.uv, frame.fxInfo.w).a * in.alpha * material.baseColor.a;
   let maskAlpha = step(material.params.x, texA);`
       : 'let maskAlpha = 1.0;'
   }
@@ -1121,7 +1138,7 @@ fn fs(in: VsOut) -> FsOut {
   let edge = max(0.70710678 * 6.2831853 * 0.35 / period, 1e-3);
   a = select(saturate((t - (1.0 - a)) / edge + 0.5), a, a >= 0.999 || a <= 0.0);`
       : `// 和遮挡淡出同一种抖点：4×MSAA 的 alpha-to-coverage 只有 5 档，加屏幕抖动补出层次
-  a = select(0.0, saturate(a + (ign(in.clip.xy) - 0.5) * 0.25), a > 0.0);`
+  a = select(0.0, saturate(a + (ign(in.clip.xy + frame.fxInfo.z) - 0.5) * 0.25), a > 0.0);`
   }
   var out: FsOut;
   out.color = vec4f(mix(fc.rgb, frame.fogColor.rgb, fogAmount(in.worldPos)), a);${clip}
@@ -1163,7 +1180,7 @@ struct FsOut {
 };
 @fragment
 fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
-  lightJitter = ign(in.clip.xy);
+  lightJitter = ign(in.clip.xy + frame.fxInfo.z);
   // 需要导数的东西先在统一控制流里算完
   ${
     o.kind === 'splat'
@@ -1177,31 +1194,31 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
   let uvx = in.worldPos.zy * ts;
   let uvy = in.worldPos.xz * ts;
   let uvz = in.worldPos.xy * ts;
-  var tex = textureSample(baseTex, baseSampler, uvx) * tw.x + textureSample(baseTex, baseSampler, uvy) * tw.y + textureSample(baseTex, baseSampler, uvz) * tw.z;
+  var tex = textureSampleBias(baseTex, baseSampler, uvx, frame.fxInfo.w) * tw.x + textureSampleBias(baseTex, baseSampler, uvy, frame.fxInfo.w) * tw.y + textureSampleBias(baseTex, baseSampler, uvz, frame.fxInfo.w) * tw.z;
   // 大尺度的深浅（detailScale > 0 且 detailStrength > 0）：同一张贴图放大若干倍再取一遍，除以整张图的平均色，乘回去——
   // 近看是贴图本来的纹，远看有成片的深浅，不是一格格重复的花纹
   if (material.params5.z > 0.0 && material.params5.w > 0.0) {
     let ms = ts * material.params5.z;
-    let mac = textureSample(baseTex, baseSampler, in.worldPos.zy * ms).rgb * tw.x + textureSample(baseTex, baseSampler, in.worldPos.xz * ms).rgb * tw.y + textureSample(baseTex, baseSampler, in.worldPos.xy * ms).rgb * tw.z;
+    let mac = textureSampleBias(baseTex, baseSampler, in.worldPos.zy * ms, frame.fxInfo.w).rgb * tw.x + textureSampleBias(baseTex, baseSampler, in.worldPos.xz * ms, frame.fxInfo.w).rgb * tw.y + textureSampleBias(baseTex, baseSampler, in.worldPos.xy * ms, frame.fxInfo.w).rgb * tw.z;
     let avg = max(textureSampleLevel(baseTex, baseSampler, vec2f(0.5), 16.0).rgb, vec3f(0.02));
     tex = vec4f(tex.rgb * mix(vec3f(1.0), clamp(mac / avg, vec3f(0.35), vec3f(2.2)), min(material.params5.w, 1.0)), tex.a);
   }
-  let orm = textureSample(ormTex, baseSampler, uvx).rgb * tw.x + textureSample(ormTex, baseSampler, uvy).rgb * tw.y + textureSample(ormTex, baseSampler, uvz).rgb * tw.z;
+  let orm = textureSampleBias(ormTex, baseSampler, uvx, frame.fxInfo.w).rgb * tw.x + textureSampleBias(ormTex, baseSampler, uvy, frame.fxInfo.w).rgb * tw.y + textureSampleBias(ormTex, baseSampler, uvz, frame.fxInfo.w).rgb * tw.z;
   let ns = material.params3.x;
-  var tnx = textureSample(normalTex, baseSampler, uvx).xyz * 2.0 - 1.0;
-  var tny = textureSample(normalTex, baseSampler, uvy).xyz * 2.0 - 1.0;
-  var tnz = textureSample(normalTex, baseSampler, uvz).xyz * 2.0 - 1.0;
+  var tnx = textureSampleBias(normalTex, baseSampler, uvx, frame.fxInfo.w).xyz * 2.0 - 1.0;
+  var tny = textureSampleBias(normalTex, baseSampler, uvy, frame.fxInfo.w).xyz * 2.0 - 1.0;
+  var tnz = textureSampleBias(normalTex, baseSampler, uvz, frame.fxInfo.w).xyz * 2.0 - 1.0;
   tnx = vec3f(tnx.xy * ns + gn.zy, abs(tnx.z) * gn.x);
   tny = vec3f(tny.xy * ns + gn.xz, abs(tny.z) * gn.y);
   tnz = vec3f(tnz.xy * ns + gn.xy, abs(tnz.z) * gn.z);
   var n = normalize(tnx.zyx * tw.x + tny.xzy * tw.y + tnz.xyz * tw.z);`
       : o.kind === 'pbr'
-        ? `let tex = textureSample(baseTex, baseSampler, in.uvAo.xy);
-  let orm = textureSample(ormTex, baseSampler, in.uvAo.xy).rgb;
+        ? `let tex = textureSampleBias(baseTex, baseSampler, in.uvAo.xy, frame.fxInfo.w);
+  let orm = textureSampleBias(ormTex, baseSampler, in.uvAo.xy, frame.fxInfo.w).rgb;
   // 法线贴图：没有切线，用位置和 uv 的屏幕导数现搭一个切线坐标系。
   // 约定（format 的 MaterialData.normalTexture）：贴图的红朝 u 增大的方向、绿朝 v 增大的方向（图片的下方）。
   let gn = normalize(in.normal);
-  let tn = textureSample(normalTex, baseSampler, in.uvAo.xy).xyz * 2.0 - 1.0;
+  let tn = textureSampleBias(normalTex, baseSampler, in.uvAo.xy, frame.fxInfo.w).xyz * 2.0 - 1.0;
   let dp1 = dpdx(in.worldPos);
   let dp2 = dpdy(in.worldPos);
   let duv1 = dpdx(in.uvAo.xy);
@@ -1221,12 +1238,12 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     let inv = hand * inverseSqrt(tmax) * material.params3.x;
     n = normalize(tt * (inv * tn.x) + tb * (inv * tn.y) + gn * tn.z);
   }`
-        : `let tex = textureSample(baseTex, baseSampler, in.uvAo.xy);
+        : `let tex = textureSampleBias(baseTex, baseSampler, in.uvAo.xy, frame.fxInfo.w);
   var n = normalize(in.normal);
   // 卡通画法的法线贴图（缺省不走：材质给了 normalTexture 才把 params3.w 置 1）。切线架和 pbr 的那一段是同一套
   // （屏幕导数现搭，红朝 +u、绿朝 +v）；明暗的色阶、边缘光都照着改过的法线算，衣褶、甲片的边在色阶里出得来
   if (material.params3.w > 0.5) {
-    let tn = textureSample(normalTex, baseSampler, in.uvAo.xy).xyz * 2.0 - 1.0;
+    let tn = textureSampleBias(normalTex, baseSampler, in.uvAo.xy, frame.fxInfo.w).xyz * 2.0 - 1.0;
     let dp1 = dpdx(in.worldPos);
     let dp2 = dpdy(in.worldPos);
     let duv1 = dpdx(in.uvAo.xy);
@@ -1489,8 +1506,9 @@ const SPLAT_SAMPLE = /* wgsl */ `let gn = normalize(in.normal);
   let ca = textureSample(controlA, controlSampler, cuv);
   let cb = textureSample(controlB, controlSampler, cuv);
   let cc = textureSample(controlC, controlSampler, cuv);
-  let gdx = dpdx(wpos);
-  let gdy = dpdy(wpos);
+  let sharper = exp2(frame.fxInfo.w);
+  let gdx = dpdx(wpos) * sharper;
+  let gdy = dpdy(wpos) * sharper;
   // 交界咬得不齐：一粒粒的噪声加在量上（只在两种料都有的地方起作用）
   let bite = (vnoise2(wpos.xz * splat.misc2.x) * 0.6 + vnoise2(wpos.xz * splat.misc2.x * 2.7 + 5.1) * 0.4 - 0.5);
   var wts = array<f32, 8>(ca.x, ca.y, ca.z, ca.w, cb.x, cb.y, cb.z, cb.w);
@@ -1702,7 +1720,7 @@ fn ambientOcclusion(uv: vec2f, fragPos: vec2f) -> f32 {
   let radius = post.ao.y;
   let ruv = vec2f(frame.proj[0][0], frame.proj[1][1]) * (0.5 * radius * c);
   if (ruv.y < frame.viewport.w * 2.0) { return 1.0; }
-  let a = ign(fragPos) * 6.2831853;
+  let a = ign(fragPos + frame.fxInfo.z) * 6.2831853;
   var occ = 0.0;
   for (var i = 0; i < 10; i++) {
     let fi = f32(i) + 0.5;
@@ -1772,7 +1790,7 @@ fn contactShadow(uv: vec2f, fragPos: vec2f) -> f32 {
   if (ndl < 0.08) { return 0.0; }
   // 走多长：近处半米，远一些的地方按距离放长一点（不然一步还不到一个像素）
   let len = 0.45 + 0.02 * -p.z;
-  let j = ign(fragPos);
+  let j = ign(fragPos + frame.fxInfo.z);
   var occ = 0.0;
   for (var i = 0; i < 12; i++) {
     let t = (f32(i) + j + 0.5) / 12.0;
@@ -1803,7 +1821,7 @@ fn screenReflection(uv: vec2f, fragPos: vec2f, g: vec4f) -> vec4f {
   // 起点沿法线抬一点（免得打中自己）；步长按离相机多远起步，越走越大
   let origin = p + n * (0.02 - p.z * 0.003);
   var stepLen = max(0.04, -p.z * 0.02);
-  var t = stepLen * (0.35 + ign(fragPos));
+  var t = stepLen * (0.35 + ign(fragPos + frame.fxInfo.z));
   var prevT = 0.0;
   var hitT = -1.0;
   for (var i = 0; i < 28; i++) {
@@ -1850,7 +1868,7 @@ fn volumetric(fragPos: vec2f, vdir: vec3f, invDepth: f32) -> vec3f {
   var dist = post.volume.y;
   if (invDepth > 0.0) { dist = min(dist, (1.0 / invDepth) / max(dot(vdir, forward), 1e-3)); }
   let stepLen = dist / 16.0;
-  var t = stepLen * ign(fragPos);
+  var t = stepLen * ign(fragPos + frame.fxInfo.z);
   var lit = 0.0;
   for (var i = 0; i < 16; i++) {
     let p = frame.cameraPos.xyz + vdir * t;
@@ -2014,6 +2032,137 @@ fn fs(in: FsIn) -> @location(0) vec4f {
     color = mix(color, ink, edge);
   }
   return vec4f(color, 1.0);
+}
+`;
+
+const TAA_COMMON = /* wgsl */ `
+struct Taa {
+  reproject: mat4x4f,   // 这一帧的裁剪坐标 → 上一帧的（都没错开）
+  info: vec4f,          // xy 这一帧错开几个渲染像素, z 新的一帧占几成, w 历史可不可用
+  size: vec4f,          // 渲染分辨率, 输出分辨率
+  misc: vec4f,          // xy 深度 → 裁剪 z 的两个系数, z 裁剪几倍标准差, w 锐化
+  past: vec4f,          // 历史帧的分辨率, 放大几倍, 未用
+};
+@group(0) @binding(0) var<uniform> taa: Taa;
+// 混合都在压过的空间里做：一个很亮的点不会自己占满整个像素
+fn squash(c: vec3f) -> vec3f { return c / (1.0 + max(c.r, max(c.g, c.b))); }
+fn expand(c: vec3f) -> vec3f { return c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-3); }
+`;
+
+/** 时间抗锯齿的解析（taa.ts） */
+export const TAA_SHADER = /* wgsl */ `${TAA_COMMON}
+@group(0) @binding(1) var shadedTex: texture_2d<f32>;
+@group(0) @binding(2) var gbufTex: texture_2d<f32>;
+@group(0) @binding(3) var historyTex: texture_2d<f32>;
+@group(0) @binding(4) var motionTex: texture_2d<f32>;
+@group(0) @binding(5) var samp: sampler;
+${FULLSCREEN_VS}
+fn toY(c: vec3f) -> vec3f { return vec3f(dot(c, vec3f(0.25, 0.5, 0.25)), dot(c, vec3f(0.5, 0.0, -0.5)), dot(c, vec3f(-0.25, 0.5, -0.25))); }
+fn fromY(c: vec3f) -> vec3f { return vec3f(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
+/** 历史用双三次取（五次双线性）：每帧双线性取一次会越叠越糊 */
+fn past(uv: vec2f) -> vec3f {
+  let size = taa.past.xy;
+  let at = uv * size;
+  let c = floor(at - 0.5) + 0.5;
+  let f = at - c;
+  let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  let w3 = f * f * (-0.5 + 0.5 * f);
+  let w12 = w1 + w2;
+  let p0 = (c - 1.0) / size;
+  let p3 = (c + 2.0) / size;
+  let p12 = (c + w2 / w12) / size;
+  let k = array<f32, 5>(w12.x * w0.y, w0.x * w12.y, w12.x * w12.y, w3.x * w12.y, w12.x * w3.y);
+  var sum = squash(textureSampleLevel(historyTex, samp, vec2f(p12.x, p0.y), 0.0).rgb) * k[0];
+  sum += squash(textureSampleLevel(historyTex, samp, vec2f(p0.x, p12.y), 0.0).rgb) * k[1];
+  sum += squash(textureSampleLevel(historyTex, samp, vec2f(p12.x, p12.y), 0.0).rgb) * k[2];
+  sum += squash(textureSampleLevel(historyTex, samp, vec2f(p3.x, p12.y), 0.0).rgb) * k[3];
+  sum += squash(textureSampleLevel(historyTex, samp, vec2f(p12.x, p3.y), 0.0).rgb) * k[4];
+  return max(sum / (k[0] + k[1] + k[2] + k[3] + k[4]), vec3f(0.0));
+}
+@fragment
+fn fs(in: FsIn) -> @location(0) vec4f {
+  let last = vec2i(taa.size.xy) - 1;
+  // 错开了 J 个像素：这一帧第 i 格取到的，是没错开的画面里 i + 0.5 − J 处的东西
+  let at = in.uv * taa.size.xy + taa.info.xy;
+  let mid = vec2i(floor(at));
+  let tight = 2.29 * taa.past.z * taa.past.z;
+  var sum = vec3f(0.0);
+  var total = 0.0;
+  var m1 = vec3f(0.0);
+  var m2 = vec3f(0.0);
+  var lo = vec3f(1e9);
+  var hi = vec3f(-1e9);
+  var near = 0.0;
+  var nearAt = clamp(mid, vec2i(0), last);
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      let cell = mid + vec2i(x, y);
+      let q = clamp(cell, vec2i(0), last);
+      let c = toY(squash(max(textureLoad(shadedTex, q, 0).rgb, vec3f(0.0))));
+      let d = vec2f(cell) + 0.5 - at;
+      let w = exp(-tight * dot(d, d));
+      sum += c * w;
+      total += w;
+      m1 += c;
+      m2 += c * c;
+      lo = min(lo, c);
+      hi = max(hi, c);
+      // 位移取邻域里最近的那个表面的：轮廓跟着前面的东西走，边才不会留在原地
+      let z = textureLoad(gbufTex, q, 0).b;
+      if (z > near) { near = z; nearAt = q; }
+    }
+  }
+  // 放大时有的输出像素这一帧附近没有样：权重极小，下面少信它一点
+  let now = sum / max(total, 1e-5);
+  if (taa.info.w < 0.5) { return vec4f(expand(max(fromY(now), vec3f(0.0))), 1.0); }
+  let ndc = vec2f(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
+  // 天空：无穷远，只跟着相机转
+  let deep = select(1e5, 1.0 / near, near > 0.0);
+  let before = taa.reproject * vec4f(ndc * deep, taa.misc.x * deep + taa.misc.y, deep);
+  var was = vec2f(before.x / before.w * 0.5 + 0.5, 0.5 - before.y / before.w * 0.5);
+  let moved = textureLoad(motionTex, nearAt, 0);
+  // 动了的东西就在这个像素的最前面（多重采样的边上深度是平均过的，比它远）：用它自己的位移
+  if (moved.a > 0.0 && moved.a >= near * 0.98) { was = select(in.uv, in.uv + moved.rg, moved.b > 0.5); }
+  if (before.w <= 0.0 || any(was < vec2f(0.0)) || any(was > vec2f(1.0))) { return vec4f(expand(max(fromY(now), vec3f(0.0))), 1.0); }
+  let mean = m1 / 9.0;
+  let dev = sqrt(max(m2 / 9.0 - mean * mean, vec3f(0.0)));
+  // 几乎没动时放宽：比像素还细的东西这一帧可能一个样都没落上，裁得紧就一闪一闪
+  let speed = length((was - in.uv) * taa.size.zw);
+  let reach = taa.misc.z * mix(1.6, 1.0, saturate(speed * 2.0));
+  let boxLo = max(lo, mean - dev * reach);
+  let boxHi = min(hi, mean + dev * reach);
+  let centre = 0.5 * (boxLo + boxHi);
+  let half = 0.5 * (boxHi - boxLo) + 1e-4;
+  var h = toY(past(was));
+  // 朝中心收，不逐路夹：逐路夹会变色
+  let off = h - centre;
+  let t = abs(off / half);
+  let most = max(t.x, max(t.y, t.z));
+  if (most > 1.0) { h = centre + off / most; }
+  let a = taa.info.z * clamp(total * select(1.0, 1.35, taa.past.z > 1.01), 0.15, 1.0);
+  return vec4f(expand(max(fromY(mix(h, now, a)), vec3f(0.0))), 1.0);
+}
+`;
+
+/** 解析好的画面铺进合成结果，顺手锐化：只在邻域的明暗之间加，不出白边 */
+export const TAA_OUT_SHADER = /* wgsl */ `${TAA_COMMON}
+@group(0) @binding(1) var resolvedTex: texture_2d<f32>;
+${FULLSCREEN_VS}
+@fragment
+fn fs(in: FsIn) -> @location(0) vec4f {
+  let last = vec2i(textureDimensions(resolvedTex)) - 1;
+  let p = vec2i(in.pos.xy);
+  let raw = textureLoad(resolvedTex, p, 0).rgb;
+  if (taa.misc.w <= 0.0) { return vec4f(raw, 1.0); }
+  let c = squash(raw);
+  let n = squash(textureLoad(resolvedTex, clamp(p + vec2i(0, -1), vec2i(0), last), 0).rgb);
+  let s = squash(textureLoad(resolvedTex, clamp(p + vec2i(0, 1), vec2i(0), last), 0).rgb);
+  let w = squash(textureLoad(resolvedTex, clamp(p + vec2i(-1, 0), vec2i(0), last), 0).rgb);
+  let e = squash(textureLoad(resolvedTex, clamp(p + vec2i(1, 0), vec2i(0), last), 0).rgb);
+  let out = c + (c - 0.25 * (n + s + w + e)) * taa.misc.w;
+  return vec4f(expand(clamp(out, min(c, min(min(n, s), min(w, e))), max(c, max(max(n, s), max(w, e))))), 1.0);
 }
 `;
 
@@ -2276,6 +2425,8 @@ fn fxSample(rect: vec4f, info: vec4f, uv: vec2f, frame: f32, lod: f32) -> f32 {
 }
 `;
 
+/** 特效画在合成结果上，时间抗锯齿放大时它比 G 缓冲大：片元坐标换到 G 缓冲的格子。一样大时就是原来的格子 */
+const GBUF_AT = /* wgsl */ `fn gbufAt(p: vec2f) -> vec2i { return vec2i(p * (vec2f(textureDimensions(gbufTex)) * frame.viewport.zw)); }`;
 /** 特效遍共用：手动深度测试 + 软粒子（和已解析的 1/深度 比）+ 特效贴图 */
 /** 只要 G 缓冲、噪声和雾，不取特效图集的那一种（贴花的光照遍：第 2 组另有用处） */
 export const FX_SCREEN = /* wgsl */ `${FRAME_STRUCT}
@@ -2286,9 +2437,10 @@ export const FX_COMMON = /* wgsl */ `${FRAME_STRUCT}
 @group(1) @binding(0) var gbufTex: texture_2d<f32>;
 ${fxTexBindings(2)}
 ${NOISE}${FOG}
+${GBUF_AT}
 /** fragInvW = 片元的 1/深度。返回可见度 0..1：被场景挡住为 0，贴近场景表面处渐隐 */
 fn depthFade(fragPos: vec2f, fragInvW: f32, softness: f32) -> f32 {
-  let scene = textureLoad(gbufTex, vec2i(fragPos), 0).b;
+  let scene = textureLoad(gbufTex, gbufAt(fragPos), 0).b;
   if (scene <= 0.0) { return 1.0; }
   let sceneZ = 1.0 / scene;
   let fragZ = 1.0 / fragInvW;
@@ -2653,7 +2805,7 @@ export const SPRITE_SHADER = /* wgsl */ `${FRAME_STRUCT}
 @group(1) @binding(0) var gbufTex: texture_2d<f32>;
 @group(2) @binding(0) var spriteAtlas: texture_2d<f32>;
 @group(2) @binding(1) var spriteSampler: sampler;
-${FOG}
+${FOG}${GBUF_AT}
 struct VIn {
   @builtin(vertex_index) vertex: u32,
   @location(0) posMode: vec4f,
@@ -2706,7 +2858,7 @@ fn fs(in: VOut) -> @location(0) vec4f {
   let t = textureSampleLevel(spriteAtlas, spriteSampler, in.uv, 0.0);
   var a = t.a * in.tint.a;
   if (in.misc.y > 0.5) {
-    let scene = textureLoad(gbufTex, vec2i(in.clip.xy), 0).b;
+    let scene = textureLoad(gbufTex, gbufAt(in.clip.xy), 0).b;
     if (scene > 0.0) { a *= saturate((1.0 / scene - 1.0 / in.clip.w) / 0.05 + 0.5); }
   }
   if (a <= 0.0) { discard; }
@@ -3989,7 +4141,7 @@ struct StrandOut {
 
 @fragment
 fn fs(in: VsOut) -> StrandOut {
-  lightJitter = ign(in.clip.xy);
+  lightJitter = ign(in.clip.xy + frame.fxInfo.z);
   var out: StrandOut;
   out.gbuf = vec4f(0.0);
   // 覆盖率：细过一个像素的发丝、发梢按比例只盖住一部分采样点，盖哪几个逐像素逐根随机挑。

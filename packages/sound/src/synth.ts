@@ -1,11 +1,12 @@
 // 现场合成声音的底子：一个声卡、一条总线（带限幅），两样基本的声音——音（tone）和噪声（noise）。没有音频文件。
-// 浏览器要等人按过键、点过鼠标才许出声：第一次用到时才开声卡，之前调用不报错、只是没声。
+// 浏览器要等人按过键、点过鼠标才许出声：之前调用不报错、只是没声。
+// 建声卡要二三十毫秒：载入的时候先 prepare() 建好（停着，不出声），第一次按键那一帧就不会顿。没先建的，第一次用到时才建。
 // 音量的数是照总线 0.55 调的：0.05 轻，0.2 清楚，0.5 重。想静音或调大小：拿 open() 的第二个（总线）改 gain。
 let ctx: AudioContext | null = null;
 let bus: GainNode | null = null;
 
-/** 声卡和总线；没有声卡（测试里）是 null。人按过键、点过鼠标之后才真出声 */
-export function open(): [AudioContext, GainNode] | null {
+/** 先把声卡建好，不出声；多调几次没关系。没有声卡（测试里）是 null */
+export function prepare(): AudioContext | null {
   if (typeof AudioContext === 'undefined') return null;
   if (!ctx) {
     ctx = new AudioContext();
@@ -14,8 +15,14 @@ export function open(): [AudioContext, GainNode] | null {
     const limit = ctx.createDynamicsCompressor();
     bus.connect(limit).connect(ctx.destination);
   }
-  if (ctx.state === 'suspended') void ctx.resume();
-  return [ctx, bus!];
+  return ctx;
+}
+/** 声卡和总线；没有声卡（测试里）是 null。人按过键、点过鼠标之后才真出声 */
+export function open(): [AudioContext, GainNode] | null {
+  const c = prepare();
+  if (!c) return null;
+  if (c.state === 'suspended') void c.resume();
+  return [c, bus!];
 }
 
 export function tone(f: number, gain: number, attack: number, decay: number, at = 0, type: OscillatorType = 'sine', bend = 1): void {

@@ -36,6 +36,8 @@ export interface TouchControl {
   w: number;
   label: string;
 }
+/** 游戏自己的摆法：拿到缺省排好的一份，改位置、改大小、去掉几个都行；摇杆和瞄准的范围不归它管 */
+export type TouchArrange = (controls: readonly TouchControl[], box: TouchLayoutInput) => TouchControl[];
 export interface TouchView {
   /** 摇杆起在哪、头在哪；没按着时 active = false，x / y 是提示玩家"摇杆在这儿"的位置 */
   stick: { active: boolean; x: number; y: number; r: number; kx: number; ky: number } | null;
@@ -105,7 +107,10 @@ export class TouchPad<A extends Record<string, ActionSpec>, C extends string = s
   private readonly stickId: string | null;
   private box: TouchLayoutInput = { width: 1, height: 1 };
 
-  constructor(private readonly input: Input<A, C>) {
+  constructor(
+    private readonly input: Input<A, C>,
+    private readonly o: { arrange?: TouchArrange } = {},
+  ) {
     this.stickId = Object.entries(input.specs).find(([, s]) => s.type === 'stick' && s.touch !== false && s.pad !== 'right')?.[0] ?? null;
   }
 
@@ -121,7 +126,8 @@ export class TouchPad<A extends Record<string, ActionSpec>, C extends string = s
       const kind = s.type === 'prompt' ? 'prompt' : (s.touch ?? 'none');
       if (kind !== 'none') list.push({ id, kind, label: this.input.label(id) ?? '' });
     }
-    return layoutTouch(this.box, list);
+    const l = layoutTouch(this.box, list);
+    return this.o.arrange ? { ...l, controls: this.o.arrange(l.controls, this.box) } : l;
   }
 
   /** 手指按下；落在控件或摇杆区里返回 true（调用方据此决定还要不要交给别人） */

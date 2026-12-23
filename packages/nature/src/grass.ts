@@ -73,6 +73,8 @@ export interface GrassOptions {
   density?: number;
   /** 镜头离地多高以后全收起来（米，缺省 170） */
   ceiling?: number;
+  /** 草片一帧最多做几毫秒（缺省只按块数限）。问一次地要花不少时间（体积地形上往下找地面）、镜头又跑得快时给一个 */
+  budgetMs?: number;
 }
 
 const CHUNK = 8;
@@ -305,6 +307,7 @@ export function createGrass(r: Renderer, o: GrassOptions): Grass {
       pending = false;
       const high = eye[1] - height(eye[0], eye[2]) > (o.ceiling ?? 170); // 高空看不见草叶：全收起来
       let budget = 10;
+      const begun = performance.now(), limit = o.budgetMs ?? Infinity;
       rings.forEach((ring, which) => {
         const map = live[which]!, size = sizeOf(ring);
         const keepR = ring.radius + size * 1.5;
@@ -328,7 +331,7 @@ export function createGrass(r: Renderer, o: GrassOptions): Grass {
           }
         want.sort((a, b) => a[0] - b[0]);
         for (const [, cx, cz] of want) {
-          if (budget <= 0) {
+          if (budget <= 0 || performance.now() - begun > limit) {
             pending = true;
             break;
           }

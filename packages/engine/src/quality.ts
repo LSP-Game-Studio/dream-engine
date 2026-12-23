@@ -23,12 +23,13 @@
 //
 // 地址参数式的覆盖（qualityOverrides 从 URLSearchParams 之类的东西里读；引擎自己不读 location）：
 //   q=low|mid|high（auto 或不给 = 按设备）· sr=<像素比>（固定 3D 像素比，同时关掉动态分辨率）·
-//   rt=compact|full（硬切渲染目标：compact = 1 采样 + 紧凑 HDR，full = 4 采样 + rgba16float）· dr=0（不做动态分辨率）
+//   rt=compact|full（硬切渲染目标：compact = 1 采样 + 紧凑 HDR，full = 4 采样 + rgba16float）· dr=0（不做动态分辨率）·
+//   taa=<放大倍数>（开时间抗锯齿，1 = 不放大）| taa=0（关）
 //
 // 创建时和运行时两部分：
 //   rendererOptionsFor(p)  samples / compactHdr / maxPixelRatio，展开进 Renderer.create 的选项；只给和引擎缺省不同的，high 给 {}。
 //                          这两样创建之后不能改（管线跟着它编），之后换档也不变
-//   applyQuality(r, p, …)  像素比、阴影（开关 / 边长 / 取样）、泛光、暗角、AO、SSR、体积光、描边（档里给了才动）。只动这几样。
+//   applyQuality(r, p, …)  像素比、阴影（开关 / 边长 / 取样）、泛光、暗角、AO、SSR、体积光、描边、时间抗锯齿（档里给了才动）。只动这几样。
 //
 // applyQuality 怎么记住游戏自己的值（"基调"）：每个渲染器记两份——游戏的值（base）和上一次写进去的值（wrote）。
 //   每次套之前先读渲染器：哪一项和上一次写进去的不一样，就是游戏这期间自己改过（换场景设了新的 ao、调了泛光），
@@ -45,6 +46,7 @@
 import { ResolutionGovernor } from './governor';
 import type { GovernorConfig } from './governor';
 import type { OutlineMode } from './settings';
+import type { TaaSettings } from './taa';
 
 export type QualityLevel = 'low' | 'mid' | 'high';
 export type DeviceClass = 'phone' | 'tablet' | 'desktop';
@@ -83,6 +85,11 @@ export interface QualityProfile {
   post: QualityPost;
   /** 描边方式；null = 游戏自己设的（三档缺省都是 null，游戏可以用 createQuality 的 profiles 改某一档） */
   outline: OutlineMode | null;
+  /**
+   * 时间抗锯齿（taa.ts）：放大几倍（1–2），0 = 关；null = 游戏自己设的（三档缺省都是 null）。
+   * 手机上 3D 的分辨率压得低、远处细的东西一动就闪，给 1.4 左右
+   */
+  taa: number | null;
   /** 主遍的采样数（创建时定） */
   samples: 1 | 4;
   /** HDR 中间目标用紧凑格式（创建时定） */
@@ -108,6 +115,7 @@ export const PROFILES: Readonly<Record<QualityLevel, Readonly<ProfileBase>>> = {
     bloom: true,
     post: { vignette: true, ao: 1, ssr: 1, volumetric: 1 },
     outline: null,
+    taa: null,
     samples: 4,
     compactHdr: false,
     dynamic: false,
@@ -121,6 +129,7 @@ export const PROFILES: Readonly<Record<QualityLevel, Readonly<ProfileBase>>> = {
     bloom: false,
     post: { vignette: true, ao: 0, ssr: 0, volumetric: 0 },
     outline: null,
+    taa: null,
     samples: 1,
     compactHdr: true,
     dynamic: true,
@@ -135,6 +144,7 @@ export const PROFILES: Readonly<Record<QualityLevel, Readonly<ProfileBase>>> = {
     // 暗角不关：它在最终遍里只是几步算术，关了省不下什么；有的游戏拿它当视野的边界（圈外是黑的），关了画面的意思就变了
     post: { vignette: true, ao: 0, ssr: 0, volumetric: 0 },
     outline: null,
+    taa: null,
     samples: 1,
     compactHdr: true,
     dynamic: true,
@@ -180,6 +190,7 @@ export interface QualityOverrides {
   sr?: number | null;
   rt?: 'compact' | 'full' | null;
   dr?: boolean | null;
+  taa?: number | null;
 }
 
 /** 从地址参数读覆盖：q=low|mid|high|auto、sr=<数>、rt=compact|full、dr=0。认不得的值当没给 */
@@ -193,6 +204,9 @@ export function qualityOverrides(params: { get(name: string): string | null }): 
   const rt = params.get('rt');
   if (rt === 'compact' || rt === 'full') o.rt = rt;
   if (params.get('dr') === '0') o.dr = false;
+  const taaText = params.get('taa');
+  const taa = taaText !== null && taaText !== '' ? Number(taaText) : NaN;
+  if (Number.isFinite(taa) && taa >= 0) o.taa = taa;
   return o;
 }
 
@@ -225,6 +239,10 @@ export function pickQuality(d: DeviceInfo, o: QualityOverrides = {}, profiles: P
     p.dynamic = false;
     p.source += ' dr=0';
   }
+  if (o.taa !== undefined && o.taa !== null) {
+    p.taa = o.taa;
+    p.source += ` taa=${o.taa}`;
+  }
   return p;
 }
 
@@ -241,7 +259,8 @@ export function isInert(p: QualityProfile): boolean {
     p.post.ao >= 1 &&
     p.post.ssr >= 1 &&
     p.post.volumetric >= 1 &&
-    p.outline === null
+    p.outline === null &&
+    p.taa === null
   );
 }
 
@@ -281,6 +300,7 @@ export interface QualityTarget {
   bloom: { strength: number };
   post: { vignette: number; ao: number; ssr: number; volumetric: number };
   outline: { mode: OutlineMode };
+  taa?: TaaSettings;
 }
 
 /** 游戏自己的值（画质档压之前的） */
@@ -295,6 +315,8 @@ export interface QualityLook {
   ssr: number;
   volumetric: number;
   outline: OutlineMode;
+  /** 放大几倍，0 = 关 */
+  taa: number;
 }
 
 function readLook(r: QualityTarget): QualityLook {
@@ -309,6 +331,7 @@ function readLook(r: QualityTarget): QualityLook {
     ssr: r.post.ssr,
     volumetric: r.post.volumetric,
     outline: r.outline.mode,
+    taa: r.taa?.enabled ? r.taa.upscale : 0,
   };
 }
 
@@ -324,6 +347,10 @@ function writeLook(r: QualityTarget, v: QualityLook): void {
   if (r.post.ssr !== v.ssr) r.post.ssr = v.ssr;
   if (r.post.volumetric !== v.volumetric) r.post.volumetric = v.volumetric;
   if (r.outline.mode !== v.outline) r.outline.mode = v.outline;
+  if (r.taa && (r.taa.enabled ? r.taa.upscale : 0) !== v.taa) {
+    r.taa.enabled = v.taa > 0;
+    if (v.taa > 0) r.taa.upscale = v.taa;
+  }
 }
 
 interface LookState {
@@ -389,6 +416,7 @@ export function applyQuality(r: QualityTarget, p: QualityProfile, cssWidth: numb
     ssr: b.ssr * clamp01(p.post.ssr),
     volumetric: b.volumetric * clamp01(p.post.volumetric),
     outline: p.outline ?? b.outline,
+    taa: p.taa ?? b.taa,
   });
   s.wrote = readLook(r);
   return r.maxPixelRatio;

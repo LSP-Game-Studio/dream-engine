@@ -6,8 +6,10 @@
 //   const amb = createAmbience({ calls: [{ rate: (e) => (e.hour > 4.6 && e.hour < 7 ? 1 : 0), every: [9, 26], play: sfx.rooster }] });
 //   每帧：amb.update(dt, () => ({ hour, weather, festival: false, town: 0, trees: 0.6, water: 0, people: 0, indoors: 0, height: 0 }));
 //   一脚落地：footstep('grass', 1);
+import { later, toBuffer } from './later';
 import { type Mood, type Music, createMusic } from './music';
-import { noise, open, tone } from './synth';
+import { noise, open, prepare, tone } from './synth';
+import { LOOPS, LOOP_RATE, type Loop, loopWave } from './waves';
 
 export interface Env {
   hour: number;
@@ -51,121 +53,8 @@ export function mixOf(e: Env): Mix {
   };
 }
 
-type Loop = 'wind' | 'leaves' | 'insects' | 'water' | 'crowd' | 'rain';
-/** 一段能首尾相接的声音（秒数、怎么算每个采样） */
-function loopOf(c: BaseAudioContext, seconds: number, fill: (d: Float32Array, rate: number, rnd: () => number) => void): AudioBuffer {
-  const rate = 22050, n = Math.floor(rate * seconds), lap = Math.floor(rate * 0.6);
-  const raw = new Float32Array(n + lap);
-  let sd = 20231;
-  fill(raw, rate, () => ((sd = (Math.imul(sd, 1664525) + 1013904223) >>> 0) / 4294967296));
-  const b = c.createBuffer(1, n, rate), d = b.getChannelData(0);
-  let peak = 1e-6;
-  for (let i = 0; i < n; i++) {
-    // 开头和结尾后面多出来的那一截叠着过渡，循环的接缝听不出来
-    const k = i < lap ? i / lap : 1;
-    d[i] = i < lap ? raw[i]! * Math.sqrt(k) + raw[n + i]! * Math.sqrt(1 - k) : raw[i]!;
-    peak = Math.max(peak, Math.abs(d[i]!));
-  }
-  for (let i = 0; i < n; i++) d[i] = d[i]! / peak;
-  return b;
-}
-const FILL: Record<Loop, { seconds: number; gain: number; fill(d: Float32Array, rate: number, rnd: () => number): void }> = {
-  // 风：很低的噪声，一阵强一阵弱
-  wind: { seconds: 14, gain: 0.5, fill(d, rate, rnd) {
-    let a = 0, b = 0;
-    for (let i = 0; i < d.length; i++) {
-      const t = i / rate, gust = 0.55 + 0.25 * Math.sin((t * 2 * Math.PI) / 7) + 0.2 * Math.sin((t * 2 * Math.PI * 3) / 14 + 1.3);
-      const cut = 0.02 + 0.035 * gust;
-      a += cut * (rnd() * 2 - 1 - a);
-      b += cut * (a - b);
-      d[i] = b * gust;
-    }
-  } },
-  // 树叶：高一些的沙沙声，碎的
-  leaves: { seconds: 11, gain: 0.16, fill(d, rate, rnd) {
-    let low = 0, soft = 0, e = 0, want = 0.3;
-    for (let i = 0; i < d.length; i++) {
-      if (i % 700 === 0) want = 0.25 + 0.75 * rnd() * (0.6 + 0.4 * Math.sin((i / rate) * 1.142));
-      e += 0.0009 * (want - e);
-      const x = rnd() * 2 - 1;
-      low += 0.2 * (x - low);
-      soft += 0.45 * (x - low - soft); // 最尖的那一截磨掉，不刺耳
-      d[i] = soft * e;
-    }
-  } },
-  // 虫：三四只各有各的拍子，一串一串的短音
-  insects: { seconds: 12, gain: 0.07, fill(d, rate) {
-    for (const [f, per, pulses, amp, off] of [[4300, 0.92, 3, 1, 0], [4720, 1.31, 5, 0.6, 0.4], [3900, 0.6, 2, 0.45, 0.21], [5200, 2.4, 14, 0.35, 0.9]] as const)
-      for (let i = 0; i < d.length; i++) {
-        const t = i / rate + off, k = t % per, w = 0.034, p = Math.floor(k / w);
-        if (p < pulses) d[i]! += amp * Math.sin(2 * Math.PI * f * t) * Math.sin((Math.PI * (k - p * w)) / w) ** 2;
-      }
-  } },
-  // 水：轻轻的底噪上一粒一粒的水泡（往上滑的短正弦）
-  water: { seconds: 10, gain: 0.2, fill(d, rate, rnd) {
-    let a = 0, b = 0;
-    for (let i = 0; i < d.length; i++) {
-      const x = rnd() * 2 - 1;
-      a += 0.16 * (x - a);
-      b += 0.03 * (x - b);
-      d[i] = (a - b) * 0.22;
-    }
-    for (let q = 0; q < 330; q++) {
-      const s = Math.floor(rnd() * d.length), f = 380 + 1100 * rnd() ** 2, len = Math.floor(rate * (0.02 + 0.05 * rnd())), amp = 0.12 + 0.5 * rnd() ** 3;
-      let ph = 0;
-      for (let i = 0; i < len && s + i < d.length; i++) {
-        const u = i / len;
-        ph += (2 * Math.PI * f * (1 + 0.5 * u)) / rate;
-        d[s + i]! += amp * Math.sin(ph) * Math.exp(-4 * u) * Math.min(1, u * 20);
-      }
-    }
-  } },
-  // 人声：十几个人各说各的，听得出是人在说话、听不出说什么（锯齿波过两个共振峰，按音节开合）
-  crowd: { seconds: 13, gain: 0.24, fill(d, rate, rnd) {
-    for (let v = 0; v < 15; v++) {
-      const high = rnd() < 0.4, base = high ? 190 + 60 * rnd() : 105 + 40 * rnd(), amp = 0.35 + 0.65 * rnd();
-      let ph = rnd(), i = Math.floor(rnd() * rate * 1.5);
-      const z = [0, 0, 0, 0];
-      while (i < d.length) {
-        // 一句话几个字，说完停一停
-        const words = 3 + Math.floor(rnd() * 7);
-        for (let w = 0; w < words && i < d.length; w++) {
-          const len = Math.floor(rate * (0.13 + 0.12 * rnd())), f0 = base * (0.88 + 0.3 * rnd()), slide = 0.88 + 0.24 * rnd();
-          const F = [300 + 520 * rnd(), 900 + 1300 * rnd()], R = 0.965;
-          for (let k = 0; k < len && i < d.length; k++, i++) {
-            const u = k / len;
-            ph = (ph + (f0 * (1 + (slide - 1) * u)) / rate) % 1;
-            const x = (2 * ph - 1) * 0.25 + (rnd() * 2 - 1) * 0.05;
-            let y = 0;
-            for (let q = 0; q < 2; q++) {
-              const o = x + 2 * R * Math.cos((2 * Math.PI * F[q]!) / rate) * z[q * 2]! - R * R * z[q * 2 + 1]!;
-              z[q * 2 + 1] = z[q * 2]!;
-              z[q * 2] = o;
-              y += o * (q ? 0.45 : 1);
-            }
-            d[i]! += y * amp * Math.sin(Math.PI * Math.min(1, u * 1.02)) ** 0.7 * 0.05;
-          }
-        }
-        i += Math.floor(rate * (0.4 + 1.8 * rnd()));
-      }
-    }
-  } },
-  // 雨：密的沙声，上面零星的雨点打在瓦上、石头上
-  rain: { seconds: 9, gain: 0.3, fill(d, rate, rnd) {
-    let low = 0;
-    for (let i = 0; i < d.length; i++) {
-      const x = rnd() * 2 - 1;
-      low += 0.22 * (x - low);
-      d[i] = (x - low * 0.8) * 0.2;
-    }
-    for (let q = 0; q < 1500; q++) {
-      const s = Math.floor(rnd() * d.length), f = 900 + 2600 * rnd(), len = Math.floor(rate * 0.012), amp = 0.6 * rnd() ** 3;
-      for (let i = 0; i < len && s + i < d.length; i++) d[s + i]! += amp * Math.sin((2 * Math.PI * f * i) / rate) * Math.exp((-6 * i) / len);
-    }
-  } },
-};
 /** 某一条循环的声音（自检时也拿它离线渲染） */
-export const loopBuffer = (c: BaseAudioContext, k: Loop): AudioBuffer => loopOf(c, FILL[k].seconds, FILL[k].fill);
+export const loopBuffer = (c: BaseAudioContext, k: Loop): AudioBuffer => toBuffer(c, [loopWave(k)], LOOP_RATE);
 
 export type Ground = 'grass' | 'dirt' | 'stone' | 'wood' | 'tile' | 'water' | 'snow';
 /** 一脚下去：什么地面、多重（走 0.6，跑 1） */
@@ -254,6 +143,7 @@ export function createAmbience(opt: AmbienceOptions = {}): Ambience {
     const v = localStorage.getItem(KEY);
     if (v === 'nature' || v === 'off') listen = v;
   } catch { /* 不让存就每次从头 */ }
+  prepare(); // 趁载入把声卡建好，第一次按键那一帧不顿
   let armed = false, music: Music | null = null, due = 0, mix: Mix | null = null;
   const loops = new Map<Loop, GainNode>();
   const wait = { bird: 1, frog: 2, thunder: 14 };
@@ -291,18 +181,22 @@ export function createAmbience(opt: AmbienceOptions = {}): Ambience {
         due = 0.3;
         env = ask();
         mix = mixOf(env);
-        // 循环的声音一次做一条（做一条十几到几十毫秒，别挤在一帧里），用得着的先做
-        const next = building.findIndex((k) => mix![k] > 0.01);
-        if (next >= 0) {
-          const k = building.splice(next, 1)[0]!, s = c.createBufferSource(), g = c.createGain();
-          s.buffer = loopBuffer(c, k);
-          s.loop = true;
-          g.gain.value = 0;
-          s.connect(g).connect(out);
-          s.start();
-          loops.set(k, g);
+        // 循环的声音用得着才做：后台线程算好了再接上，一条要算几十到一百多毫秒，当场算画面会顿一下
+        for (let i = building.length - 1; i >= 0; i--) {
+          const k = building[i]!;
+          if (mix[k] <= 0.01) continue;
+          building.splice(i, 1);
+          void later({ what: 'loop', loop: k }).then((w) => {
+            const s = c.createBufferSource(), g = c.createGain();
+            s.buffer = toBuffer(c, w, LOOP_RATE);
+            s.loop = true;
+            g.gain.value = 0;
+            s.connect(g).connect(out);
+            s.start();
+            loops.set(k, g);
+          });
         }
-        for (const [k, g] of loops) g.gain.setTargetAtTime(listen === 'off' ? 0 : mix[k] * FILL[k].gain, c.currentTime, 0.7);
+        for (const [k, g] of loops) g.gain.setTargetAtTime(listen === 'off' ? 0 : mix[k] * LOOPS[k].gain, c.currentTime, 0.7);
       }
       if (opt.music !== false) {
         music ??= createMusic(c, out);

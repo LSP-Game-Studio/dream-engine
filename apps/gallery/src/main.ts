@@ -18,10 +18,12 @@ export interface PageContext {
  *   ratio=1.5   3D 的像素比上限（缺省 2；小于设备像素比 = 降分辨率渲染）
  *   compress=1  贴图块压缩
  *   passes=1    显卡时间按遍拆开量（renderer.stats.gpuPassMs）
+ *   taa=1.5     时间抗锯齿，数字是放大几倍（1 = 不放大）；缺省关
  *   depth=0     阴影遍、外壳描边遍不用精简顶点（对照用；缺省用）
  */
-export function rendererOptions(params: URLSearchParams): { samples: 1 | 4; compactHdr: boolean; maxPixelRatio?: number; compressTextures: boolean; passTiming: boolean; depthStreams: boolean } {
+export function rendererOptions(params: URLSearchParams): { samples: 1 | 4; compactHdr: boolean; maxPixelRatio?: number; compressTextures: boolean; passTiming: boolean; depthStreams: boolean; taa?: { enabled: true; upscale: number } } {
   const ratio = Number(params.get('ratio') ?? '');
+  const taa = Number(params.get('taa') ?? '');
   return {
     samples: params.get('samples') === '1' ? 1 : 4,
     compactHdr: params.get('compact') === '1',
@@ -29,6 +31,7 @@ export function rendererOptions(params: URLSearchParams): { samples: 1 | 4; comp
     compressTextures: params.get('compress') === '1',
     passTiming: params.get('passes') === '1',
     depthStreams: params.get('depth') !== '0',
+    ...(taa > 0 ? { taa: { enabled: true as const, upscale: taa } } : {}),
   };
 }
 

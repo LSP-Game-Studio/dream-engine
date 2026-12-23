@@ -9,4 +9,4 @@ export type { PadButton, PadFrame, PadSnapshot, PadStyle } from './pad';
 export { PadPointer, nearest } from './pointer';
 export type { PointerOut, Rect } from './pointer';
 export { TouchPad, layoutTouch } from './touch';
-export type { Insets, TouchControl, TouchLayoutInput, TouchView } from './touch';
+export type { Insets, TouchArrange, TouchControl, TouchLayoutInput, TouchView } from './touch';

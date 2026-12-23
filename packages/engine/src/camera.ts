@@ -25,6 +25,8 @@ export class TopDownCamera {
   pitch = (52 * Math.PI) / 180;
   /** 偏航：绕 Y 轴，弧度。0 时相机在目标的 +Z 一侧，屏幕右 = +X，屏幕下 = +Z */
   yaw = 0;
+  /** 侧倾，弧度：正的 = 画面往左歪（相机往右倾）。飞行、挨打时用；缺省 0 */
+  roll = 0;
   /** 相机到注视点的距离，米 */
   distance = 24;
   /** 垂直视场角，弧度 */
@@ -54,6 +56,7 @@ export class TopDownCamera {
     // 正俯视时 up 不能和视线共线，改用屏幕上方向
     const up: Vec3 = cp < 1e-4 ? [-Math.sin(this.yaw), 0, -Math.cos(this.yaw)] : [0, 1, 0];
     mat4.lookAt(this.position, t, up, this.view);
+    if (this.roll !== 0) mat4.multiply(mat4.rotationZ(this.roll), this.view, this.view);
     mat4.inverse(this.view, this.invView);
     mat4.perspective(this.fov, aspect, this.near, this.far, this.proj);
     // 震屏：在裁剪空间平移，不影响深度和透视

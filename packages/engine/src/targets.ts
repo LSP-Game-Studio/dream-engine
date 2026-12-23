@@ -17,6 +17,11 @@ export interface Targets {
   hdr: GPUTextureView;
   gbuf: GPUTextureView;
   composite: GPUTextureView;
+  /** 合成结果、泛光、扭曲、局部曝光、特效按它（缺省和 width / height 一样；时间抗锯齿放大时更大） */
+  outWidth: number;
+  outHeight: number;
+  /** 时间抗锯齿开着时合成遍画在这里（渲染分辨率），解析完才铺进 composite；没开是 null */
+  shaded: GPUTextureView | null;
   textures: GPUTexture[];
   compositeGroup: GPUBindGroup;
   finalGroup: GPUBindGroup;
@@ -58,7 +63,11 @@ export function createTargets(
   w: number,
   h: number,
   formats: TargetFormats,
+  /** 时间抗锯齿开着：输出多大 */
+  temporal: { width: number; height: number } | null = null,
 ): Targets {
+  const outW = temporal?.width ?? w;
+  const outH = temporal?.height ?? h;
   const make = (label: string, format: GPUTextureFormat, sampleCount: number): GPUTexture =>
     device.createTexture({
       label,
@@ -77,10 +86,12 @@ export function createTargets(
   const msaaColor = multi ? make('msaa-color', formats.color, formats.samples) : null;
   const msaaGbuf = multi ? make('msaa-gbuf', formats.gbuf, formats.samples) : null;
   const msaaDepth = make(multi ? 'msaa-depth' : 'depth', DEPTH_FORMAT, formats.samples);
-  const composite = make('composite', formats.composite, 1);
+  const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+  const composite = device.createTexture({ label: 'composite', size: [outW, outH], format: formats.composite, usage });
+  const shaded = temporal ? make('shaded', formats.composite, 1) : null;
   const distort = device.createTexture({
     label: 'distort',
-    size: [Math.max(1, w >> 1), Math.max(1, h >> 1)],
+    size: [Math.max(1, outW >> 1), Math.max(1, outH >> 1)],
     format: DISTORT_FORMAT,
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
   });
@@ -102,8 +113,8 @@ export function createTargets(
   // 泛光的各级：半分辨率起，每级减半；太小的级不要
   const bloomTextures: GPUTexture[] = [];
   const bloomViews: GPUTextureView[] = [];
-  let bw = w;
-  let bh = h;
+  let bw = outW;
+  let bh = outH;
   for (let i = 0; i < BLOOM_LEVELS; i++) {
     bw = Math.max(1, bw >> 1);
     bh = Math.max(1, bh >> 1);
@@ -128,7 +139,7 @@ export function createTargets(
       ],
     });
   const localTextures = [0, 1].map((i) =>
-    device.createTexture({ label: `local-${i}`, size: [Math.max(1, w >> 3), Math.max(1, h >> 3)], format: LOCAL_FORMAT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }),
+    device.createTexture({ label: `local-${i}`, size: [Math.max(1, outW >> 3), Math.max(1, outH >> 3)], format: LOCAL_FORMAT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }),
   );
   const local: [GPUTextureView, GPUTextureView] = [localTextures[0]!.createView(), localTextures[1]!.createView()];
   return {
@@ -140,7 +151,10 @@ export function createTargets(
     hdr: hdrView,
     gbuf: gbufView,
     composite: compositeView,
-    textures: [...(msaaColor !== null ? [msaaColor] : []), ...(msaaGbuf !== null ? [msaaGbuf] : []), msaaDepth, hdr, gbuf, composite, distort, ...bloomTextures, ...localTextures],
+    outWidth: outW,
+    outHeight: outH,
+    shaded: shaded !== null ? shaded.createView() : null,
+    textures: [...(msaaColor !== null ? [msaaColor] : []), ...(msaaGbuf !== null ? [msaaGbuf] : []), msaaDepth, hdr, gbuf, composite, ...(shaded !== null ? [shaded] : []), distort, ...bloomTextures, ...localTextures],
     compositeGroup: postGroup('composite', hdrView, gbufView),
     // 最终遍的第二张贴图是泛光的第 0 级（没开泛光时它是全黑的，强度也是 0）
     finalGroup: postGroup('final', compositeView, bloomViews[0]!),

@@ -56,6 +56,8 @@ export type { MaterialOptions, MaterialShading, MeshPart, Model, Texture } from 
 export { Instance, SkinnedInstance } from './instance';
 export type { InstanceOptions, SkinnedInstanceOptions } from './instance';
 export { defaultSkylight } from './skylight';
+export { defaultCloudSea } from './cloudsea';
+export type { CloudSea } from './cloudsea';
 export type { SkylightSettings } from './skylight';
 export { COMPACT_HDR_FORMAT, MAX_MATERIAL_KINDS, pickTargetFormats, targetBytesPerPixel } from './settings';
 export type { TargetFormats } from './settings';
@@ -202,6 +204,8 @@ export { CODEC_VERSION, cacheKey, fingerprint, runJob } from './texjob';
 export type { CachedTex, TexEnv, TexJob, TexResult } from './texjob';
 export { blockBytes, blockTextureFormat } from './resources';
 export { MOTION_FORMAT } from './motion';
+export { defaultTaa } from './taa';
+export type { TaaSettings } from './taa';
 
 // 图片字节上的小工具：编 PNG、给透明处垫底色、贴图取色
 export { bleedAlpha, bleedPixels, colorSampler, encodePng } from './pixels';
