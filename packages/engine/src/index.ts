@@ -60,7 +60,7 @@ export { defaultCloudSea } from './cloudsea';
 export type { CloudSea } from './cloudsea';
 export type { SkylightSettings } from './skylight';
 export { COMPACT_HDR_FORMAT, MAX_MATERIAL_KINDS, pickTargetFormats, targetBytesPerPixel } from './settings';
-export type { TargetFormats } from './settings';
+export type { MeshFeature, TargetFormats } from './settings';
 export type {
   BloomSettings,
   FogSettings,

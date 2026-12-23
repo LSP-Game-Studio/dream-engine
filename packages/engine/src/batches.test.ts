@@ -43,11 +43,12 @@ const boxPlanes = (x: number, z: number, r: number): Float32Array =>
     new Float32Array(24),
   );
 
-function scene(seed: number, swapped = 0.3) {
+function scene(seed: number, swapped = 0.3, samples = 4) {
   const rnd = random(seed), pick = <T>(a: readonly T[]): T => a[Math.floor(rnd() * a.length)]!;
   let pipeId = 0;
   const pipeIds = new Map<string, object>();
   const pipes = {
+    formats: { samples },
     meshPipeline: (...k: unknown[]) => {
       const key = k.join();
       let e = pipeIds.get(key);
@@ -69,7 +70,7 @@ function scene(seed: number, swapped = 0.3) {
     const own = rnd() < swapped ? mesh.parts.map((q, i) => (i === 0 ? pick(materials) : q.material)) : undefined;
     const sil = odd && rnd() < 0.3;
     const t = { at: -1, slot, mesh, materials: own ?? mesh.parts.map((q) => q.material), hull, visible: rnd() < 0.9, castShadow: rnd() < 0.8, views: rnd() < 0.8 ? 0xff : Math.floor(rnd() * 32), late: odd && (sil || rnd() < 0.5), mover: odd && rnd() < 0.5, silhouette: sil, silhouetteOver: sil && rnd() < 0.4, ghost: odd && !sil && rnd() < 0.2 ? {} : null, fade: odd ? pick([0, 0.5, 1, 1]) : 1, dissolve: odd ? pick([0, 0.4, 1]) : 0 } as Thing;
-    t.plain = !t.late && !t.mover && !t.silhouette && !t.ghost && t.fade >= 1 && t.dissolve < 1;
+    t.plain = !t.late && !t.mover && !t.silhouette && !t.ghost && t.fade >= 1 && t.dissolve <= 0;
     t.kind = set.retainKind(mesh, own, hull);
     // 挨着加进来的挨在一起：一部分整组落在视锥里头，一部分压着边，一部分全在外面
     const cx = (Math.floor(things.length / 64) % 9) * 40 - 160;
@@ -103,8 +104,8 @@ function scene(seed: number, swapped = 0.3) {
 }
 
 describe('批次', () => {
-  it.each([['杂的', 11, 0], ['有成片一个样的', 12, 14], ['有成片一个样的，都不换材质', 13, 14]] as const)('每一遍画出来的槽位，和一个个实例判出来的一样；跳过的级联一个都不画（%s）', (_, seed, groves) => {
-    const w = scene(seed, seed === 13 ? 0 : 0.3);
+  it.each([['杂的', 11, 0, 4], ['有成片一个样的', 12, 14, 4], ['有成片一个样的，都不换材质', 13, 14, 4], ['主遍 1 采样：溶解中的走淡出那一列', 11, 0, 1]] as const)('每一遍画出来的槽位，和一个个实例判出来的一样；跳过的级联一个都不画（%s）', (_, seed, groves, samples) => {
+    const w = scene(seed, seed === 13 ? 0 : 0.3, samples);
     for (let i = 0; i < groves; i++) w.grove();
     for (let i = 0; i < 900; i++) w.add();
     let table = new Uint32Array(8), used = 0, drawnTotal = 0;
@@ -135,8 +136,8 @@ describe('批次', () => {
           }
           if (t.dissolve >= 1) return;
           if (inCam && t.fade > 0) {
-            const top = t.silhouetteOver && t.fade >= 1;
-            const col = top ? 'top' : t.fade < 1 || m.decal ? 'fade' : t.late ? 'late' : 'main';
+            const soft = t.fade < 1 || (samples === 1 && t.dissolve > 0), top = t.silhouetteOver && !soft;
+            const col = top ? 'top' : soft || m.decal ? 'fade' : t.late ? 'late' : 'main';
             put(col, t, i);
             if (top) put('silhouetteTop', t, i);
             else if (t.silhouette) put('silhouette', t, i);
@@ -205,7 +206,7 @@ describe('剔除：点光的六面', () => {
     const N = 900, SUNS = 1, LIGHTS = 2, cascades = SUNS + LIGHTS * POINT_SHADOW_FACES;
     let sd = 7;
     const rnd = (): number => ((sd = (Math.imul(sd, 1664525) + 1013904223) >>> 0) / 4294967296);
-    const set = new BatchSet({ meshPipeline: () => ({ id: 0 }) } as never, {} as never, {} as never);
+    const set = new BatchSet({ formats: { samples: 4 }, meshPipeline: () => ({ id: 0 }) } as never, {} as never, {} as never);
     const material = { id: 1, kind: 'pbr', mask: false, doubleSided: false, decal: false, castShadow: true }, mesh = { id: 1, skinned: false, parts: [{ material }] };
     const kind = set.retainKind(mesh as never, undefined, false);
     const list = new InstanceList(), spheres = new Float32Array(N * 4), data = new Float32Array(N * INSTANCE_FLOATS);

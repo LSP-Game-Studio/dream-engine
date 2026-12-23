@@ -445,6 +445,7 @@ export class Renderer {
       depthStreams: options.depthStreams ?? true,
       motionVectors: options.motionVectors ?? false,
       passTiming: options.passTiming ?? false,
+      omit: options.omit ?? [],
       taa: this.taa,
     };
     const blockFormat = this.options.compressTextures ? pickBlockFormat(device.features) : null;
@@ -466,7 +467,7 @@ export class Renderer {
       this.reportError(`显卡设备丢失（${info.reason || '未知原因'}）：${info.message}。请刷新页面。`);
     });
 
-    this.pipes = new Pipelines(gpu, this.stats, this.warmCounter, (message) => this.reportError(message), this.targetFormats);
+    this.pipes = new Pipelines(gpu, this.stats, this.warmCounter, (message) => this.reportError(message), this.targetFormats, new Set(this.options.omit));
     this.batches = new BatchSet(this.pipes, this.stats, this.outline);
     this.waterGpu = new WaterGpu(device, this.water, this.pipes, this.warmCounter);
     this.strands = new StrandsGpu(device, this.pipes);

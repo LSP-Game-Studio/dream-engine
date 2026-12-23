@@ -1,4 +1,5 @@
 import { STRAND_BONES } from './strands';
+import type { MeshFeature } from './settings';
 import { MAX_RIPPLES, WAVES } from './water';
 
 // 全部 WGSL。着色器变体靠字符串拼接：按（遍, 材质种类, 是否蒙皮, 是否透明裁剪）生成源码。
@@ -30,6 +31,8 @@ export interface MeshShaderOptions {
    * 'discard' = 主遍只有 1 个采样时用，按屏幕上的抖点丢像素（透明度 = 留下的比例），边上的噪点由最终遍的 FXAA 抹
    */
   coverage?: 'a2c' | 'discard';
+  /** 这几样不编进主遍的着色器（创建选项 omit，见 settings.ts）。缺省一样不少 */
+  omit?: ReadonlySet<MeshFeature>;
 }
 
 /** 同时生效的点光个数上限（一块存储缓冲里的数组；一场灯会的量） */
@@ -973,6 +976,8 @@ export function meshShader(o: MeshShaderOptions): string {
   // 门槛是 2 × 2 的有序抖动（0.125 / 0.375 / 0.625 / 0.875），和 4 采样的 alpha-to-coverage 一样是 5 档：
   // 不透明度 ≥ 0.875 的一个像素都不丢（贴图边缘、接近不透明的料子不起麻点），半透明的是规整的小格子、最终遍的 FXAA 抹得匀。
   // 原来用逐像素的白噪声当门槛：0.9 的不透明度也丢掉一成像素，整个人身上一层颗粒（Pixel 9a 上武侠梦的城镇看得很清楚）
+  // 不要的功能把条件写死成 false：编译器整段去掉（连同里面的 discard），运行时的判断去不掉
+  const when = (feature: MeshFeature, cond: string): string => (o.omit?.has(feature) ? 'false' : cond);
   const clip =
     o.coverage === 'discard'
       ? '\n  {\n    let cx = u32(in.clip.x) & 1u;\n    let cy = u32(in.clip.y) & 1u;\n    if (out.color.a < (f32((cx ^ cy) * 2u + cy) + 0.5) * 0.25) { discard; }\n  }'
@@ -1284,7 +1289,7 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     o.kind === 'pbr3'
       ? `// 按噪声分层（params6.y > 0）：几种料共用一张网格，各画各的一份；顶点的 uv 是这种料在 0..1 里占的一段 [x, y)，
   // 噪声落在这一段里的像素才归它。相邻两种料的段首尾相接，所以不重不漏，交界是噪声的形状而不是网格的格子
-  if (material.params6.y > 0.0) {
+  if (${when('layers', 'material.params6.y > 0.0')}) {
     let lp = in.worldPos.xz * material.params6.y;
     // 细颗粒的抖动：交界处半米来宽，两种料一粒一粒地互相掺进去，不是一条干净的硬边（只看世界坐标，各层算出来一样）
     let grain = (vnoise2(in.worldPos.xz * 7.3) * 0.55 + vnoise2(in.worldPos.xz * 19.1 + 3.7) * 0.45 - 0.5) * 0.42;
@@ -1299,7 +1304,7 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
   ${
     o.kind === 'pbr'
       ? `// 细节纹理（params5.y > 0 才算）：一格小到七个像素以下开始淡、两个半像素时没了（起伏比格子细，淡晚了高光会闪成一片沙）；起伏的深浅按一格在世界里多大来定，贴图铺得密还是疏坡度都一样
-  if (material.params5.y > 0.5) {
+  if (${when('detail', 'material.params5.y > 0.5')}) {
     let dd = in.uvAo.xy * material.params5.z;
     let dAmt = (1.0 - smoothstep(0.14, 0.42, max(fwidth(dd.x), fwidth(dd.y)))) * material.params5.w;
     let dh = detailHeight(dd, material.params5.y);
@@ -1331,7 +1336,7 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
   var wetK = 0.0;
   var snowK = 0.0;
   var puddle = 0.0;
-  if (frame.weather.x + frame.weather.y > 0.0) {
+  if (${when('weather', 'frame.weather.x + frame.weather.y > 0.0')}) {
     // 树叶的卡片：雪薄一点，也不发亮；从底下往上看到的是叶背，没有雪
     let card = ${o.mask ? '0.5' : '1.0'};
     // 贴在地上的贴花（车辙、落叶、踩出来的路）：雪被踩化了，露出来一大半
@@ -1363,7 +1368,7 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
       n = normalize(mix(n, vec3f(rip.x * calm, 1.0, rip.y * calm), saturate(puddle * 4.0)));
       base *= 1.0 - 0.78 * puddle;
     }
-  }${o.kind === 'splat' ? SPLAT_WET : ''}`
+  }${o.kind === 'splat' && !o.omit?.has('weather') ? SPLAT_WET : ''}`
       : ''
   }
 
@@ -1420,21 +1425,21 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     }
     color += (diffuse * hemi + fr * envRadiance(reflect(-v, n), rough) * ${o.skinned ? 'material.params2.w' : 'max(material.params2.w, max(puddle, wetK * 0.5))'}) * ao;
     // 皮肤的透光（params6.x > 0 才算）：明暗交界往暗处多渗一截，渗过去的那一截偏红
-    if (material.params6.x > 0.0 && !leaf) {
+    if (${when('skin', 'material.params6.x > 0.0 && !leaf')}) {
       let ndlS = dot(n, frame.lightDir.xyz);
       let wrapS = saturate((ndlS + 0.45) / 1.45);
       let seep = max(wrapS * wrapS - saturate(ndlS), 0.0);
       color += diffuse * vec3f(1.0, 0.32, 0.2) * frame.lightColor.rgb * (seep * material.params6.x * 0.3183 * shadowSoft(in.worldPos, n, in.clip.xy));
     }
     // 布料的绒面（params4.x > 0 才算）：主光一份，环境光按掠射角补一圈
-    if (material.params4.x > 0.0) {
+    if (${when('sheen', 'material.params4.x > 0.0')}) {
       let sheenCol = mix(vec3f(1.0), base, 0.5) * material.params4.x;
       let sr = clamp(material.params4.y, 0.1, 1.0);
       color += sheenCol * frame.lightColor.rgb * (sheenDirect(n, v, frame.lightDir.xyz, sr) * shadowSoft(in.worldPos, n, in.clip.xy));
       color += sheenCol * hemi * (pow(1.0 - nv, 3.0) * ao * 0.5);
     }
     // 发丝的高光（params4.z > 0 才算）：发丝的方向取"往下垂"在表面上的那一份（没有发流贴图时的近似）
-    if (material.params4.z > 0.0) {
+    if (${when('hair', 'material.params4.z > 0.0')}) {
       var down = vec3f(0.0, -1.0, 0.0);
       ${o.kind === 'pbr' ? 'if (material.params5.x > 0.5 && material.params5.x < 1.5 && tmax > 1e-30) { down = tb * inverseSqrt(tmax); }' : ''}
       let tRaw = down - n * dot(down, n);
@@ -1446,11 +1451,11 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     color += material.color2.rgb;
     // 屏幕空间反射的量：越光滑、越斜着看越多（合成遍按它把反射到的画面加上来）
     let mirror = ${o.skinned ? 'material.params3.z' : 'max(material.params3.z, max(wetK * saturate(n.y) * 0.5, puddle))'};
-    if (mirror > 0.0) {
+    if (${when('mirror', 'mirror > 0.0')}) {
       let gloss = 1.0 - rough;
       reflectAmt = mirror * gloss * gloss * max(fr.r, max(fr.g, fr.b)) * ao * (1.0 - fogAmount(in.worldPos));
     }
-    ${o.skinned ? '' : '// 水洼：用映出来的画面换掉这里的颜色（1 以上 = 替换，和水面一样），不是往上加\n    if (puddle > 0.05) { reflectAmt = 1.0 + ' + (o.kind === 'splat' ? '0.3' : '0.72') + ' * puddle * (1.0 - fogAmount(in.worldPos)); }'}
+    ${o.skinned || o.omit?.has('weather') ? '' : '// 水洼：用映出来的画面换掉这里的颜色（1 以上 = 替换，和水面一样），不是往上加\n    if (puddle > 0.05) { reflectAmt = 1.0 + ' + (o.kind === 'splat' ? '0.3' : '0.72') + ' * puddle * (1.0 - fogAmount(in.worldPos)); }'}
   }`
       : `if (material.params.z < 0.5) {
     // 明暗分界的笔触起伏：噪声跟着物体走（蒙皮网格用静止姿势的位置）

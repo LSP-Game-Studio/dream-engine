@@ -6,7 +6,7 @@ import { DISTORT_INSTANCE_FLOATS } from './distort';
 import { FX_MESH_VERTEX_FLOATS } from './fxmesh';
 import { DECAL_INSTANCE_FLOATS, DECAL_LIGHT_SHADER, DECAL_SHADER, FX_MESH_INSTANCE_FLOATS, FX_MESH_SHADER, MARK_LATE_SHADER } from './fxshaders';
 import { DECAL_LAYER_FORMAT, DEPTH_FORMAT, DISTORT_FORMAT, LOCAL_FORMAT, SHADOW_FORMAT } from './settings';
-import type { TargetFormats } from './settings';
+import type { MeshFeature, TargetFormats } from './settings';
 import {
   BAR_INSTANCE_FLOATS,
   BAR_SHADER,
@@ -115,6 +115,8 @@ export class Pipelines {
     private readonly reportError: (message: string) => void,
     /** 渲染目标的格式和主遍的采样数（创建时定）：主遍、合成遍、泛光的管线都照它编 */
     readonly formats: TargetFormats,
+    /** 主遍的着色器里不编的功能（创建选项 omit） */
+    private readonly omit: ReadonlySet<MeshFeature> = new Set(),
   ) {
     const device = gpu.device;
     this.device = device;
@@ -300,8 +302,12 @@ export class Pipelines {
     writeGbuf = true,
     decal = false,
   ): PipelineEntry {
-    const variant = `${pass}:${kind}:${skinned ? 'skinned' : 'static'}:${mask ? 'mask' : 'opaque'}${decal ? ':soft' : ''}`;
     const F = this.formats;
+    // 1 采样时不透明的、写法线缓冲的那一条（主遍的 main / late / top）里不留 discard：手机和平板的显卡靠"先剔掉被挡住的像素"省力，
+    // 着色器里只要有 discard，这一招对它就不管用，被挡住的墙和地面照样算一遍光（iPad Air 4 上一帧多 5.5 毫秒）。
+    // 淡出、溶解中的实例另走 fade 那一列（batches.ts），那一条照旧按抖点丢
+    const whole = pass === 'main' && !mask && !decal && writeGbuf && F.samples === 1;
+    const variant = `${pass}:${kind}:${skinned ? 'skinned' : 'static'}:${mask ? 'mask' : 'opaque'}${decal ? ':soft' : ''}${whole ? ':whole' : ''}`;
     // 4 采样：透明度转覆盖率（镂空、溶解、淡出、细线）；1 采样没有这一招，着色器里改成按屏幕抖点丢像素
     const multisample: GPUMultisampleState = F.samples > 1 ? { count: F.samples, alphaToCoverageEnabled: true } : { count: 1 };
     const key = `${variant}:${doubleSided ? 'two-sided' : 'one-sided'}${writeGbuf ? '' : ':no-gbuf'}${decal ? ':decal' : ''}`;
@@ -310,7 +316,7 @@ export class Pipelines {
     const entry: PipelineEntry = { id: this.pipelines.size, pipeline: null };
     this.pipelines.set(key, entry);
 
-    const module = this.shaderModule(variant, meshShader({ pass, kind, skinned, mask, soft: decal, coverage: decal || F.samples > 1 ? 'a2c' : 'discard' }));
+    const module = this.shaderModule(variant, meshShader({ pass, kind, skinned, mask, soft: decal, coverage: decal || whole || F.samples > 1 ? 'a2c' : 'discard', omit: this.omit }));
     const buffers = skinned ? VERTEX_LAYOUT_SKINNED : VERTEX_LAYOUT_STATIC;
     const layout = this.pipelineLayout(pass, skinned, kind === 'splat');
     let desc: GPURenderPipelineDescriptor;

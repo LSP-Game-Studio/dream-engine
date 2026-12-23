@@ -222,6 +222,7 @@ export class BatchSet {
     skip = 0,
   ): number {
     if (this.batchesDirty) this.rebuild();
+    const single = this.pipes.formats.samples === 1;
     const lists = this.kindList;
     for (let i = 0; i < lists.length; i++) {
       const k = lists[i]!;
@@ -341,12 +342,14 @@ export class BatchSet {
         if (inCam && fade > 0) {
           mainInstances++;
           // 被别的角色挡住也出剪影的（主角）：不淡出时进 top 那一列，剪影和本体都排在别的角色之后
-          const top = inst.silhouetteOver && fade >= 1;
+          // 1 采样时溶解中的也进 fade 那一列：主遍不透明的那条管线里没有 discard（pipelines.ts）
+          const soft = fade < 1 || (single && d[base + 25]! > 0);
+          const top = inst.silhouetteOver && !soft;
           if (top) {
             topInstances++;
             kind.top.push(slot);
           } else {
-            (fade < 1 ? kind.fade : inst.late ? kind.late : kind.main).push(slot);
+            (soft ? kind.fade : inst.late ? kind.late : kind.main).push(slot);
             if (inst.silhouette) {
               silInstances++;
               kind.sil.push(slot);

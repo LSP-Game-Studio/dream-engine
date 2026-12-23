@@ -341,6 +341,13 @@ export interface BloomSettings {
   knee: number;
 }
 
+/**
+ * 主遍里可以整段不编的功能（RendererOptions.omit）：
+ *   weather 雪、淋湿、积水（r.weather 和 splat 的 controlC）· layers pbr3 按噪声分层 · detail 细节纹理 · sheen 绒面 ·
+ *   hair 发丝高光 · mirror 屏幕空间反射的量 · skin 皮肤的透光（树叶的不算）
+ */
+export type MeshFeature = 'weather' | 'layers' | 'detail' | 'sheen' | 'hair' | 'mirror' | 'skin';
+
 export interface RendererOptions {
   /** 出错时回调（着色器编译、管线、验证错误、设备丢失）。缺省只打到控制台 */
   onError?: (message: string) => void;
@@ -390,6 +397,11 @@ export interface RendererOptions {
    * 查"显卡的时间花在哪一遍"时开；画面不变，每遍多写两个时间戳。缺省 false（只量整帧）
    */
   passTiming?: boolean;
+  /**
+   * 这个游戏从来不用的材质功能：主遍的着色器里不编它们。强度为 0 时本来就不跑，但整段代码（连同里面的 discard）留在着色器里照样有代价——
+   * 平板上（iPad Air 4）一帧省 2–3 毫秒。只填真的不用的：填了又去用，那一样不出效果。创建时定，之后不能改。缺省一样不少
+   */
+  omit?: readonly MeshFeature[];
   /** 时间抗锯齿一开始的设置（taa.ts）；之后改 renderer.taa。缺省关 */
   taa?: Partial<TaaSettings>;
   /**

@@ -73,7 +73,7 @@ export class Instance {
   private inViews = 0xff;
   /** @internal 哪种摆法（网格、材质、描边都一样的是一种）：上场之前定好 */
   kind!: Kind;
-  /** 不淡出、也没溶解掉（数据里的 fade、dissolve 在这儿留个底） */
+  /** 不淡出、也没在溶解（数据里的 fade、dissolve 在这儿留个底） */
   private solid = true;
   /** @internal */
   removed = false;
@@ -237,7 +237,7 @@ export class Instance {
   /** fade、dissolve 变过：跨过"整个实着"那条线时告诉名册 */
   private settle(): void {
     const d = this.renderer.instanceData, o = this.slot * INSTANCE_FLOATS;
-    const solid = d[o + 25]! < 1 && d[o + 26]! >= 1;
+    const solid = d[o + 25]! <= 0 && d[o + 26]! >= 1;
     if (solid === this.solid) return;
     this.solid = solid;
     this.renderer.instances.mark(this);

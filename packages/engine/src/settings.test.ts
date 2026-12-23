@@ -68,6 +68,20 @@ describe('meshShader 的 coverage', () => {
     expect(meshShader({ pass: 'outline', kind: 'toon', skinned: true, mask: false })).toContain('out.color = vec4f(c, cov.x * in.fade);');
   });
 
+  it('omit：缺省逐字不变；填了的那几样条件写死成 false，不透明的主遍里一个 discard 都不剩', () => {
+    const all = new Set(['weather', 'layers', 'detail', 'sheen', 'hair', 'mirror', 'skin'] as const);
+    for (const kind of ['pbr', 'pbr3', 'splat'] as const) {
+      const base = meshShader({ pass: 'main', kind, skinned: false, mask: false });
+      expect(meshShader({ pass: 'main', kind, skinned: false, mask: false, omit: new Set() })).toBe(base);
+      expect(base).toContain('frame.weather.x + frame.weather.y > 0.0');
+      const lean = meshShader({ pass: 'main', kind, skinned: false, mask: false, omit: all });
+      for (const gone of ['frame.weather.x + frame.weather.y > 0.0', 'if (material.params4.x', 'if (material.params4.z', 'if (mirror > 0.0)', 'material.params6.x > 0.0 && !leaf)']) expect(lean, `${kind} ${gone}`).not.toContain(gone);
+      expect(lean.slice(lean.indexOf('fn fs(')).replace(/if \(false\) \{\n    let lp[\s\S]*?discard; \}\n  \}/, '')).not.toContain('discard');
+    }
+    // 树叶的透光是另一条路，不跟着皮肤那一样走
+    expect(meshShader({ pass: 'main', kind: 'pbr', skinned: false, mask: true, omit: all })).toContain('let leaf = material.params5.x > 1.5');
+  });
+
   it('阴影遍不受影响', () => {
     expect(meshShader({ pass: 'shadow', kind: 'toon', skinned: false, mask: true, coverage: 'discard' })).toBe(meshShader({ pass: 'shadow', kind: 'toon', skinned: false, mask: true }));
   });
