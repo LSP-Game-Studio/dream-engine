@@ -16,6 +16,16 @@ export interface DaylightInput {
   altitude?: number;
   /** 夜里曝光往上提多少（缺省 0.9；满街灯火的夜里给 0.3，不然灯都过曝） */
   nightLift?: number;
+  /**
+   * 白天有云时天和远雾的亮度乘几（缺省 1）。隔着薄云的天是整个画面最亮的一大片，比它照亮的地面亮得多；缺省的数里天和朝上的白墙差不多亮，
+   * 要天压过白石头的写实画面给 1.5–3。只动天和雾的颜色，照到地上的环境光不跟着变
+   */
+  glow?: number;
+  /**
+   * 蓝调时刻（缺省 0 = 没有，1 = 全有）：太阳贴着地平线前后各一个来小时，直射光没了、整个天还亮着蓝——天是最亮的一大片，墙和人脸看得清，
+   * 灯已经显得出暖。不给时太阳一落地面就跟着黑下去；阴天尤其：云把霞色和余晖都盖住了，傍晚六点已经和半夜一样
+   */
+  blueHour?: number;
 }
 export interface Daylight {
   /** 白天、夜里的程度 0..1（两个加起来是 1）；贴着地平线（朝霞晚霞）的程度；云盖了几成 */
@@ -43,6 +53,10 @@ export interface Daylight {
   stars: number;
   /** 光柱有多浓 */
   shafts: number;
+  /** 天和云的亮度乘了几（见 DaylightInput.glow；晴天、夜里总是 1） */
+  glow: number;
+  /** 蓝调时刻的程度 0..1（见 DaylightInput.blueHour；没开总是 0） */
+  blue: number;
 }
 
 const mix = (a: V3, b: V3, k: number): V3 => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
@@ -80,6 +94,9 @@ export function daylight(o: DaylightInput): Daylight {
   horizon = mul(horizon, 1 - 0.3 * low * (1 - cloud));
   zenith = mix(zenith, mul(grey, 0.8), cloud);
   horizon = mix(horizon, grey, cloud);
+  const glow = 1 + ((o.glow ?? 1) - 1) * cloud * day;
+  zenith = mul(zenith, glow);
+  horizon = mul(horizon, glow);
   // 林下：天光剩一半，偏绿（叶子滤过的）；地面反上来的光也少
   const under = mix([1, 1, 1], [0.66, 0.74, 0.5], cn);
   const amb = mul(mix([0.014, 0.022, 0.05], [0.34, 0.42, 0.58], day), 1 + cloud * 0.25);
@@ -93,13 +110,27 @@ export function daylight(o: DaylightInput): Daylight {
   if (h > 12) fog = mix(fog, mul([0.46, 0.33, 0.34], 0.35 + 0.65 * day), low * 0.75 * (1 - cloud));
   if (cn > 0) fog = mix(mul(horizon, 0.9), mul([0.5, 0.62, 0.45], 0.25 + 0.75 * day), cn * 0.8);
   // 贴地的薄雾：清早最重，傍晚薄薄一层，雾天厚、阴雨天也有一点；树梢和屋脊从雾里露出来，一层淡过一层
+  // 蓝调时刻：天光一样样往一片匀匀的蓝上挪。太阳高过十五度、低过二十几度就没有了；越往夜里走越暗，和夜色接上
+  const blue = Math.min(1, Math.max(0, o.blueHour ?? 0)) * ss(0.26, 0.03, up) * ss(-0.52, -0.24, up), ground = mul(mix([0.006, 0.007, 0.01], [0.16, 0.14, 0.11], day), 1 - 0.6 * cn);
+  const exposure = 1.6 * ((w === 'snow' ? 0.9 - 0.13 * day : 0.9) + night * (o.nightLift ?? 0.9) + cn * 0.25 * day), color: V3 = [sunColor[0] + moonColor[0], sunColor[1] + moonColor[1], sunColor[2] + moonColor[2]];
+  if (blue > 0) {
+    const level = 0.42 + 0.58 * ss(-0.42, 0.06, up), to = (a: V3, b: V3, k: number): void => a.forEach((_, i) => (a[i] = a[i]! + (b[i]! * level - a[i]!) * k * blue));
+    // 晴天的西边还留着霞，只把头顶压成深蓝；有云时整片天一个颜色
+    to(zenith, [0.13, 0.19, 0.31], 0.55 + 0.45 * cloud);
+    to(horizon, [0.24, 0.31, 0.43], 0.25 + 0.75 * cloud);
+    to(amb, [0.16, 0.215, 0.32], 1);
+    to(ground, [0.05, 0.056, 0.07], 1);
+    to(fog, [0.125, 0.165, 0.24], 0.5 + 0.5 * cloud);
+    // 云后头那点霞光染在影子的边上发褐：收掉
+    to(color, [0, 0, 0], 0.85 * cloud);
+  }
   const dawn = Math.exp(-(((h - 6.9) / 1.5) ** 2)) + 0.2 * Math.exp(-(((h - 18.6) / 0.9) ** 2));
   return {
     day, night, low, cloud, up, sun, moon,
     direction: day > 0.03 ? sun : moon,
-    color: [sunColor[0] + moonColor[0], sunColor[1] + moonColor[1], sunColor[2] + moonColor[2]],
+    color,
     ambientSky: [amb[0] * under[0], amb[1] * under[1], amb[2] * under[2]],
-    ambientGround: mul(mix([0.006, 0.007, 0.01], [0.16, 0.14, 0.11], day), 1 - 0.6 * cn),
+    ambientGround: ground,
     zenith,
     horizon,
     below: mul(mix([0.02, 0.022, 0.028], [0.3, 0.27, 0.22], day), 1 - cloud * 0.45),
@@ -113,10 +144,12 @@ export function daylight(o: DaylightInput): Daylight {
       heightFar: w === 'fog' ? 110 : 170,
       heightAmount: (w === 'fog' ? 0.82 : w === 'rain' ? 0.4 : w === 'snow' ? 0.25 : Math.min(0.8, dawn * (w === 'cloudy' ? 0.6 : 0.95))) * (1 - 0.55 * ss(120, 900, altitude)) * (1 - cn * 0.6),
     },
-    exposure: 1.6 * ((w === 'snow' ? 0.9 - 0.13 * day : 0.9) + night * (o.nightLift ?? 0.9) + cn * 0.25 * day),
+    exposure: exposure + (2.35 - exposure) * blue,
     bloom: { strength: 0.1 + night * 0.16, threshold: 1.5 - night * 0.3 },
     stars: night > 0.6 ? night * (1 - cloud) * 1.1 : 0,
     // 白天太阳高的时候空气是透的（不然逆光那一侧整片发白，像起了雾）：光柱只在太阳贴着地平线时和林子里才明显
     shafts: w === 'clear' ? 0.002 + low * (h < 12 ? 0.03 : 0.008) + cn * 0.05 * day : 0,
+    glow,
+    blue,
   };
 }

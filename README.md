@@ -95,15 +95,15 @@ and after any visual change run `pnpm check` and `node engine/tools/shot/shot.mj
 
 | Package | Contents | Constraint |
 |---|---|---|
-| `@dream/format` | Data formats for meshes, skeletons, animation, and materials; the `.wxm` container | Renderer-independent |
-| `@dream/engine` | WebGPU renderer: toon & PBR shading, cascaded & point-light shadows, clustered lights (2,048), live weather, cloud sea, TAA upscaling, projected decals, debris, FX meshes, water, particles & trails, 2D/2.5D sprites, ground marks, floating text, world bars, GPU UI layer, post-processing, BC7/ASTC compression & on-device KTX2 transcoding | Knows nothing about game rules |
+| `@dream/format` | Data formats for meshes, skeletons, animation, and materials; the `.wxm` container; content-marked addresses and gzip unpacking for shipped files | Renderer-independent |
+| `@dream/engine` | WebGPU renderer: toon & PBR shading, cascaded & point-light shadows, clustered lights (2,048), live weather, cloud sea, TAA upscaling, projected decals, debris, FX meshes, water, particles & trails, 2D/2.5D sprites, ground marks, floating text, world bars, GPU UI layer, post-processing, BC7/ASTC compression & on-device KTX2 transcoding, frame-rate cap, one-off worker jobs, recovery from a lost GPU device | Knows nothing about game rules |
 | `@dream/anim` | Standard humanoid skeleton, clip sampling & blending, IK, spring chains, humanoid ragdolls, cloth sheets (sleeves/capes/ribbons), pose-description language, retargeting (Mixamo, Unreal, SMPL-H, SOMA), clip player, procedural feedback, crowd shared pose banks, generic moves | No DOM, no GPU |
-| `@dream/ui` | Reactive UI tree, layout, hit-testing, multi-pointer gestures, tooltips, scrolling; outputs a flat draw list | No DOM, no GPU |
+| `@dream/ui` | Reactive UI tree, layout, hit-testing, multi-pointer gestures, tooltips, scrolling, click-through layers; outputs a flat draw list | No DOM, no GPU |
 | `@dream/procgen` | Procedural geometry toolbox, skinned mannequin, mesh validation, vertex AO baking, coarse far-LOD character clusters | Produces `format` data only |
 | `@dream/nature` | Large outdoors: blade grass transitioning to distance cards, forests of tens of thousands of trees, hillside scrub, full day cycle with 5 weather states, fireworks | Uses renderer; works with zero art assets |
 | `@dream/volume` | True 3D volumetric terrain (cliffs, caves, arches, floating islands): signed distance fields, surface-nets meshing, LOD chunks, and collision queries | No DOM, no GPU, no engine dependency |
 | `@dream/sound` | Procedural ambience (wind, birds, insects, water, crowd, rain), footsteps, generative background composer, and one-shot SFX synthesized off the main thread | Web Audio only; zero audio files |
-| `@dream/traverse` | Character collision against boxes & curved surfaces, plus switchable traversal abilities: walking, wall-running, gliding, and roof vaulting | No DOM, no GPU, no engine dependency |
+| `@dream/traverse` | Character collision against boxes & curved surfaces, plus switchable traversal abilities: walking, wall-running, gliding, and roof vaulting; walkable surfaces from meshes, reachability checks for level tests | No DOM, no GPU, no engine dependency |
 | `@dream/i18n` | Source-sentence lookup with `{variables}` and plural rules, language detection, and player-facing language switcher helpers | No DOM, no GPU |
 | `@dream/input` | Optional unified action layer over keyboard/mouse, gamepad, and touch: contexts, dynamic key-cap prompts, auto device switch, touch pad layout, gamepad menu cursor, rebinding | DOM isolated to `dom*.ts`; optional |
 
@@ -111,12 +111,13 @@ and after any visual change run `pnpm check` and `node engine/tools/shot/shot.mj
 
 | Tool / App | Purpose | Notes |
 |---|---|---|
-| `tools/shot` | Headless Chrome screenshots (`shot.mjs`), tick-by-tick storyboards (`sheet.mjs`), desktop/Android frame-time profiling (`perf.mjs`), and remote SSH rendering | Writes to host `tools/shot/out/` |
+| `tools/shot` | Headless Chrome screenshots (`shot.mjs`), tick-by-tick storyboards (`sheet.mjs`), pixel-exact before/after comparison (`same.mjs`), many shots from one page load (`batch.mjs`), desktop/Android frame-time profiling (`perf.mjs`), and remote SSH rendering | Writes to host `tools/shot/out/` |
 | `tools/assets` | Asset pipeline: GLB → `.wxm`, decimation & re-rigging, LODs, KTX2 encoding, portrait atlases, motion import (HY-Motion / Kimodo), software-rasterized contact sheets ([README](tools/assets/README.md), Chinese) | Node only |
 | `tools/comfy` | ComfyUI driver: HTTP client, VRAM-tiered model registry with licenses, `doctor`, text-to-image / edit / cutout / SFX / music with per-output generation records ([README](tools/comfy/README.md)) | Plain JS, zero deps |
 | `tools/i18n` | `extract` strings, `check` missing translations & broken variables, `probe` live pages for untranslated text on canvas or DOM | Runs from host repo root |
 | `tools/buildinfo` | Build version (`round-hash`), Vite plugin injecting `__BUILD__` + `build.json`, and click-to-copy corner badge | Plain JS, zero deps |
-| `apps/gallery` | Interactive & frozen-time (`t=`) visual test pages: `pbr`, `crowd`, `feedback`, `fxlab`, `model`, `nature`, `shapes`, `sprites`, `texcodec`, `ui` | Run with `pnpm --filter @dream/gallery dev` |
+| `tools/release` | Marks shipped assets by content so they can be cached for long, gzips model files, and mounts asset folders into Vite (dev and build) | Plain JS, zero deps |
+| `apps/gallery` | Interactive & frozen-time (`t=`) visual test pages: `pbr`, `crowd`, `feedback`, `fxlab`, `model`, `nature`, `shapes`, `sheer`, `sprites`, `texcodec`, `ui` | Run with `pnpm --filter @dream/gallery dev` |
 
 ---
 
@@ -177,6 +178,10 @@ q.rendered(r);                                                  // after render
 On desktop this is a no-op. On phones it renders single-sampled into compact HDR targets (~0.6M scene pixels) with tighter shadows and heavy post-passes disabled. Override with `?q=low|mid|high`, `sr=`, `rt=`, `dr=0`, and measure real devices via `node tools/shot/perf.mjs --device …`.
 
 ---
+
+### Desktop Textures: Compressed on the GPU
+
+`Renderer.create(gpu, { compressTextures: 'gpu' })` still downloads WebP, then compresses each texture with a compute shader after upload: BC7 for colour and occlusion-roughness-metalness, BC5 for normals. Textures take a quarter of the memory, and a 2048 map with its mips costs one to two milliseconds of GPU time. Say which textures are normals with `createTexture(data, 'normal')`, or pass a whole model to `createTextures(model)`, which reads it from the materials. Devices without BC but with ASTC compress in workers instead; devices with neither keep plain RGBA8. Off by default.
 
 ## Games Built With It
 

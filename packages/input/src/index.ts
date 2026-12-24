@@ -4,6 +4,8 @@ export type { ActionSpec, Aim, AimedSpec, AimedState, ButtonSpec, ButtonState, D
 export { createInput } from './input';
 export type { Binding, Glyph, Hint, Input, InputOptions, RebindResult, SavedBindings, StickDir } from './input';
 export { keyName, padName } from './glyphs';
+export { KeyGate } from './keys';
+export type { KeyPress } from './keys';
 export { DEADZONE, IDLE_PAD, PAD, PadReader, deadzone, padStyle } from './pad';
 export type { PadButton, PadFrame, PadSnapshot, PadStyle } from './pad';
 export { PadPointer, nearest } from './pointer';

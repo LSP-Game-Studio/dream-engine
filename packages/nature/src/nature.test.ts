@@ -4,11 +4,33 @@ import { bladeChunk } from './blades';
 import { WEATHERS, daylight } from './daylight';
 import { MEADOW } from './grass';
 import { fbm } from './noise';
-import { PLAIN_TREES, farCards, farTree, plainTone } from './trees';
+import { PLAIN_TREES, crossfade, farCards, farTree, lean, plainTone, zOrder3 } from './trees';
 import { tuftPixels } from './tuft';
 
 const ring = { radius: 20, chunk: 4, density: 40, half: 0.01, segments: 2 };
 const lum = (c: readonly number[]): number => c[0]! * 0.2126 + c[1]! * 0.7152 + c[2]! * 0.0722;
+
+describe('斜着长的树', () => {
+  it('往自己的 +x 那边歪，根不动、大小不变；不歪就一个数都不改', () => {
+    const a = 0.8, m = new Float32Array([2 * Math.cos(a), 0, -2 * Math.sin(a), 0, 0, 3, 0, 0, 2 * Math.sin(a), 0, 2 * Math.cos(a), 0, 5, 6, 7, 1]), same = new Float32Array(m);
+    expect(lean(new Float32Array(m), 0)).toEqual(same);
+    lean(m, 0.4);
+    expect(Math.hypot(m[4]!, m[5]!, m[6]!)).toBeCloseTo(3, 5);
+    expect(Math.hypot(m[0]!, m[1]!, m[2]!)).toBeCloseTo(2, 5);
+    expect([m[4], m[5], m[6]]).toEqual([3 * Math.sin(0.4) * Math.cos(a), 3 * Math.cos(0.4), -3 * Math.sin(0.4) * Math.sin(a)].map((v) => expect.closeTo(v, 5)));
+    expect([m[12], m[13], m[14]]).toEqual([5, 6, 7]);
+  });
+  it('换远近：从头到尾总有一份是满的，两头各剩一份', () => {
+    expect(crossfade(0)).toEqual([1, 0]);
+    expect(crossfade(1)).toEqual([0, 1]);
+    for (let s = 0; s <= 1; s += 0.05) expect(Math.max(...crossfade(s))).toBe(1);
+  });
+  it('高低也算进去的次序：八个挨着的格子连号，不同的格子不撞', () => {
+    const near = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => zOrder3(10 + (i & 1), 20 + ((i >> 1) & 1), 30 + ((i >> 2) & 1))).sort((a, b) => a - b);
+    expect(near[7]! - near[0]!).toBe(7);
+    expect(zOrder3(255, 255, 255)).toBe(2 ** 24 - 1);
+  });
+});
 
 describe('天光', () => {
   it('正午最亮，日落偏红，夜里主光换成月亮', () => {
@@ -31,6 +53,25 @@ describe('天光', () => {
         }
         expect(Math.hypot(...d.direction)).toBeCloseTo(1, 5);
         expect(Math.abs(d.exposure - last.exposure)).toBeLessThan(0.4);
+        last = d;
+      }
+    }
+  });
+  it('蓝调时刻缺省不开；开了日落前后天和环境光偏蓝、不发黑，白天和深夜一点不变', () => {
+    for (const weather of ['clear', 'cloudy'] as const) {
+      for (const hour of [9, 12, 16.5, 23, 2]) expect(daylight({ hour, weather, blueHour: 1 })).toEqual(daylight({ hour, weather }));
+      expect(daylight({ hour: 18.2, weather }).blue).toBe(0);
+      const off = daylight({ hour: 18.4, weather }), on = daylight({ hour: 18.4, weather, blueHour: 1 });
+      expect(on.blue).toBeGreaterThan(0.8);
+      expect(lum(on.ambientSky)).toBeGreaterThan(lum(off.ambientSky));
+      expect(on.ambientSky[2]).toBeGreaterThan(on.ambientSky[0] * 1.5);
+      expect(on.zenith[2]).toBeGreaterThan(on.zenith[0]);
+      // 一路暗下去，前后五分钟不跳
+      let last = daylight({ hour: 16.5, weather, blueHour: 1 });
+      for (let h = 16.5; h < 22; h += 1 / 12) {
+        const d = daylight({ hour: h, weather, blueHour: 1 });
+        expect(Math.abs(lum(d.ambientSky) - lum(last.ambientSky))).toBeLessThan(0.06);
+        expect(Math.abs(d.exposure - last.exposure)).toBeLessThan(0.25);
         last = d;
       }
     }
@@ -99,4 +140,19 @@ it('噪声在 0..1、连续', () => {
     expect(v).toBeLessThanOrEqual(1);
     expect(Math.abs(fbm(i * 0.37 - 20 + 0.001, i * 0.11) - v)).toBeLessThan(0.02);
   }
+});
+
+describe('天的亮度 glow', () => {
+  it('不给和给 1 一样；晴天、夜里不动', () => {
+    for (const weather of ['clear', 'cloudy'] as const) expect(daylight({ hour: 15, weather, glow: 1 })).toEqual(daylight({ hour: 15, weather }));
+    expect(daylight({ hour: 12, weather: 'clear', glow: 3 }).glow).toBeCloseTo(1, 5);
+    expect(daylight({ hour: 0, weather: 'cloudy', glow: 3 }).glow).toBeCloseTo(1, 5);
+  });
+  it('阴天只有天变亮，照到地上的光不变', () => {
+    const a = daylight({ hour: 15, weather: 'cloudy' }), b = daylight({ hour: 15, weather: 'cloudy', glow: 2 });
+    expect(b.zenith[1]).toBeGreaterThan(a.zenith[1] * 1.5);
+    expect(b.horizon[1]).toBeGreaterThan(a.horizon[1] * 1.5);
+    expect(b.color).toEqual(a.color);
+    expect(b.exposure).toBe(a.exposure);
+  });
 });

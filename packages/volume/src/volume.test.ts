@@ -44,6 +44,67 @@ describe('场 → 网格', () => {
     expect(quick.indices).toEqual(slow.indices);
     expect(quick.positions).toEqual(slow.positions);
   });
+  it('给了通常的陡度：取的点少一大截，网格一模一样；从看得见的地方伸进空处的细条也跟得到底', () => {
+    // 一块地上竖着一根半米粗、二十来米高的针：块当中离它好几米，光看当中的数以为那儿是空的
+    const noise = makeNoise3(3), f = (x: number, y: number, z: number): number => Math.min((y - 6 + 2 * noise(x / 9, y / 9, z / 9)) * 0.8, Math.max(3 * (Math.hypot(x - 17.3, z - 15.2) - 1.1), y - 27));
+    let calls = 0;
+    const make = (usual?: number): ReturnType<typeof meshField> => {
+      calls = 0;
+      return meshField({ at: (x, y, z) => (calls++, f(x, y, z)), steep: 3, jump: 6, usual }, { origin: [0, 0, 0], cell: 1, n: 32, skirt: 0 });
+    };
+    const all = make()!, many = calls, quick = make(1)!;
+    expect(calls).toBeLessThan(many * 0.6);
+    expect(quick.bounds.max[1]).toBeGreaterThan(26);
+    expect(quick.indices).toEqual(all.indices);
+    expect(quick.positions).toEqual(all.positions);
+  });
+  it('两边精度不同，斜着顺缝看：裙边搭到邻居那边去就望不穿；搭过去的那头不伸出石头', () => {
+    // 岩壁朝 -z、有起伏，左边一米一格、右边 cell 米一格，缝在 x = 0
+    const wall = (x: number, y: number, z: number): number => (0.6 * Math.sin(y / 3.1) * Math.cos(x / 2.7) - z) * 0.8;
+    const make = (ox: number, y: number, s: number, lap: number): NonNullable<ReturnType<typeof meshField>> => meshField({ at: wall, steep: 1 }, { origin: [ox, y, -16], cell: s, n: 32 / s, lap })!;
+    const through = (cell: number, lap: number): number => {
+      const T: number[][] = [];
+      let miss = 0;
+      for (const y of [-32, 0]) for (const g of [make(-32, y, 1, lap), make(0, y, cell, lap)]) for (let i = 0; i < g.indices.length; i += 3) {
+        const t = [0, 1, 2].map((q) => [...g.positions.subarray(g.indices[i + q]! * 3, g.indices[i + q]! * 3 + 3)] as V3);
+        if (Math.min(...t.map((p) => Math.abs(p[0]))) < 9) T.push(t.flat());
+      }
+      for (const k of [-0.9, -0.5, 0, 0.5, 0.9]) for (let y = -12; y < 12; y += 0.37) for (let x = -3; x < 3; x += 0.11) {
+        // 视线 (k, 0, 1)：照着它斜推到一个平面上，只认正面
+        const u = (t: number[], a: number): number => t[a * 3]! - k * t[a * 3 + 2]! - x, v = (t: number[], a: number): number => t[a * 3 + 1]! - y, side = (t: number[], a: number, b: number): number => u(t, a) * v(t, b) - u(t, b) * v(t, a);
+        if (!T.some((t) => side(t, 0, 1) <= 0 && side(t, 1, 2) <= 0 && side(t, 2, 0) <= 0)) miss++;
+      }
+      return miss;
+    };
+    expect(through(2, 0)).toBeGreaterThan(100);
+    expect([through(1, 1), through(2, 1), through(4, 1)]).toEqual([0, 0, 0]);
+    const g = make(0, 0, 2, 1), plain = make(0, 0, 2, 0);
+    expect(g.indices).toEqual(plain.indices);
+    for (let i = 0; i < g.positions.length; i += 3) expect(wall(g.positions[i]!, g.positions[i + 1]!, g.positions[i + 2]!)).toBeLessThan(0.5);
+  }, 30000);
+  it('石面贴着边面走、两边精度不同：封了盖子就望不穿；盖子不伸出石头', () => {
+    // 岩壁在 x = 0 前后来回晃，边面正好也在 x = 0；从 -x 那边直着看过去
+    const wall = (x: number, y: number, z: number): number => (0.9 * Math.sin(y / 1.9) * Math.cos(z / 2.3) + 0.25 * Math.sin(z / 9) - x) * 0.8;
+    const through = (lid: number): number => {
+      const T: number[][] = [];
+      for (const [ox, s] of [[-32, 4], [0, 1]] as const) for (const y of [-32, 0]) for (const z of [-32, 0]) {
+        const g = meshField({ at: wall, steep: 1 }, { origin: [ox, y, z], cell: s, n: 32 / s, lap: 1, lid });
+        if (g) for (let i = 0; i < g.indices.length; i += 3) T.push([0, 1, 2].flatMap((q) => [...g.positions.subarray(g.indices[i + q]! * 3, g.indices[i + q]! * 3 + 3)]));
+      }
+      let miss = 0;
+      for (let y = -12; y < 12; y += 0.37) for (let z = -12; z < 12; z += 0.41) {
+        const side = (t: number[], a: number, b: number): number => (t[b * 3 + 1]! - t[a * 3 + 1]!) * (z - t[a * 3 + 2]!) - (t[b * 3 + 2]! - t[a * 3 + 2]!) * (y - t[a * 3 + 1]!);
+        if (!T.some((t) => side(t, 0, 1) <= 0 && side(t, 1, 2) <= 0 && side(t, 2, 0) <= 0)) miss++;
+      }
+      return miss;
+    };
+    const bare = through(0);
+    expect(bare).toBeGreaterThan(50);
+    expect(through(1)).toBeLessThan(bare * 0.05);
+    const job = { origin: [0, -16, -16] as V3, cell: 1, n: 32, skirt: 0 }, plain = meshField({ at: wall, steep: 1 }, job)!, lidded = meshField({ at: wall, steep: 1 }, { ...job, lid: 1 })!;
+    expect(lidded.positions.length).toBeGreaterThan(plain.positions.length);
+    for (let i = plain.positions.length; i < lidded.positions.length; i += 3) expect(wall(lidded.positions[i]!, lidded.positions[i + 1]!, lidded.positions[i + 2]!)).toBeLessThan(0.06);
+  });
   it('按料分段，段连着、合起来是全部', () => {
     const g = meshField(ball(10), { origin: [-16, -16, -16], cell: 1, n: 32, paint: (_x, y, _z, _a, _b, _c, out) => { out.material = y > 0 ? 1 : 0; } })!;
     expect(g.runs.map((r) => r.material)).toEqual([0, 1]);
@@ -136,5 +197,18 @@ describe('掺着的料', () => {
       }
     }
     expect(met).toBeGreaterThan(0);
+  });
+  it('会突然错开的硬边：说了 jump 就一块不漏', () => {
+    // 一道墙，隔几米整块错开 3 米；说小了的那份会把错开的块跳过去
+    const at = (x: number, y: number, z: number): number => { const d = z - 12; return Math.abs(d) < 8 ? d + ((Math.floor(x / 5) + Math.floor(y / 7)) % 2 ? 1.5 : -1.5) : d; };
+    const job = { origin: [0, 0, 0] as const, cell: 1, n: 24 };
+    const quick = meshField({ at, jump: 3 }, job)!, slow = meshField({ at, steep: 1000 }, job)!;
+    expect(quick.indices.length).toBe(slow.indices.length);
+    // 沿线找表面也不能穿过去
+    for (const [x, y] of [[2, 2], [7, 2], [12, 9]] as const) {
+      const d = march({ at, jump: 3 }, [x, y, 40], [0, 0, -1], 60);
+      expect(d).not.toBeNull();
+      expect(Math.abs(at(x, y, 40 - d!))).toBeLessThan(0.1);
+    }
   });
 });

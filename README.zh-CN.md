@@ -96,15 +96,15 @@ node engine/tools/shot/shot.mjs 截图，打开 PNG 肉眼核验后再汇报。
 
 | 包 | 内容 | 约束 |
 |---|---|---|
-| `@dream/format` | 网格、骨架、动画、材质的数据格式和 `.wxm` 容器 | 与渲染器无关 |
-| `@dream/engine` | WebGPU 渲染器：卡通与 PBR 双路径、级联与点光阴影、集群光源（2048 盏）、实时天气、云海、TAA 放大、投影贴花、碎块、特效网格、水面、粒子拖尾、2D/2.5D 精灵、地面标记、飘字、血条、显卡界面层、后处理、BC7/ASTC 压缩与设备端 KTX2 转码 | 不知道游戏规则 |
+| `@dream/format` | 网格、骨架、动画、材质的数据格式和 `.wxm` 容器；发布后取素材用的带标记地址和 gzip 解压 | 与渲染器无关 |
+| `@dream/engine` | WebGPU 渲染器：卡通与 PBR 双路径、级联与点光阴影、集群光源（2048 盏）、实时天气、云海、TAA 放大、投影贴花、碎块、特效网格、水面、粒子拖尾、2D/2.5D 精灵、地面标记、飘字、血条、显卡界面层、后处理、BC7/ASTC 压缩与设备端 KTX2 转码、帧率封顶、后台线程一次性任务、显卡断开后的恢复 | 不知道游戏规则 |
 | `@dream/anim` | 标准人形骨架、片段采样混合、IK、弹簧链、人形布娃娃、布片模拟（大袖/披风/飘带）、姿势描述语言、重定向（Mixamo/Unreal/SMPL-H/SOMA）、播放器、程序化反馈、人群共享姿势库、通用动作 | 不依赖 DOM / GPU |
-| `@dream/ui` | 响应式界面树、布局、命中测试、多指手势、浮窗、滚动；产出绘制清单 | 不依赖 DOM / GPU |
+| `@dream/ui` | 响应式界面树、布局、命中测试、多指手势、浮窗、滚动、指针可穿透的层；产出绘制清单 | 不依赖 DOM / GPU |
 | `@dream/procgen` | 程序化几何工具箱、蒙皮人台、网格校验、顶点 AO 烘焙、蒙皮角色远景粗模 | 只产出 `format` 数据 |
 | `@dream/nature` | 大户外：近处草叶远换草片、数万棵树林、山坡灌木、昼夜循环与五种天气、烟花 | 用渲染器画；零美术资产可跑 |
 | `@dream/volume` | 真三维体积地形（悬崖、岩洞、拱门、浮岛）：符号距离场、Surface Nets 建网、LOD 分块与碰撞探针 | 不依赖 DOM / GPU / 引擎 |
 | `@dream/sound` | 环境声（风、鸟、虫、水、人声、雨）、脚步、后台线程合成的编曲背景乐与单次音效 | 只用 Web Audio，无音频文件 |
-| `@dream/traverse` | 角色与盒子/曲面的碰撞，以及可逐项开关的身法：走跑跳、蹬墙跑、滑翔、翻檐上房 | 不依赖 DOM / GPU / 引擎 |
+| `@dream/traverse` | 角色与盒子/曲面的碰撞，以及可逐项开关的身法：走跑跳、蹬墙跑、滑翔、翻檐上房；从网格造落脚面、关卡测试用的探路 | 不依赖 DOM / GPU / 引擎 |
 | `@dream/i18n` | 按原句查译文，支持 `{变量}` 与复数选择、语言自动识别与玩家切换辅助函数 | 不依赖 DOM / GPU |
 | `@dream/input` | 可选统一输入层：一次声明动作，键鼠/手柄/触屏同口径读取；带场合、按键提示、自动切设备、触屏摇杆/按钮排布、手柄菜单光标、改键 | 仅 `dom*.ts` 碰 DOM；可选 |
 
@@ -112,12 +112,13 @@ node engine/tools/shot/shot.mjs 截图，打开 PNG 肉眼核验后再汇报。
 
 | 工具 / 应用 | 用途 | 备注 |
 |---|---|---|
-| `tools/shot` | 无头截图（`shot.mjs`）、分镜表（`sheet.mjs`）、桌面/安卓真机帧时间压测（`perf.mjs`）、SSH 远程出图 | 输出到宿主 `tools/shot/out/` |
+| `tools/shot` | 无头截图（`shot.mjs`）、分镜表（`sheet.mjs`）、改动前后逐像素比（`same.mjs`）、一次载入拍一组（`batch.mjs`）、桌面/安卓真机帧时间压测（`perf.mjs`）、SSH 远程出图 | 输出到宿主 `tools/shot/out/` |
 | `tools/assets` | 资产管线：GLB → `.wxm`、减面重绑、LOD、KTX2 编码、头像图集、文生动作导入（HY-Motion / Kimodo）、软件光栅接触表（[说明](tools/assets/README.md)） | 只在 Node 里跑 |
 | `tools/comfy` | ComfyUI 驱动：HTTP 客户端、显存档位与许可注册表、`doctor` 自检、文生图/改图/去背/音效/配乐及生成记录（[README](tools/comfy/README.md)，英文） | 纯 JS，无依赖 |
 | `tools/i18n` | `extract` 收词条、`check` 查漏翻与坏变量、`probe` 打开翻译页面查画布和 DOM 里残余的原文 | 在宿主仓库根运行 |
 | `tools/buildinfo` | 构建版本号（轮次 + 提交）、注入 `__BUILD__` 与 `build.json` 的 Vite 插件、点击复制角标 | 纯 JS，无依赖 |
-| `apps/gallery` | 交互与冻结时间（`t=`）测试页：`pbr`、`crowd`、`feedback`、`fxlab`、`model`、`nature`、`shapes`、`sprites`、`texcodec`、`ui` | `pnpm --filter @dream/gallery dev` |
+| `tools/release` | 给上线的素材按内容加标记（可长期缓存）、压 gzip，把素材目录挂进 Vite（开发和构建） | 纯 JS，无依赖 |
+| `apps/gallery` | 交互与冻结时间（`t=`）测试页：`pbr`、`crowd`、`feedback`、`fxlab`、`model`、`nature`、`shapes`、`sheer`、`sprites`、`texcodec`、`ui` | `pnpm --filter @dream/gallery dev` |
 
 包以源码形式互相引用（`exports` 指向 `src/`），没有构建步骤，也不发布到 npm。
 
@@ -184,6 +185,10 @@ q.rendered(r);                                                  // render 之后
 桌面上它什么都不做；手机上切单采样紧凑 HDR 目标（约 0.6M 像素）、缩小阴影并关闭高开销后处理，掉帧时动态降分辨率。支持 `?q=low|mid|high`、`sr=`、`rt=`、`dr=0` 覆盖，真机帧时间用 `node tools/shot/perf.mjs --device …` 测量。
 
 ---
+
+### 桌面上的贴图：在显卡上现压
+
+`Renderer.create(gpu, { compressTextures: 'gpu' })`：下载的还是 WebP，传上显卡以后用计算着色器压成 BC7（底色、遮蔽粗糙金属）和 BC5（法线），显存是不压的四分之一，一张 2048 的连 mip 一到两毫秒的显卡时间。法线要说一声：`createTexture(data, 'normal')`；一整个模型的用 `createTextures(model)`，它自己看材质。不支持 BC、支持 ASTC 的设备改在后台线程里压，都不支持的不压。缺省关着。
 
 ## 用它做的游戏
 

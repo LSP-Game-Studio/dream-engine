@@ -186,6 +186,12 @@ export interface NodeBase {
    * 贴图（图标、画布画的小图、字）一样压灰。给 Cell，改它只重写这一段实例，不对账、不布局
    */
   gray?: Bind<boolean>;
+  /**
+   * （追加）'none' = 这个节点和它里面的都不接指针：点击、悬停、滚轮穿过去，给底下的控件，底下没有就给世界（像 CSS 的 pointer-events: none，
+   * 但里面的写 'auto' 也要不回来）。只看不碰的一层用它：横幅、飘字、屏幕边上的红。缺省 'auto'：画了东西的、写了操作的都挡指针。
+   * 只管指针这条路：UiProbe 照旧按画面算（visible 仍会因为被它盖住中心点而是 false，tap 仍看写没写 onTap / onPress）
+   */
+  pointer?: 'auto' | 'none';
 }
 
 /** 容器 */

@@ -64,6 +64,13 @@ describe('手势', () => {
     p.move(1, 200, 190);
     let m = i.tick(DT).move;
     expect([m.x, m.y].map((v) => +v.toFixed(2))).toEqual([0, 1]);
+    expect(m.reach).toBeGreaterThan(0.7);
+    p.move(1, 200, 100);
+    m = i.tick(DT).move;
+    expect([+m.y.toFixed(2), +m.reach.toFixed(2)]).toEqual([1, 1.5]);
+    p.move(1, 200, 250);
+    p.up(1);
+    p.down(1, 200, 250);
     p.move(1, 206, 250);
     m = i.tick(DT).move;
     expect(Math.hypot(m.x, m.y)).toBe(0);

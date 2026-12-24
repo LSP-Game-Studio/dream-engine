@@ -105,7 +105,8 @@ export function attachBindings<A extends Record<string, ActionSpec>, C extends s
             if (code2 !== null) {
               const r = input.rebind(id, d, code2, dir);
               const other = r.ok ? r.swapped : r.by;
-              if (other !== null && other !== id) note = r.ok ? T.swapped(name(other) ?? other) : T.taken(name(other));
+              if (!r.ok) note = T.taken(other === null || other === id ? null : name(other));
+              else if (other !== null && other !== id) note = T.swapped(name(other) ?? other);
               if (r.ok) save();
             }
             draw();

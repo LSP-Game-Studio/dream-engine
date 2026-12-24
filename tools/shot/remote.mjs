@@ -64,7 +64,8 @@ export async function launchRemote({ host = remoteHost(), args = [], defaultView
     ...(process.env.SHOT_REMOTE_FLAGS ?? '').split(' ').filter(Boolean),
   ];
   // 标准输入一断（这边关了、掉线了），后面的 kill 就会跑到
-  const script = `d=$(mktemp -d); trap 'kill $p 2>/dev/null; wait $p 2>/dev/null; rm -rf "$d"' EXIT; ${chrome} ${flags.join(' ')} --user-data-dir="$d/profile" about:blank >"$d/log" 2>&1 & p=$!; (while kill -0 $p 2>/dev/null; do sleep 1; done; tail -n 5 "$d/log" >&2) & cat >/dev/null`;
+  // 主进程退了，子进程可能还在往目录里写：删到真的没了为止
+  const script = `d=$(mktemp -d); trap 'kill $p 2>/dev/null; wait $p 2>/dev/null; for i in 1 2 3 4 5 6; do rm -rf "$d" 2>/dev/null; sleep 0.3; [ -e "$d" ] || break; done' EXIT; ${chrome} ${flags.join(' ')} --user-data-dir="$d/profile" about:blank >"$d/log" 2>&1 & p=$!; (while kill -0 $p 2>/dev/null; do sleep 1; done; tail -n 5 "$d/log" >&2) & cat >/dev/null`;
   const opts = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=15', '-o', 'LogLevel=ERROR'];
   const tunnels = [];
   const ssh = spawn('ssh', [...opts, '-L', `${port}:127.0.0.1:${port}`, host, script], { stdio: ['pipe', 'ignore', 'pipe'] });

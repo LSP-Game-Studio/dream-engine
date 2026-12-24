@@ -11,7 +11,7 @@ export interface TouchOptions {
   icon?(id: string): string | null;
   /** 冷却还剩几成（0–1）：盖一层扇形 */
   cooldown?(id: string): number;
-  /** 蓄力到几成（0–1）：外圈亮起来 */
+  /** 蓄力到几成（0–1）：按着的时候沿外圈走一段弧，满了整圈换成 --tp-full */
   charge?(id: string): number;
   size?: number;
   leftHanded?: boolean;
@@ -33,6 +33,8 @@ const CSS = `
 .tp-b.prompt{background:var(--tp-accent,#b5442c);box-shadow:inset 0 0 0 2px rgba(255,240,210,.8),0 3px 10px rgba(0,0,0,.45);font-size:17px;letter-spacing:.06em;animation:tp-in .16s ease-out}
 .tp-b.quit{background:rgba(150,40,30,.6)}
 .tp-b>i{position:absolute;inset:0;border-radius:inherit;pointer-events:none}
+.tp-b>i.arc{inset:-3px;background:conic-gradient(var(--tp-charge,#7ae3ec) calc(var(--c,0)*1turn),transparent 0);-webkit-mask:radial-gradient(closest-side,transparent calc(100% - 6px),#000 calc(100% - 5px));mask:radial-gradient(closest-side,transparent calc(100% - 6px),#000 calc(100% - 5px))}
+.tp-b.full>i.arc{background:var(--tp-full,#ffd25e)}
 .tp-ic{position:relative;pointer-events:none;display:flex;align-items:center;justify-content:center;width:62%;height:62%;text-align:center;line-height:1.1}
 .tp-ic>*{max-width:100%;max-height:100%}
 .prompt .tp-ic{width:auto;height:auto;white-space:nowrap}
@@ -63,7 +65,7 @@ export function attachTouch<A extends Record<string, ActionSpec>, C extends stri
   const probe = document.createElement('div');
   probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
   document.body.appendChild(probe);
-  const buttons = new Map<string, { el: HTMLDivElement; ring: HTMLElement; ic: HTMLElement; html: string }>();
+  const buttons = new Map<string, { el: HTMLDivElement; ring: HTMLElement; arc: HTMLElement; ic: HTMLElement; html: string }>();
 
   const resize = (): void => {
     const c = getComputedStyle(probe), r = root.getBoundingClientRect(), n = (v: string): number => Number.parseFloat(v) || 0;
@@ -130,11 +132,12 @@ export function attachTouch<A extends Record<string, ActionSpec>, C extends stri
         seen.add(c.id);
         let b = buttons.get(c.id);
         if (b === undefined) {
-          const el = mk(`tp-b ${c.kind}`), ring = document.createElement('i'), ic = mk('tp-ic');
+          const el = mk(`tp-b ${c.kind}`), ring = document.createElement('i'), arc = document.createElement('i'), ic = mk('tp-ic');
+          arc.className = 'arc';
           el.dataset.action = c.id;
-          el.append(ring, ic);
+          el.append(ring, ic, arc);
           root.appendChild(el);
-          buttons.set(c.id, (b = { el, ring, ic, html: '' }));
+          buttons.set(c.id, (b = { el, ring, arc, ic, html: '' }));
         }
         const html = c.kind === 'prompt' ? c.label : (o.icon?.(c.id) ?? c.label);
         if (b.html !== html) {
@@ -147,7 +150,8 @@ export function attachTouch<A extends Record<string, ActionSpec>, C extends stri
         b.el.classList.toggle('quit', c.cancelling);
         const cd = o.cooldown?.(c.id) ?? 0, ch = c.held ? (o.charge?.(c.id) ?? 0) : 0;
         b.ring.style.background = cd > 0 ? `conic-gradient(rgba(10,8,6,.62) ${cd * 360}deg, transparent 0)` : '';
-        b.ring.style.boxShadow = ch > 0 ? `inset 0 0 0 ${2 + ch * 4}px ${ch >= 1 ? 'var(--tp-full,#ffd25e)' : 'var(--tp-charge,#7ae3ec)'}` : '';
+        b.arc.style.setProperty('--c', ch.toFixed(3));
+        b.el.classList.toggle('full', ch >= 1);
       }
       for (const [id, b] of buttons)
         if (!seen.has(id)) {

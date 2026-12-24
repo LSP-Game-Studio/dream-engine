@@ -1,0 +1,20 @@
+{
+  "name": "@dream/release",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./files": {
+      "types": "./files.d.ts",
+      "default": "./files.mjs"
+    },
+    "./mount": {
+      "types": "./mount.d.ts",
+      "default": "./mount.mjs"
+    }
+  },
+  "scripts": {
+    "typecheck": "node --check files.mjs && node --check mount.mjs"
+  }
+}

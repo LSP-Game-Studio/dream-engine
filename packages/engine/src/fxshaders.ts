@@ -318,6 +318,8 @@ fn fs(in: VOut) -> @location(0) vec4f {
   let n = normalize(in.normal);
   var f = 1.0;
   if (in.look.x > 0.0) { f = in.look.y + (1.0 - in.look.y) * pow(1.0 - abs(dot(n, v)), in.look.x); }
+  // 指数是负的反过来：正对着最浓、轮廓处化掉——柱面看着是一团有厚度的光，不是一根管子
+  else if (in.look.x < 0.0) { f = in.look.y + (1.0 - in.look.y) * pow(abs(dot(n, v)), -in.look.x); }
   let fade = depthFade(in.clip.xy, in.clip.w, max(in.extra.y, 0.01));
   if (in.extra.z > 0.0) {
     let scene = textureLoad(gbufTex, vec2i(in.clip.xy), 0).b;

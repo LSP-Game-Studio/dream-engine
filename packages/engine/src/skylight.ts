@@ -17,8 +17,20 @@ export interface SkylightSettings {
   bounce: Vec3;
   /** 算镜头周围多远（米）。缺省 60；和 weather.shelter 取大的 */
   range: number;
+  /**
+   * 网格顶点里烘的遮蔽（uvAo 的第三个数）和天光重不重：0（缺省）= 两样相乘；1 = 取暗的那个。
+   * 顶点遮蔽是"往外探几米到几十米看开不开阔"的（@dream/volume 的地形）时，它和天光量的是同一件事，相乘等于暗两遍，给 1；
+   * 只画了衣褶、器物的缝的，两样不是一回事，留 0
+   */
+  overlap: number;
+  /** 立着的面收到几成天光：1（缺省）= 照半球色；阴天头顶的云比天边亮得多，0.45–0.6 更像（踏面亮、立面沉）。人（蒙皮的）不受影响 */
+  side: number;
+  /** 朝敞的那边再偏多少（缺省 0）：0.5–1 时背着敞处的面明显暗，一面崖、一面谷的地方看得出光从哪边来 */
+  lean: number;
+  /** 环境反射按反射的方向看不看得到天来压（缺省 0 = 不管，1 = 全按）：湿石头朝着天的那边亮，朝着崖的那边黑 */
+  mirror: number;
 }
-export const defaultSkylight = (): SkylightSettings => ({ strength: 0, floor: 0.24, bounce: [0.36, 0.3, 0.22], range: 60 });
+export const defaultSkylight = (): SkylightSettings => ({ strength: 0, floor: 0.24, bounce: [0.36, 0.3, 0.22], range: 60, overlap: 0, side: 1, lean: 0, mirror: 0 });
 
 const FLAT = 256;
 export const SKYLIGHT_SIZE: readonly [number, number, number] = [96, 32, 96];
@@ -183,8 +195,9 @@ export class Skylight {
   /** 写进帧 uniform：盖住哪里、几成、反光的颜色 */
   write(f: Float32Array, s: SkylightSettings): void {
     f.set([this.origin[0], this.origin[1], this.origin[2], this.size], FRAME.skylight);
-    f.set([SKYLIGHT_SIZE[1] * LAYER, Math.min(1, Math.max(0, s.strength)), Math.min(1, Math.max(0, s.floor)), 0], FRAME.skylight + 4);
+    f.set([SKYLIGHT_SIZE[1] * LAYER, Math.min(1, Math.max(0, s.strength)), Math.min(1, Math.max(0, s.floor)), Math.min(1, Math.max(0, s.overlap))], FRAME.skylight + 4);
     f.set([s.bounce[0], s.bounce[1], s.bounce[2], 0], FRAME.skylight + 8);
+    f.set([Math.min(1, Math.max(0, s.side)), Math.max(0, s.lean), Math.min(1, Math.max(0, s.mirror))], FRAME.skyShape);
   }
 
   destroy(): void {

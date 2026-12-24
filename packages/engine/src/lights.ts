@@ -20,6 +20,11 @@ export interface PointLightOptions {
   shadowNear?: number;
   /** 补光：只照亮，不在湿地、金属上打出高光（跟着主角走的灯用，不然地上总有一块跟着走的亮斑）；不投影。缺省 false。只对 pbr 材质有区别 */
   fill?: boolean;
+  /**
+   * 收拢 0..1（缺省 0 = 只有窗函数，照得匀）：1 = 窗函数之外再按平方反比往下掉，灯跟前一汪亮、半径的三成以外就暗下去——
+   * 灯笼、石灯照地用。同样的 intensity 会暗不少，给到两三倍
+   */
+  focus?: number;
 }
 
 /** 点光投影的设置（renderer.lights.shadows） */
@@ -48,6 +53,8 @@ export class PointLight {
   shadowNear: number;
   /** 补光：不打高光、不投影 */
   readonly fill: boolean;
+  /** 收拢 0..1，见 PointLightOptions.focus */
+  focus: number;
   /** @internal 正在用第几个投影名额（−1 = 没有） */
   slot = -1;
   /** @internal 加进来的时刻：刚亮起来的灯影子直接就有，不淡入 */
@@ -71,6 +78,7 @@ export class PointLight {
     this.intensity = o.intensity;
     this.radius = o.radius;
     this.fill = o.fill ?? false;
+    this.focus = Math.min(1, Math.max(0, o.focus ?? 0));
     this.shadow = !this.fill && (o.shadow ?? true);
     this.shadowNear = o.shadowNear ?? 0.3;
     this.born = system.time;
@@ -96,6 +104,11 @@ export class PointLightSystem {
   strength = 1;
   /** 分格：每个像素只算照得到它那一格的灯（见 packLightGrid）。false = 每个像素算全部的灯，画面一样、只是慢——量开销、对照用 */
   grid = true;
+  /**
+   * 点光掠射的高光收几成（缺省 0 = 不收，1 = 全收）：灯贴着地、挨着墙，眼睛也贴着地看过去时，糙的石板、泥地上那一圈反光收掉，
+   * 法线贴图拧到背面去的像素也不再一粒粒闪；磨光的、湿的照旧亮。有很多低处的灯的写实场景用
+   */
+  grazing = 0;
   /** 点光投影。count 缺省 0 = 关，不花任何东西 */
   readonly shadows: PointShadowSettings = { count: 0, resolution: 512, softness: 0.03, taps: 8 };
   /** @internal 投影名额：第 i 个给了哪盏灯、影子有多浓 */
@@ -272,7 +285,8 @@ export class PointLightSystem {
       out[o + 4] = l.color[0] * k;
       out[o + 5] = l.color[1] * k;
       out[o + 6] = l.color[2] * k;
-      out[o + 7] = l.fill ? -1 : l.slot + 1;
+      // 小数部分放 focus（0…0.4：不到 0.5，判投影的地方照旧）；补光没有
+      out[o + 7] = l.fill ? -1 : l.slot + 1 + (l.focus > 0 ? Math.min(1, l.focus) * 0.4 : 0);
       n++;
     }
     return n;

@@ -3,6 +3,7 @@
 import type { Layouts } from './pipelines';
 import { DECAL_LAYER_FORMAT, DEPTH_FORMAT, DISTORT_FORMAT, LOCAL_FORMAT } from './settings';
 import type { TargetFormats } from './settings';
+import type { SheerLayer } from './sheer';
 
 /** 泛光最多缩小几级（每级边长减半） */
 const BLOOM_LEVELS = 5;
@@ -37,6 +38,14 @@ export interface Targets {
   bloomPrefilterGroup: GPUBindGroup;
   /** bloomSources[i]：以第 i 级为输入的绑定组（缩小到 i + 1 级、放大到 i − 1 级时用） */
   bloomSources: GPUBindGroup[];
+  /** 半分辨率的遮蔽和合成遍读它的绑定组：头一次用 aoMode 'ambient' 时才建（occlusionLayer）；之前是 1 × 1 的占位，合成遍不读 */
+  occlusion: GPUTextureView | null;
+  occlusionGroup: GPUBindGroup;
+  /** 半分辨率的倒影（雨后的地，weather.pools）和合成遍读它的绑定组：头一次用到才建（mirrorLayer）；之前是 1 × 1 的占位 */
+  mirror: GPUTextureView | null;
+  mirrorGroup: GPUBindGroup;
+  /** 薄料那一遍的目标（sheer.ts）：头一次有薄料在画面里才建 */
+  sheer: SheerLayer | null;
   /** 局部曝光的两张小图（八分之一）和三遍各自的输入 */
   local: [GPUTextureView, GPUTextureView];
   localSources: GPUBindGroup[];
@@ -51,6 +60,26 @@ export function decalLayers(device: GPUDevice, layouts: Layouts, t: Targets): No
     return tex.createView();
   });
   return (t.decals = { views, group: device.createBindGroup({ label: 'decal-layers', layout: layouts.decalLayers, entries: views.map((resource, binding) => ({ binding, resource })) }) });
+}
+
+/** 遮蔽遍的目标：没有就建 */
+export function occlusionLayer(device: GPUDevice, layouts: Layouts, t: Targets): GPUTextureView {
+  if (t.occlusion !== null) return t.occlusion;
+  const tex = device.createTexture({ label: 'occlusion', size: [(t.width + 1) >> 1, (t.height + 1) >> 1], format: LOCAL_FORMAT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+  t.textures.push(tex);
+  t.occlusion = tex.createView();
+  t.occlusionGroup = device.createBindGroup({ label: 'occlusion', layout: layouts.fx, entries: [{ binding: 0, resource: t.occlusion }] });
+  return t.occlusion;
+}
+
+/** 倒影遍的目标：没有就建 */
+export function mirrorLayer(device: GPUDevice, layouts: Layouts, t: Targets): GPUTextureView {
+  if (t.mirror !== null) return t.mirror;
+  const tex = device.createTexture({ label: 'mirror', size: [(t.width + 1) >> 1, (t.height + 1) >> 1], format: LOCAL_FORMAT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+  t.textures.push(tex);
+  t.mirror = tex.createView();
+  t.mirrorGroup = device.createBindGroup({ label: 'mirror', layout: layouts.fx, entries: [{ binding: 0, resource: t.mirror }] });
+  return t.mirror;
 }
 
 /** 按 w × h 建一整套渲染目标。旧的那一套由调用方先销毁（Targets.textures） */
@@ -96,6 +125,7 @@ export function createTargets(
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
   });
   const distortView = distort.createView();
+  const noOcclusion = device.createTexture({ label: 'occlusion-none', size: [1, 1], format: LOCAL_FORMAT, usage: GPUTextureUsage.TEXTURE_BINDING });
   const hdrView = hdr.createView();
   const gbufView = gbuf.createView();
   const compositeView = composite.createView();
@@ -154,7 +184,7 @@ export function createTargets(
     outWidth: outW,
     outHeight: outH,
     shaded: shaded !== null ? shaded.createView() : null,
-    textures: [...(msaaColor !== null ? [msaaColor] : []), ...(msaaGbuf !== null ? [msaaGbuf] : []), msaaDepth, hdr, gbuf, composite, ...(shaded !== null ? [shaded] : []), distort, ...bloomTextures, ...localTextures],
+    textures: [...(msaaColor !== null ? [msaaColor] : []), ...(msaaGbuf !== null ? [msaaGbuf] : []), msaaDepth, hdr, gbuf, composite, ...(shaded !== null ? [shaded] : []), distort, noOcclusion, ...bloomTextures, ...localTextures],
     compositeGroup: postGroup('composite', hdrView, gbufView),
     // 最终遍的第二张贴图是泛光的第 0 级（没开泛光时它是全黑的，强度也是 0）
     finalGroup: postGroup('final', compositeView, bloomViews[0]!),
@@ -166,6 +196,11 @@ export function createTargets(
     decals: null,
     distort: distortView,
     distortGroup: device.createBindGroup({ label: 'distort', layout: layouts.distort, entries: [{ binding: 0, resource: distortView }, { binding: 1, resource: local[0] }] }),
+    occlusion: null,
+    occlusionGroup: device.createBindGroup({ label: 'occlusion-none', layout: layouts.fx, entries: [{ binding: 0, resource: noOcclusion.createView() }] }),
+    mirror: null,
+    mirrorGroup: device.createBindGroup({ label: 'mirror-none', layout: layouts.fx, entries: [{ binding: 0, resource: noOcclusion.createView() }] }),
+    sheer: null,
     bloom: bloomViews,
     bloomPrefilterGroup: bloomGroup('bloom-prefilter', compositeView),
     bloomSources: bloomViews.map((v, i) => bloomGroup(`bloom-${i}`, v)),

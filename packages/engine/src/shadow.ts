@@ -100,6 +100,12 @@ export interface ShadowCascadeInput extends Omit<ShadowFitInput, 'prevRadius'> {
   lambda: number;
   /** 上一帧各张的半径（没有的填 0 或者不给） */
   prevRadii?: ArrayLike<number>;
+  /**
+   * 取景贴着什么：'ground'（缺省）= 视线扫过的那块地面和上面 casterHeight 以内的东西；
+   * 'view' = 视锥的那一段本身，不管地面在哪（groundY、casterHeight 不用）——场景上下差几百米、没有一个"地面"的时候用。
+   * 画面外往这里投影子的高处（悬崖、楼）全靠 backExtend 收：给到场景最高和最低的落差除以光的高度角的正弦
+   */
+  fit?: 'ground' | 'view';
 }
 
 const RAYS: [number, number][] = [...CORNERS, [0, 0]];
@@ -126,6 +132,7 @@ export function fitShadowCascades(input: ShadowCascadeInput, out: ShadowFit[]): 
   const groundY = input.groundY ?? 0;
   const top = groundY + input.casterHeight;
   const inv = input.invViewProj;
+  const view = input.fit === 'view';
   // 每条视线（四角 + 正中）：起点、方向、落地的距离
   const rays: number[] = [];
   let near = Infinity;
@@ -141,8 +148,8 @@ export function fitShadowCascades(input: ShadowCascadeInput, out: ShadowFit[]): 
     dy /= len;
     dz /= len;
     let ground = dy < -1e-5 ? (groundY - a[1]) / dy : Infinity;
-    if (!(ground >= 0) || ground > input.maxDistance) ground = input.maxDistance;
-    const enter = a[1] <= top ? 0 : dy < -1e-5 ? (top - a[1]) / dy : Infinity;
+    if (view || !(ground >= 0) || ground > input.maxDistance) ground = input.maxDistance;
+    const enter = view || a[1] <= top ? 0 : dy < -1e-5 ? (top - a[1]) / dy : Infinity;
     near = Math.min(near, Math.min(enter, input.maxDistance));
     far = Math.max(far, ground);
     rays.push(a[0], a[1], a[2], dx, dy, dz, ground);
@@ -157,7 +164,8 @@ export function fitShadowCascades(input: ShadowCascadeInput, out: ShadowFit[]): 
         const t = Math.min(d, rays[r + 6]!);
         const x = rays[r]! + rays[r + 3]! * t;
         const z = rays[r + 2]! + rays[r + 5]! * t;
-        pts.push(x, groundY, z, x, top, z);
+        if (view) pts.push(x, rays[r + 1]! + rays[r + 4]! * t, z);
+        else pts.push(x, groundY, z, x, top, z);
       }
     }
     out[i] = fitPoints(pts, input, prevOf(i), out[i]);

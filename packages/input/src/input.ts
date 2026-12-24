@@ -12,6 +12,7 @@
 //   5. 读数对象是复用的：下一次 tick 会改写，要留就自己抄一份。
 import type { ActionSpec, Aim, AimedState, Device, FrameOf, StickState } from './actions';
 import { keyName, padName } from './glyphs';
+import { isReserved } from './keys';
 import { IDLE_PAD, PAD, PadReader, padStyle } from './pad';
 import type { PadButton, PadFrame, PadSnapshot, PadStyle } from './pad';
 
@@ -113,7 +114,7 @@ export interface Input<A extends Record<string, ActionSpec>, C extends string = 
   resetBindings(): void;
   /** 只含和缺省不同的 */
   saveBindings(): SavedBindings;
-  /** 读回来；认不得的跳过，互相打架就整份不用（返回 false），不会把玩家锁在外面 */
+  /** 读回来；认不得的跳过。新版本加的按钮占了玩家早就改用的键：让给玩家。还打架就整份不用（返回 false），不会把玩家锁在外面 */
   loadBindings(saved: unknown): boolean;
 
   // ── 设备那一侧喂进来（dom.ts、触屏控件、测试）──
@@ -125,7 +126,7 @@ export interface Input<A extends Record<string, ActionSpec>, C extends string = 
   /** 每帧喂一次手柄（null = 没接） */
   feedPad(p: PadSnapshot | null, dt: number): void;
   /** 触屏的推杆、按钮 */
-  touchStick(id: keyof A & string, x: number, y: number): void;
+  touchStick(id: keyof A & string, x: number, y: number, reach?: number): void;
   touchDown(id: keyof A & string): void;
   touchUp(id: keyof A & string): void;
   touchCancel(id: keyof A & string): void;
@@ -144,7 +145,7 @@ function own(s: ActionSpec): ActionSpec {
 
 export function createInput<const A extends Record<string, ActionSpec>, C extends string = string>(specs: A, opts: InputOptions<C> = {}): Input<A, C> {
   type Id = keyof A & string;
-  const slots = Object.entries(specs).map(([id, spec]): Slot => ({ id, spec: own(spec), down: new Set(), press: false, cancel: false, on: false, by: 'keys', label: spec.type === 'prompt' ? null : (spec.label ?? null), aim: { kind: 'auto' }, lastDir: null, sinceDir: Infinity, state: spec.type === 'stick' ? { x: 0, y: 0 } : off() }));
+  const slots = Object.entries(specs).map(([id, spec]): Slot => ({ id, spec: own(spec), down: new Set(), press: false, cancel: false, on: false, by: 'keys', label: spec.type === 'prompt' ? null : (spec.label ?? null), aim: { kind: 'auto' }, lastDir: null, sinceDir: Infinity, state: spec.type === 'stick' ? { x: 0, y: 0, reach: 0 } : off() }));
   const by = new Map(slots.map((s) => [s.id, s]));
   const get = (id: string): Slot => {
     const s = by.get(id);
@@ -161,7 +162,7 @@ export function createInput<const A extends Record<string, ActionSpec>, C extend
   const reader = new PadReader();
   let pad: PadFrame = IDLE_PAD, style: PadStyle = 'xbox', device: Device = 'keys';
   let mx = 0, my = 0, mouse = false, wake = 0;
-  const touch = new Map<string, [number, number]>();
+  const touch = new Map<string, [number, number, number]>();
   const watchers = new Set<(d: Device) => void>();
 
   const live = (s: Slot): boolean => (s.spec.in === undefined || (context !== null && s.spec.in.includes(context))) && (s.spec.type !== 'prompt' || s.label !== null);
@@ -209,7 +210,7 @@ export function createInput<const A extends Record<string, ActionSpec>, C extend
 
   const readStick = (s: Slot): void => {
     const st = s.state as StickState;
-    let x = 0, y = 0;
+    let x = 0, y = 0, reach = 0;
     if (live(s) && s.spec.type === 'stick') {
       const k = stickKeys(s);
       if (k) {
@@ -223,9 +224,11 @@ export function createInput<const A extends Record<string, ActionSpec>, C extend
       if (t) [x, y] = [x + t[0], y + t[1]];
       const l = Math.hypot(x, y);
       if (l > 1) [x, y] = [x / l, y / l];
+      reach = Math.max(Math.min(1, l), t?.[2] ?? 0);
     }
     st.x = x;
     st.y = y;
+    st.reach = reach;
   };
 
   /** 此刻往哪瞄 */
@@ -324,7 +327,7 @@ export function createInput<const A extends Record<string, ActionSpec>, C extend
       const mine = s.spec.type === 'stick' ? ((s.spec.keys as Record<StickDir, string[]>)[dir!] as string[]) : (((s.spec as { keys?: string[]; pad?: string[] })[d] ??= []) as string[]);
       const before = mine[0];
       if (before === code) return { ok: true, swapped: null };
-      const meets = (o: Slot): boolean => !o.spec.in || !s.spec.in || o.spec.in.some((c) => s.spec.in!.includes(c));
+      const meets = (o: Slot): boolean => meet(o, s);
       let swapped: string | null = null;
       for (const o of slots) {
         if (!meets(o) || !lists(o, d).some((l) => l !== mine && l.includes(code))) continue;
@@ -388,6 +391,15 @@ export function createInput<const A extends Record<string, ActionSpec>, C extend
           }
           if (codes(e.keys)) s.spec.keys = [...e.keys];
           if (codes(e.pad)) s.spec.pad = e.pad.filter(isPad);
+        }
+        // 存档里没提到的动作，缺省键要是被存档里的占了就让出来（存的时候还没有这个动作）
+        const said = (s: Slot): boolean => Object.hasOwn(saved, s.id) && !s.spec.fixed;
+        for (const s of slots) {
+          if (said(s) || s.spec.fixed || s.spec.type === 'stick') continue;
+          for (const d of ['keys', 'pad'] as const) {
+            const l = s.spec[d] as string[] | undefined;
+            if (l) (s.spec as { keys?: string[]; pad?: string[] })[d] = l.filter((c) => !slots.some((o) => said(o) && meet(o, s) && lists(o, d).some((v) => v.includes(c))));
+          }
         }
       });
     },
@@ -469,10 +481,10 @@ export function createInput<const A extends Record<string, ActionSpec>, C extend
       for (const b of pad.pressed) if (!heard('pad', b)) down(`p:${b}`, 'pad');
       if (pad.active) setDevice('pad');
     },
-    touchStick(id, x, y) {
+    touchStick(id, x, y, reach = Math.hypot(x, y)) {
       get(id);
       if (x === 0 && y === 0) touch.delete(id);
-      else touch.set(id, [x, y]);
+      else touch.set(id, [x, y, reach]);
     },
     touchDown(id) {
       const s = get(id);
@@ -493,15 +505,20 @@ export function createInput<const A extends Record<string, ActionSpec>, C extend
   };
 }
 
-/** 开局就把写错的表拦下来：场合写错、同一个场合里一个键绑了两件事、两根触屏摇杆 */
+/** 两个动作有没有同时有效的场合 */
+const meet = (a: Slot, b: Slot): boolean => !a.spec.in || !b.spec.in || a.spec.in.some((c) => b.spec.in!.includes(c));
+
+/** 开局就把写错的表拦下来：场合写错、用了浏览器的键、同一个场合里一个键绑了两件事、两根触屏摇杆 */
 function check(slots: readonly Slot[], contexts: readonly string[] | undefined): void {
   const seen = new Map<string, Slot[]>();
   for (const s of slots) {
     for (const c of s.spec.in ?? []) if (!contexts?.includes(c)) throw new Error(`动作 ${s.id} 写了不存在的场合：${c}`);
     const k = s.spec.type === 'stick' ? (s.spec.keys === 'wasd' ? Object.values(WASD).flat() : Object.values(s.spec.keys ?? {}).flat()) : (s.spec.keys ?? []);
     const p = s.spec.type === 'stick' ? (s.spec.pad ? [`摇杆 ${s.spec.pad}`] : []) : (s.spec.pad ?? []);
+    const bad = k.find(isReserved);
+    if (bad !== undefined) throw new Error(`${s.id} 不能用 ${bad}：Ctrl+W 会关掉页面，网页拦不住`);
     for (const key of [...k.map((x) => `键 ${x}`), ...p.map((x) => `手柄 ${x}`)]) {
-      for (const o of seen.get(key) ?? []) if (!o.spec.in || !s.spec.in || o.spec.in.some((c) => s.spec.in!.includes(c))) throw new Error(`${key} 同时绑给了 ${o.id} 和 ${s.id}（在同一个场合里）`);
+      for (const o of seen.get(key) ?? []) if (meet(o, s)) throw new Error(`${key} 同时绑给了 ${o.id} 和 ${s.id}（在同一个场合里）`);
       seen.set(key, [...(seen.get(key) ?? []), s]);
     }
   }

@@ -56,8 +56,8 @@ function scene(seed: number, swapped = 0.3, samples = 4) {
       return e;
     },
   } as unknown as Pipelines;
-  const materials = Array.from({ length: 9 }, (_, id) => ({ id, kind: id % 2 ? 'pbr' : 'toon', mask: id % 4 === 1, doubleSided: false, decal: id === 8, castShadow: id !== 6, outline: id % 3 === 0, bindGroup: {} }) as unknown as Material);
-  const meshes = Array.from({ length: 7 }, (_, id) => ({ id, skinned: id === 6, depth: null, vertexBuffer: {}, skinBuffer: null, indexBuffer: {}, parts: Array.from({ length: 1 + (id % 4) }, (_, i) => ({ start: id * 100 + i * 10, count: 3, material: pick(materials) })) }) as unknown as Mesh);
+  const materials = Array.from({ length: 9 }, (_, id) => ({ id, kind: id % 2 ? 'pbr' : 'toon', mask: id % 4 === 1, doubleSided: false, decal: id === 8, castShadow: id !== 6, outline: id % 3 === 0, bindGroup: {}, mainGroup: {}, data: Object.assign(new Float32Array(44), { 30: id === 7 ? 0.2 : 0 }) }) as unknown as Material);
+  const meshes = Array.from({ length: 7 }, (_, id) => ({ id, skinned: id === 6, depth: null, vertexBuffer: {}, skinBuffer: null, indexBuffer: {}, parts: Array.from({ length: 1 + (id % 4) }, (_, i) => ({ start: id * 100 + i * 3, count: 3, material: pick(materials) })) }) as unknown as Mesh);
   const stats = { drawCalls: 0, triangles: 0 } as RenderStats;
   const set = new BatchSet(pipes, stats, { mode: 'mixed' } as never);
   const list = new InstanceList(), spheres = new Float32Array(3000 * 4), data = new Float32Array(3000 * INSTANCE_FLOATS);
@@ -108,16 +108,20 @@ describe('批次', () => {
     const w = scene(seed, seed === 13 ? 0 : 0.3, samples);
     for (let i = 0; i < groves; i++) w.grove();
     for (let i = 0; i < 900; i++) w.add();
-    let table = new Uint32Array(8), used = 0, drawnTotal = 0;
+    let table = new Uint32Array(8), used = 0, drawnTotal = 0, shadowDraws = 0, shadowParts = 0;
     for (let round = 0; round < 12; round++) {
       for (let k = 0; k < 60; k++) (w.rnd() < 0.5 ? w.drop : w.add)();
       const cam = boxPlanes(w.rnd() * 200 - 100, 0, 30 + w.rnd() * 60);
       const cascades = 4, skyAt = round % 3 === 0 ? 3 : -1, skip = round % 4 === 1 ? 0b0110 : 0, least = [0, 0.5, 1.5, 0];
+      // 有几轮只画一段高度（东西散在 0..10 米）
+      const low = round % 3 === 1 ? 4 : -Infinity, high = round % 4 === 2 ? 7 : Infinity;
       const light = new Float32Array(24 * cascades);
       for (let c = 0; c < cascades; c++) light.set(boxPlanes(w.rnd() * 60 - 30, 0, 15 * (c + 1)), c * 24);
-      used = w.set.cull(w.list, w.spheres, w.data, cam, light, cascades, (n) => (table.length < n ? (table = new Uint32Array(n)) : table), skyAt, undefined, null, least, skip);
+      used = w.set.cull(w.list, w.spheres, w.data, cam, light, cascades, (n) => (table.length < n ? (table = new Uint32Array(n)) : table), skyAt, undefined, null, least, skip, low, high);
       expect(used).toBeLessThanOrEqual(table.length);
       expect(w.list.alike.subarray(0, groves).every((a) => a === 1)).toBe(true);
+      // 由近到远画：换的只是先后，画出来的一样
+      w.set.orderNear(used % 2 === 1, table, w.spheres, [cam[3]! % 200, 5, 30]);
 
       // 老老实实判一遍："哪一遍 : 网格 : 从第几个索引画 : 材质" → 槽位
       const want = new Map<string, number[]>();
@@ -128,6 +132,7 @@ describe('批次', () => {
       for (const t of w.things) {
         if (!t.visible) continue;
         const [x, y, z, r] = w.spheres.subarray(t.slot * 4, t.slot * 4 + 4) as unknown as [number, number, number, number];
+        if (y + r <= low || y - r >= high) continue;
         const inCam = (t.views & 1) !== 0 && sphereInFrustum(cam, x, y, z, r);
         t.materials.forEach((m, i) => {
           if (t.ghost) {
@@ -156,16 +161,26 @@ describe('批次', () => {
       const got = new Map<string, number[]>();
       const record = (which: Which, cascade: number): void => {
         let material: Material | null = null;
-        const groups = new Map(w.things.flatMap((t) => t.materials.map((m) => [m.bindGroup, m] as const)));
-        const seen: { part: number; id: number; slots: number[] }[] = [];
+        // 主遍的几列绑材质的 mainGroup（带远层的材质多几张图），影子、描边、剪影绑普通的那一组：绑错了这儿就找不到材质
+        const main = which === 'main' || which === 'late' || which === 'fade' || which === 'top';
+        const groups = new Map(w.things.flatMap((t) => t.materials.map((m) => [main ? m.mainGroup : m.bindGroup, m] as const)));
+        const seen: { part: number; id: number; slots: number[] }[] = [], things = new Map(w.things.map((t) => [t.slot, t]));
         const pass = {
           setPipeline() {},
           setBindGroup: (_: number, g: GPUBindGroup) => (material = groups.get(g)!),
           setVertexBuffer() {},
           setIndexBuffer() {},
-          drawIndexed: (_: number, count: number, start: number, __: number, first: number) => {
+          drawIndexed: (indices: number, count: number, start: number, __: number, first: number) => {
             expect(first + count).toBeLessThanOrEqual(used);
-            seen.push({ part: start, id: material!.id, slots: [...table.subarray(first, first + count)] });
+            const slots = [...table.subarray(first, first + count)];
+            if (which !== 'shadow') return void (expect(indices).toBe(3), seen.push({ part: start, id: material!.id, slots }));
+            // 阴影遍：挨着的几段一次画完，拆开来一段段对；镂空的、随风摆的一段一次、绑着自己的材质
+            shadowDraws++;
+            for (let at = start; at < start + indices; at += 3) for (const slot of slots) {
+              const own = things.get(slot)!.materials[things.get(slot)!.mesh.parts.findIndex((q) => q.start === at)]!;
+              if (own.mask || own.data[30]) expect([indices, material!.id]).toEqual([3, own.id]);
+              seen.push({ part: at, id: own.id, slots: [slot] });
+            }
           },
         } as unknown as GPURenderPassEncoder;
         w.set.drawBatches(pass, which, cascade);
@@ -179,10 +194,42 @@ describe('批次', () => {
       };
       for (const c of COLUMNS) record(c, 0);
       for (let c = 0; c < cascades; c++) record('shadow', c);
+      shadowParts += new Set([...want.keys()].filter((k) => k.startsWith('shadow'))).size;
+      // 增减过以后顺序还是排好的，该在的都在
+      const inner = w.set as unknown as { batches: Map<string, unknown>; sortedBatches: { mainPipe: { id: number }; material: { id: number }; mesh: { id: number } }[] }, order = inner.sortedBatches.map((b) => b.mainPipe.id * 1e6 + b.material.id * 1e3 + b.mesh.id);
+      expect(new Set(inner.sortedBatches)).toEqual(new Set(inner.batches.values()));
+      expect(order).toEqual([...order].sort((a, b) => a - b));
       const tidy = (m: Map<string, number[]>) => Object.fromEntries([...m].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, v.sort((a, b) => a - b)]));
       expect(tidy(got)).toEqual(tidy(want));
     }
     expect(drawnTotal).toBeGreaterThan(5000);
+    if (seed === 13) expect(shadowDraws).toBeLessThan(shadowParts * 0.8);
+  });
+
+  it('由近到远画：不透明的在前、镂空的在后，各自越往后越远', () => {
+    const w = scene(11, 0.3);
+    for (let i = 0; i < 400; i++) w.add();
+    const cam = boxPlanes(0, 0, 900), eye = [40, 10, -60];
+    let table = new Uint32Array(0);
+    w.set.cull(w.list, w.spheres, w.data, cam, new Float32Array(0), 0, (n) => (table = new Uint32Array(n)));
+    w.set.orderNear(true, table, w.spheres, eye);
+    const seen: { mask: boolean; near: number }[] = [];
+    let mask = false;
+    const byGroup = new Map(w.things.flatMap((t) => t.materials.map((m) => [m.mainGroup, m] as const)));
+    w.set.drawBatches({
+      setPipeline() {}, setVertexBuffer() {}, setIndexBuffer() {},
+      setBindGroup: (_: number, g: GPUBindGroup) => (mask = byGroup.get(g)!.mask),
+      drawIndexed: (_: number, count: number, __: number, ___: number, first: number) => {
+        const near = [...table.subarray(first, first + count)].map((q) => Math.hypot(w.spheres[q * 4]! - eye[0]!, w.spheres[q * 4 + 1]! - eye[1]!, w.spheres[q * 4 + 2]! - eye[2]!) - w.spheres[q * 4 + 3]!);
+        seen.push({ mask, near: Math.min(...near) });
+      },
+    } as unknown as GPURenderPassEncoder, 'main');
+    expect(seen.length).toBeGreaterThan(20);
+    for (let i = 1; i < seen.length; i++) {
+      expect(Number(seen[i]!.mask)).toBeGreaterThanOrEqual(Number(seen[i - 1]!.mask));
+      // 一桶是 √2 倍的距离
+      if (seen[i]!.mask === seen[i - 1]!.mask && seen[i]!.near > 1) expect(seen[i]!.near * 1.42).toBeGreaterThan(seen[i - 1]!.near);
+    }
   });
 
   it('同一种摆法的几段共用可见表里的一份；实例都拿掉以后摆法和批次也没了', () => {
@@ -207,7 +254,7 @@ describe('剔除：点光的六面', () => {
     let sd = 7;
     const rnd = (): number => ((sd = (Math.imul(sd, 1664525) + 1013904223) >>> 0) / 4294967296);
     const set = new BatchSet({ formats: { samples: 4 }, meshPipeline: () => ({ id: 0 }) } as never, {} as never, {} as never);
-    const material = { id: 1, kind: 'pbr', mask: false, doubleSided: false, decal: false, castShadow: true }, mesh = { id: 1, skinned: false, parts: [{ material }] };
+    const material = { id: 1, kind: 'pbr', mask: false, doubleSided: false, decal: false, castShadow: true, data: new Float32Array(44) }, mesh = { id: 1, skinned: false, parts: [{ material }] };
     const kind = set.retainKind(mesh as never, undefined, false);
     const list = new InstanceList(), spheres = new Float32Array(N * 4), data = new Float32Array(N * INSTANCE_FLOATS);
     for (let slot = 0; slot < N; slot++) {

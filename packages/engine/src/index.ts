@@ -50,20 +50,24 @@ export type { GpuContext } from './gpu';
 
 export { Renderer } from './renderer';
 export { Material, Mesh, packPbr, packShading, packSplat } from './mesh';
+export type { FarSheet, FarSurface } from './farsurface';
 export type { SplatOptions } from './mesh';
 export type { MaterialDetail, MaterialPbr } from './mesh';
-export type { MaterialOptions, MaterialShading, MeshPart, Model, Texture } from './mesh';
+export type { MaterialOptions, MaterialShading, MeshPart, Model, Sheer, Texture } from './mesh';
 export { Instance, SkinnedInstance } from './instance';
 export type { InstanceOptions, SkinnedInstanceOptions } from './instance';
 export { defaultSkylight } from './skylight';
-export { defaultCloudSea } from './cloudsea';
+export { WAKE_POINTS, defaultCloudSea } from './cloudsea';
 export type { CloudSea } from './cloudsea';
+export { defaultCloudBanks } from './cloudbanks';
+export type { CloudBank, CloudBanks } from './cloudbanks';
 export type { SkylightSettings } from './skylight';
 export { COMPACT_HDR_FORMAT, MAX_MATERIAL_KINDS, pickTargetFormats, targetBytesPerPixel } from './settings';
 export type { MeshFeature, TargetFormats } from './settings';
 export type {
   BloomSettings,
   FogSettings,
+  HazeSettings,
   EnvSettings,
   LightSettings,
   MaterialKind,
@@ -172,7 +176,7 @@ export type {
 export { GOVERNOR, ResolutionGovernor, createGovernor } from './governor';
 export type { GovernorConfig, GovernorState } from './governor';
 
-export { createClock, createFrameLoop } from './loop';
+export { createClock, createFrameLoop, frameStride } from './loop';
 export type { FrameClock, FrameLoop, FrameLoopOptions, FrameTimings } from './loop';
 
 export { PALETTE, hexToLinear, hexToSrgb, linearToSrgb, mixColor, srgbToLinear } from './color';
@@ -199,6 +203,7 @@ export type { ShadowCascadeInput, ShadowFit, ShadowFitInput } from './shadow';
 export { BLOCK_BYTES, decodeAstc4x4, decodeBc7, encodeAstc4x4, encodeBc7, encodeMipChain, halve, psnr, usesAlpha } from './texcodec';
 export type { BlockFormat, EncodedLevel } from './texcodec';
 export { TextureCompressor, defaultWorkerCount, pickBlockFormat } from './texcompress';
+export { GpuTexEncoder, type GpuBlock } from './texgpu';
 export type { CompressStats, TexWorkerLike } from './texcompress';
 export { CODEC_VERSION, cacheKey, fingerprint, runJob } from './texjob';
 export type { CachedTex, TexEnv, TexJob, TexResult } from './texjob';
@@ -209,4 +214,10 @@ export type { TaaSettings } from './taa';
 
 // 图片字节上的小工具：编 PNG、给透明处垫底色、贴图取色
 export { bleedAlpha, bleedPixels, colorSampler, encodePng } from './pixels';
-export { packMesh, packedBuffers, type PackedMesh } from './meshpack';
+export { compactMesh, packForTransfer, packMesh, packedBuffers, type PackedForTransfer, type PackedMesh } from './meshpack';
+// 后台线程的一次性任务、出错留底和显卡断开后的重新载入不从这里出：走子路径 @dream/engine/jobs、@dream/engine/boot（线程里、建渲染器之前用，不带上渲染器）
+// 着色器排队编译（RendererOptions.compileJobs）；宿主自己另编管线时也可以排
+export { compileJobs, createCompileQueue } from './compile';
+export type { CompileQueue, CompileQueueOptions } from './compile';
+export { isAppleTouch } from './device';
+export type { NavigatorLike } from './device';

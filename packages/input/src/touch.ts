@@ -174,7 +174,7 @@ export class TouchPad<A extends Record<string, ActionSpec>, C extends string = s
         f.oy += ((y - f.oy) * (d - r * 1.5)) / d;
       }
       const dx = x - f.ox, dy = y - f.oy, m = Math.hypot(dx, dy), a = clamp((m / r - STICK_DEAD) / (STICK_FULL - STICK_DEAD), 0, 1);
-      this.input.touchStick(f.id, m > 0 ? (dx / m) * a : 0, m > 0 ? (-dy / m) * a : 0);
+      this.input.touchStick(f.id, m > 0 ? (dx / m) * a : 0, m > 0 ? (-dy / m) * a : 0, m / r);
     } else if (f.kind === 'aimed') {
       const d = Math.hypot(x - f.ox, y - f.oy);
       // 落指处不一定在圆心：要真的拖过一段才算在瞄

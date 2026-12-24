@@ -11,11 +11,12 @@
 //   helix      绕两圈半往上的一条带子，底小（半径 0.45）顶大（1）、高 1、带宽 0.3
 //   crescent   水平的月牙：弧心朝 +z 张开 150°，外沿半径 1，中间最厚 0.42、两头收尖
 //   ring       水平的平环，外径 1、内径 0.6
+//   lune       上半球竖着切成五瓣里的一瓣：当中朝 +z、宽 72°，底在 y = 0、尖在顶上（分片亮、分片碎的大罩子）
 // uv：u 沿一圈（或沿带子的长度）0–1，v 从底 / 内沿 0 到顶 / 外沿 1（球是从南极到北极）
 import type { Vec3 } from '@dream/format';
 import { FX_MESH_INSTANCE_FLOATS } from './fxshaders';
 
-export const FX_MESH_SHAPES = ['sphere', 'hemisphere', 'cylinder', 'cone', 'helix', 'crescent', 'ring'] as const;
+export const FX_MESH_SHAPES = ['sphere', 'hemisphere', 'cylinder', 'cone', 'helix', 'crescent', 'ring', 'lune'] as const;
 export type FxMeshShape = (typeof FX_MESH_SHAPES)[number];
 
 /** 一个顶点的浮点数个数：位置 3、法线 3、uv 2 */
@@ -51,7 +52,7 @@ export interface FxMeshOptions {
   opacity?: number;
   /** 1 加色（缺省），0 半透明（尘、烟、黑气） */
   additive?: number;
-  /** 菲涅尔的指数：越大越只剩一圈边（护体罩 2–4）。缺省 0 = 不算，整面一样 */
+  /** 菲涅尔的指数：越大越只剩一圈边（护体罩 2–4）。缺省 0 = 不算，整面一样。负的反过来：当中浓、轮廓处化掉（光柱、雾柱） */
   fresnel?: number;
   /** 正对着看时还剩几成（0–1）。缺省 0.08 */
   fresnelMin?: number;
@@ -89,6 +90,7 @@ export const FX_MESH_EDGES: Readonly<Record<FxMeshShape, [number, number, number
   helix: [0.12, 0.35, 0.35, 0.35],
   crescent: [0.25, 0.25, 0.75, 0.06],
   ring: [0, 0, 0.7, 0.12],
+  lune: [0.02, 0.02, 0, 0],
 };
 
 export function sampleCurve(c: FxCurve, t: number): number {
@@ -145,8 +147,8 @@ export interface FxMeshBatch {
 }
 
 export class FxMeshSystem {
-  /** 同时最多几个：超了丢最旧的一次性的 */
-  readonly max = 256;
+  /** 同时最多几个：超了丢最旧的一次性的；一次性的都没有就只好丢最早加的常驻的，所以留宽些——藏着的（opacity 0）不打包、不上传，多占一格不费什么 */
+  readonly max = 640;
   private live: FxMesh[] = [];
   private readonly data = new Float32Array(this.max * FX_MESH_INSTANCE_FLOATS);
   private readonly batches: FxMeshBatch[] = FX_MESH_SHAPES.map((_, shape) => ({ shape, first: 0, count: 0 }));
@@ -310,6 +312,10 @@ export function buildFxMeshes(): { vertices: Float32Array; indices: Uint32Array;
   sheet(64, 4, (u, w) => {
     const r = 0.6 + 0.4 * w;
     return [[Math.sin(u * TAU) * r, 0, Math.cos(u * TAU) * r], [0, 1, 0]];
+  });
+  sheet(20, 24, (u, w) => {
+    const th = ((u - 0.5) * TAU) / 5, ph = (Math.PI / 2) * w, p: Vec3 = [Math.sin(th) * Math.cos(ph), Math.sin(ph), Math.cos(th) * Math.cos(ph)];
+    return [p, p];
   });
   return { vertices: new Float32Array(v), indices: new Uint32Array(idx), ranges };
 }

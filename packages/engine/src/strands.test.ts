@@ -1,6 +1,6 @@
 // 逐根发丝的打包：顶点、索引的个数和内容，外观写进 uniform 的位置。
 import { describe, expect, it } from 'vitest';
-import { STRAND_BONES, STRAND_BONE_OFFSET, STRAND_FLOATS, STRAND_VERTEX_FLOATS, buildStrandMesh, packStrandLook } from './strands';
+import { STRAND_BONES, STRAND_BONE_OFFSET, STRAND_FLOATS, STRAND_LEAST, STRAND_VERTEX_FLOATS, STRAND_WIDEN_INDEX, buildStrandMesh, packStrandLook, spreadOrder, strandHold, strandShare } from './strands';
 
 describe('发丝', () => {
   const set = {
@@ -62,5 +62,42 @@ describe('会动的发丝', () => {
     const d = packStrandLook(new Float32Array(STRAND_FLOATS), {});
     expect(d[33]).toBeCloseTo(0.0015, 6);
     expect(d[34]).toBeCloseTo(0.012, 6);
+  });
+});
+
+describe('远了合并、收尖、覆盖', () => {
+  it('缺省都关着：不合并、逐像素、不收尖、没有天光和亮边，粗细乘 1', () => {
+    const d = packStrandLook(new Float32Array(STRAND_FLOATS).fill(7), {});
+    expect(d[STRAND_WIDEN_INDEX]).toBe(1);
+    expect(Array.from(d.subarray(36, 40))).toEqual([0, 0, 0, 0]);
+    expect(strandShare(0.0004, 0, 100, 0.001)).toBe(1);
+  });
+  it('给了的写在各自的格子里', () => {
+    const d = packStrandLook(new Float32Array(STRAND_FLOATS), { coverage: 'line', taper: 0.5, halo: 0.25, rim: 2 });
+    expect(Array.from(d.subarray(36, 40))).toEqual([1, 0.5, 0.25, 2]);
+  });
+  it('画几成：粗过门槛的全画，细了按比例，远到头也留一点；根数乘粗细不变', () => {
+    expect(strandShare(0.0004, 1, 0.5, 0.0005)).toBe(1);
+    expect(strandShare(0.0004, 1, 4, 0.0004)).toBeCloseTo(0.25, 6);
+    expect(strandShare(0.0004, 1, 1e6, 0.0004)).toBe(STRAND_LEAST);
+  });
+  it('根数差不到一成就照旧画；头一回、差得多了才换', () => {
+    expect(strandHold(0, 1)).toBe(1);
+    expect(strandHold(1000, 1080)).toBe(1000);
+    expect(strandHold(1000, 920)).toBe(1000);
+    expect(strandHold(1000, 1200)).toBe(1200);
+  });
+  it('跳着的次序：每根一次；头上几成匀着落在整份里', () => {
+    for (const n of [1, 2, 7, 1000, 6561]) expect([...spreadOrder(n)].sort((a, b) => a - b)).toEqual(Array.from({ length: n }, (_, i) => i));
+    const some = [...spreadOrder(1000)].slice(0, 100).sort((a, b) => a - b), gaps = some.slice(1).map((v, i) => v - some[i]!);
+    expect(Math.max(...gaps)).toBeLessThanOrEqual(16);
+  });
+  it('排匀只换索引的先后：三角形还是那些，顶点一个不变', () => {
+    const n = 9, k = 3, set = { pointsPerStrand: k, positions: Float32Array.from({ length: n * k * 3 }, (_, i) => i), normals: new Float32Array(n * k * 3), depth: new Float32Array(n * k), rand: new Float32Array(n) };
+    const a = buildStrandMesh(set), b = buildStrandMesh(set, true), each = (k - 1) * 6;
+    expect(b.vertices).toEqual(a.vertices);
+    const cut = (x: Uint32Array): string[] => Array.from({ length: n }, (_, i) => x.subarray(i * each, (i + 1) * each).join());
+    expect(cut(b.indices)).not.toEqual(cut(a.indices));
+    expect(cut(b.indices).sort()).toEqual(cut(a.indices).sort());
   });
 });

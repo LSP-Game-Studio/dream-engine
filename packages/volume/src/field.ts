@@ -10,6 +10,16 @@ export interface Field {
   at(x: number, y: number, z: number): number;
   /** 走一米数值最多变多少（缺省 1） */
   readonly steep?: number;
+  /**
+   * 此外还可能突然错开多少（缺省 0）：岩壁一块进一块出的硬边，走几厘米就差几米，写进 steep 会让哪儿都跳不过去。
+   * 只在表面附近（这么多以内）错开，远处照旧守着 steep
+   */
+  readonly jump?: number;
+  /**
+   * 通常走一米变多少（缺省 = steep）。steep 要管住最坏的地方，往往比大多数地方陡好几倍，照它建网格几乎一格也省不下来；
+   * 给了这个，建网格先照它挑出表面附近的格子，再顺着表面一路跟到底：连着的面不会断，只可能漏掉整个藏在空处的小碎块
+   */
+  readonly usual?: number;
   /** 同一个场，只保证这个盒子里的值对 */
   within?(box: Box): Field;
 }

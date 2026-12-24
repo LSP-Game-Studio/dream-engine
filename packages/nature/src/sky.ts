@@ -24,6 +24,10 @@ export interface Sky {
   altitude: number;
   /** 夜里曝光往上提多少，见 daylight.ts */
   nightLift: number;
+  /** 白天有云时天和远雾亮几倍（缺省 1），见 daylight.ts */
+  glow: number;
+  /** 蓝调时刻 0..1（缺省 0 = 没有），见 daylight.ts */
+  blueHour: number;
   /** 这个钟点、天气的曝光；想做人眼适应的，每帧拿它乘一下写回 r.post.exposure */
   exposure: number;
   /** 白天的程度 0..1（给别处用：夜里人少、灯亮） */
@@ -68,6 +72,8 @@ export interface SkyOptions {
   smoke?: readonly Readonly<V3>[];
   /** 天空贴图多大（缺省 512；手机给 256）。钟点一直在走时用 128 */
   envSize?: number;
+  /** 地平线往下多少（方向的竖直分量）还是天边那一圈的颜色，再往下才是地面：站得高、脚下是云海或大海的场合给（缺省 0） */
+  haze?: number;
   /** apply 的最后叫：在这里调色、点窗户的灯 */
   onApply?: (d: Daylight) => void;
   /** 随机数的种子 */
@@ -89,7 +95,13 @@ export function cloudLayer(hour: number, w: Weather, d: Daylight): (x: number, y
   const cover = w === 'clear' ? 0.42 : w === 'cloudy' ? 0.8 : 0.95;
   const litC: V3 = mix(mul(mix([0.05, 0.06, 0.09], [1.25, 1.25, 1.28], day), 1 - cloud * 0.45), [1.15, 0.47, 0.22], low * 0.9 * (1 - cloud));
   const shadeC: V3 = mul(mix([0.012, 0.015, 0.025], [0.5, 0.56, 0.68], day), 1 - cloud * 0.5);
-  const sunN = d.day > 0.03 ? d.sun : d.moon;
+  // 蓝调时刻：云和天一个颜色，只剩一点深浅
+  if (d.blue > 0) for (let i = 0; i < 3; i++) {
+    const k = d.blue * (0.35 + 0.65 * cloud);
+    litC[i] = litC[i]! + (d.horizon[i]! * 1.12 - litC[i]!) * k;
+    shadeC[i] = shadeC[i]! + (d.zenith[i]! * 0.72 - shadeC[i]!) * k;
+  }
+  const sunN = d.day > 0.03 ? d.sun : d.moon, up = d.glow;
   return (x: number, y: number, z: number, c: V3): V3 => {
     if (y < 0.012) return c;
     const k = 1.25 / (y + 0.14);
@@ -100,7 +112,7 @@ export function cloudLayer(hour: number, w: Weather, d: Daylight): (x: number, y
     const thick = ss(1.12 - cover, 1.55 - cover, n * 1.25);
     const toSun = Math.max(0, x * sunN[0] + y * sunN[1] + z * sunN[2]);
     const g = 1 - thick * 0.62 + Math.pow(toSun, 6) * (1 - thick) * 0.5;
-    const col: V3 = [shadeC[0] + (litC[0] - shadeC[0]) * g, shadeC[1] + (litC[1] - shadeC[1]) * g, shadeC[2] + (litC[2] - shadeC[2]) * g];
+    const col: V3 = [(shadeC[0] + (litC[0] - shadeC[0]) * g) * up, (shadeC[1] + (litC[1] - shadeC[1]) * g) * up, (shadeC[2] + (litC[2] - shadeC[2]) * g) * up];
     const t = a * 0.96;
     return [c[0] + (col[0] - c[0]) * t, c[1] + (col[1] - c[1]) * t, c[2] + (col[2] - c[2]) * t];
   };
@@ -151,6 +163,8 @@ export function createSky(r: Renderer, o: SkyOptions = {}): Sky {
     canopy: 0,
     altitude: 0,
     nightLift: 0.9,
+    glow: 1,
+    blueHour: 0,
     exposure: 1,
     get day() {
       return day;
@@ -182,7 +196,11 @@ export function createSky(r: Renderer, o: SkyOptions = {}): Sky {
         const now = performance.now();
         const size = now - bakedAt < 2500 ? 128 : (o.envSize ?? 512);
         bakedAt = now;
-        r.setEnvironment(buildEnvMap(size, (x, y, z) => clouds(x, y, z, base(x, y, z) as V3)));
+        const haze = o.haze ?? 0, under = (x: number, y: number, z: number): V3 => {
+          const c = base(x, y, z) as V3, k = haze > 0 && y < 0.02 ? 1 - ss(haze, haze + 0.2, -y) : 0;
+          return k > 0 ? mix(c, d.horizon, k * ss(0.02, -0.02, y)) : c;
+        };
+        r.setEnvironment(buildEnvMap(size, (x, y, z) => clouds(x, y, z, under(x, y, z))));
       }
       // 积雪、淋湿：引擎按面的朝向和头顶有没有遮挡来算，所有的东西一起变
       r.weather.wet = w === 'rain' ? 1 : 0;

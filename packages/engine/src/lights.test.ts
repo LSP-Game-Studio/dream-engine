@@ -242,3 +242,18 @@ describe('点光的分格', () => {
     for (const [x, z] of [[0, 0], [500, -500], [5, 5]] as const) expect(lightsAt(out, cells, x, z)).toEqual([0, 1, 2]);
   });
 });
+
+describe('收拢的灯', () => {
+  const w = (o: { focus?: number; fill?: boolean }): number => {
+    const sys = new PointLightSystem(), out = new Float32Array(8);
+    sys.add({ position: [0, 0, 0], color: WARM, intensity: 1, radius: 5, ...o });
+    sys.pack([0, 0, 0], out, 0);
+    return out[7]!;
+  };
+  it('focus 放在投影名额那一格的小数里：不给就是原来的数，补光不带，永远不到"有投影"的 0.5', () => {
+    expect(w({})).toBe(0);
+    expect(w({ focus: 1 })).toBeCloseTo(0.4, 5);
+    expect(w({ focus: 9 })).toBeLessThan(0.5);
+    expect(w({ focus: 1, fill: true })).toBe(-1);
+  });
+});

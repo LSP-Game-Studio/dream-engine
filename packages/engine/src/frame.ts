@@ -11,7 +11,7 @@ import type { GpuContext } from './gpu';
 import { LIGHT_GRID_FLOATS, packLightGrid } from './lights';
 import type { PointLightSystem } from './lights';
 import { edgeContourUniform, edgeInnerUniform, outlineFarUniform } from './outline';
-import type { BloomSettings, EnvSettings, FogSettings, LightSettings, OutlineMode, OutlineSettings, PostSettings, ShadowSettings, TargetFormats, ToonSettings } from './settings';
+import type { BloomSettings, EnvSettings, FogSettings, HazeSettings, LightSettings, OutlineMode, OutlineSettings, PostSettings, ShadowSettings, TargetFormats, ToonSettings } from './settings';
 import { FRAME, OVERLAY, POINT_LIGHT_FLOATS, POST, SHADOW_CASCADES, TRAMPLE_MAX } from './shaders';
 import type { ShadowFit } from './shadow';
 import type { RenderStats } from './stats';
@@ -55,14 +55,17 @@ export interface FrameSource {
   readonly outline: OutlineSettings;
   readonly shadow: ShadowSettings;
   readonly fog: FogSettings;
+  readonly haze: HazeSettings;
   readonly post: PostSettings;
   readonly bloom: BloomSettings;
   readonly wind: { direction: [number, number]; strength: number };
-  readonly weather: { snow: number; wet: number };
+  readonly weather: { snow: number; wet: number; hollows: number; damp: number; pools: number };
   readonly pusher: { position: Vec3; radius: number };
   readonly trample: Float32Array;
   /** 调色脉冲这一帧的量（gradepulse.ts）：乘在曝光、饱和度上的倍数，加在暗角强度上的量 */
   readonly localActive: boolean;
+  /** 遮蔽这一帧是不是单独一遍算好的（post.aoMode = 'ambient'） */
+  readonly occlusionActive: boolean;
   readonly grade: { readonly exposure: number; readonly saturation: number; readonly vignette: number };
   readonly edgeTint: { color: Vec3; strength: number };
   readonly lights: PointLightSystem;
@@ -76,6 +79,8 @@ export interface FrameSource {
   readonly fxInfo: Float32Array;
   /** 写进 frame.pointShadowInfo / pointShadow 的数（渲染器每帧填） */
   readonly pointShadowData: Float32Array;
+  /** 画面里最近的那件薄料多深（米；没有是 0）：sheer.ts 按它定几层之间的权重 */
+  readonly sheerDepth: number;
 }
 
 /**
@@ -107,7 +112,13 @@ export function writeFrameUniforms(
   const cam = s.camera;
   const { toon, fog, outline, light, post } = s;
   if (skylight && sky) skylight.write(f, s.skylight);
-  else f[FRAME.skylight + 5] = 0;
+  else {
+    f[FRAME.skylight + 5] = 0;
+    f.set([1, 0, 0], FRAME.skyShape);
+  }
+  // 垫的天（SKY_FILL_SHADER）：和合成遍画的天一样亮
+  f[FRAME.skylight + 11] = s.envMips > 0.5 ? Math.max(0, s.post.sky) : 0;
+  f[FRAME.skyShape + 3] = Math.min(1, Math.max(0, s.weather.hollows));
   const resScale = targets.height / 1080;
   f.set(cam.viewProj, FRAME.viewProj);
   f.set(cam.view, FRAME.view);
@@ -147,6 +158,12 @@ export function writeFrameUniforms(
   }
   put4(f, FRAME.fogColor, fog.color[0], fog.color[1], fog.color[2], fog.opacity);
   put4(f, FRAME.fogParams, fog.start, Math.max(fog.end, fog.start + 1e-3), fog.heightBottom, Math.max(fog.heightTop, fog.heightBottom + 1e-3));
+  {
+    const h = s.haze, on = h.amount > 0 && s.envMips > 0;
+    put4(f, FRAME.haze, on ? Math.min(1, h.amount) : 0, Math.max(0, h.start), 1 / Math.max(1, h.distance), h.base);
+    put4(f, FRAME.haze + 4, h.tint[0] * post.sky, h.tint[1] * post.sky, h.tint[2] * post.sky, 1 / Math.max(1, h.thin));
+    put4(f, FRAME.haze + 8, 1 - 0.35 * h.blue, 1, 1 + 0.45 * h.blue, Math.min(1, Math.max(0, s.shadow.clouds)));
+  }
   put4(f, FRAME.flashColor, toon.flashColor[0], toon.flashColor[1], toon.flashColor[2], Math.max(toon.rimSoftness, 1e-3));
   put4(f, FRAME.dissolveColor, toon.dissolveColor[0], toon.dissolveColor[1], toon.dissolveColor[2], Math.max(toon.dissolveEdge, 1e-3));
   const modeIndex = OUTLINE_MODE_INDEX[outline.mode];
@@ -185,12 +202,14 @@ export function writeFrameUniforms(
     ls.all = lightAll;
   }
   for (let i = 0; i < LIGHT_GRID_FLOATS; i++) f[FRAME.lightGrid + i] = ls.grid[i]!;
+  f[FRAME.lightGridSize + 2] = Math.min(1, Math.max(0, s.lights.grazing));
   f[FRAME.lightInfo] = lightCount;
   f[FRAME.lightInfo + 1] = s.envMips;
   f[FRAME.lightInfo + 2] = Math.min(1, Math.max(0, s.env.diffuse));
   f[FRAME.lightInfo + 3] = s.env.conserve ? 1 : 0;
   s.stats.pointLights = lightCount;
   f.set(s.fxInfo, FRAME.fxInfo);
+  put4(f, FRAME.wet, Math.min(1, Math.max(0, s.weather.damp)), Math.min(1, Math.max(0, s.weather.pools)), s.sheerDepth, 0);
   f.set(s.pointShadowData, FRAME.pointShadowInfo);
   queue.writeBuffer(u.frameBuffer, 0, f);
   if (shadowOn) {
@@ -223,6 +242,7 @@ export function writeFrameUniforms(
   put4(p, POST.volume, post.volumetric, post.volumetricDistance, Math.min(0.95, Math.max(0, post.volumetricForward)), post.volumetricTop);
   put4(p, POST.ssr, post.ssr, Math.max(0.1, post.ssrDistance), Math.max(0.01, post.ssrThickness), Math.max(0, post.aoFine));
   put4(p, POST.local, s.localActive ? Math.min(1, Math.max(0, post.localShadows)) : 0, s.localActive ? Math.min(1, Math.max(0, post.localHighlights)) : 0, Math.max(0.1, post.localMax), Math.max(0.01, post.aoFineRadius));
+  put4(p, POST.occlusion, s.occlusionActive ? 1 : 0, Math.min(1, Math.max(0, post.aoDirect)), 0, 0);
   put4(p, POST.keep, post.keepColor[0], post.keepColor[1], post.keepColor[2], keepOn ? Math.max(0.17, Math.cos((Math.min(80, post.keepWidth) * Math.PI) / 180)) : 0);
   const tint = s.edgeTint;
   put4(p, POST.edgeTint, tint.color[0], tint.color[1], tint.color[2], Number.isFinite(tint.strength) ? Math.min(1, Math.max(0, tint.strength)) : 0);

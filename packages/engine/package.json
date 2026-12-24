@@ -6,6 +6,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./boot": "./src/boot.ts",
+    "./device": "./src/device.ts",
+    "./jobs": "./src/jobs.ts",
     "./meshpack": "./src/meshpack.ts",
     "./testkit": "./src/testkit.ts"
   },

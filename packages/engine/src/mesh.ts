@@ -1,7 +1,8 @@
 // 材质、网格和上传好的模型：GPU 句柄加上合批要用的那点信息。由 Renderer.createMaterial / createMesh / uploadModel 建。
 // 材质和网格共用一个 id 计数（批次的键和排序用），所以放在同一个文件里。
 import type { AlphaMode, AssetSource, Bounds, ClipData, Rgba, SkeletonData, Vec3 } from '@dream/format';
-import type { MaterialKind } from './settings';
+import { packFar, type FarSurface } from './farsurface';
+import type { MaterialKind, MeshFeature } from './settings';
 import { MATERIAL_FLOATS, SPLAT_FLOATS } from './shaders';
 
 export interface Texture {
@@ -23,6 +24,12 @@ export interface MaterialOptions {
    * 不写深度、不写法线缓冲（环境遮蔽和反射读到的还是底下的地面），深度往镜头这边偏一点，贴着地也不闪。不投影子
    */
   decal?: boolean;
+  /**
+   * 薄料（纱、绡、薄绸）：真的半透明，透得见身后的东西——衣裳、山、云、天。true = 全用缺省。只有 kind 'pbr' 认，建的时候定，之后不能切换。
+   * 正对着看一层遮住几成 = baseColor 的 a × 贴图的 a × 顶点色的 a（都不给就是 1，看着是不透明的）。
+   * 几层叠着和画的先后无关（sheer.ts），网格不用排序；蒙皮的、不蒙皮的、每帧改写顶点的都行。不描外壳线，alphaMode、decal 不管用
+   */
+  sheer?: boolean | Sheer;
   doubleSided?: boolean;
   /** 是否画外壳描边 */
   outline?: boolean;
@@ -37,6 +44,30 @@ export interface MaterialOptions {
   wash?: number;
   stroke?: number;
   grain?: number;
+  /**
+   * 三向投影（pbr3）远看的那一层：一铺一两百米的整面崖，底色、法线、遮蔽一起上，石头的颜色也按像素算（见 farsurface.ts）。
+   * 缺省没有。给了以后底色 = baseColor × 顶点色 × 贴图相对它平均色的倍数（baseColor 就是石头的反照率），detailFar 不用了；只管不蒙皮的网格
+   */
+  far?: FarSurface;
+  /** 三向投影（pbr3）：第二层纹理的凹凸有多强、远处换成多大的密度（见 MaterialPbr 的同名项） */
+  macroNormal?: number;
+  detailFar?: number;
+  /** 三向投影（pbr3）：贴脸看的第三层纹理、青苔、水渍（见 MaterialPbr 的同名项） */
+  nearScale?: number;
+  nearStrength?: number;
+  moss?: number;
+  mossColor?: Vec3;
+  mossScale?: number;
+  streaks?: number;
+  /** 石面的高低、几个一米、潮气往洼里聚；灯罩的当中亮、乘顶点色：见 MaterialPbr */
+  relief?: number;
+  reliefScale?: number;
+  dampPools?: number;
+  wholeWalls?: boolean;
+  glowCore?: number;
+  glowTint?: number;
+  glowPatch?: number;
+  glowPatchSize?: number;
   /** PBR 材质（kind = pbr）：粗糙度 0..1（缺省 0.5）、金属度 0..1（缺省 0） */
   roughness?: number;
   metallic?: number;
@@ -77,6 +108,8 @@ export interface MaterialOptions {
   sway?: number;
   swayBy?: 'height' | 'v';
   flutter?: number;
+  /** 树叶、草的卡片：背面也用网格自己给的法线（见 MaterialPbr；只有 pbr 认，缺省 false）。和 hairFlow 占同一格，true 盖过它 */
+  roundNormals?: boolean;
 }
 
 /**
@@ -163,6 +196,49 @@ export interface MaterialPbr {
   detail?: MaterialDetail;
   detailScale?: number;
   detailStrength?: number;
+  /**
+   * 大尺度的凹凸（只有 pbr3 认；缺省 0 = 不算）：法线贴图和遮蔽按 detailScale 倍的密度再取一遍，叠上去的强度。
+   * 山崖这种大东西，网格出不了几米一级的层理和裂缝，远看全靠它。要 detailScale > 0
+   */
+  macroNormal?: number;
+  /**
+   * 远处第二层纹理改用这个密度（只有 pbr3 认；缺省 0 = 远近一样）：detailScale 是几倍密的细纹时，隔远了缩成一片灰、没有用了，
+   * 换成比贴图本身还大的（比如 0.17）——远山上看不出一格格重复。换的那一段两样都淡到没有，看不见接缝；每个像素还是只多取一遍
+   */
+  detailFar?: number;
+  /**
+   * 贴脸看的第三层纹理（只有 pbr3 认；缺省 0 = 没有）：同一张贴图按 worldScale 的 nearScale 倍再铺一遍，十几米以内才淡进来，
+   * 颜色和凹凸一起加，强度 nearStrength（缺省 0.6）。一张图管一整面崖的时候用
+   */
+  nearScale?: number;
+  nearStrength?: number;
+  /** 青苔（只有 pbr3 认；缺省 0 = 没有，1 = 朝上的面差不多盖满）、颜色（线性）、一片多大（每米几格噪声，缺省 0.9）：长在朝上的面和缝里 */
+  moss?: number;
+  mossColor?: Vec3;
+  mossScale?: number;
+  /** 往下挂的黑水渍（只有 pbr3 认；缺省 0 = 没有，1 = 很重）：竖着一道道，只在陡的面上 */
+  streaks?: number;
+  /**
+   * 石面自己的高低（只有 pbr3 认；缺省 0 = 没有），米：凿痕、踩出来的洼，一两掌宽一个——贴图只有细纹时，一块石头近看才不是平的一片麻点。
+   * 0.01–0.03；reliefScale = 每米几个（缺省 4）
+   */
+  relief?: number;
+  reliefScale?: number;
+  /** 潮气（renderer.weather.damp）往洼里聚几成（只有 pbr3 认；缺省 0 = 匀匀一层）：洼处光亮、凸处半干、立面只沉颜色。要和 relief 一起用 */
+  dampPools?: number;
+  /**
+   * 立面顺着墙的朝向整张投，不拆成两个轴各投一半（只有 pbr3 认；缺省 false）：砌的石块、台阶这种平的面用——斜着摆时花纹不拉长、不叠影。
+   * 圆的、起伏大的（山崖）别开：朝向每 22.5° 换一档，换的地方有接缝。不和 nearScale、macroNormal 同用
+   */
+  wholeWalls?: boolean;
+  /** 自发光当中亮、边上暗（只有 pbr 认；缺省 0 = 匀的）：灯笼、灯罩——火在里头，正对着眼睛的地方最亮。负的（到 −1）反过来，斜着的面和边棱亮：晶石、冰 */
+  glowCore?: number;
+  /** 自发光乘几成顶点色（只有 pbr 认；缺省 0）：灯罩上画的篾、两头的暗 */
+  glowTint?: number;
+  /** 自发光一片亮一片暗几成（只有 pbr 认；缺省 0 = 匀的）：窗纸后头这儿一盏灯、那儿一个柜子，不是一整块发光板 */
+  glowPatch?: number;
+  /** 上面那一片片多大（米，缺省 1.6）；按世界坐标 */
+  glowPatchSize?: number;
   /** 皮肤的透光：明暗交界往暗处渗一截、偏红（缺省 0 = 不算；皮肤用 0.6 上下） */
   subsurface?: number;
   /**
@@ -202,12 +278,72 @@ export function packPbr(data: Float32Array, o: MaterialPbr): Float32Array {
     data[25] = DETAIL_INDEX[o.detail];
     if (data[27] === 0 && o.detailStrength === undefined) data[27] = 1;
   }
+  // 和 hairFlow 占同一格：pbr3 没有发丝
+  if (o.detailFar !== undefined) data[24] = Math.min(1, Math.max(0, o.detailFar));
+  // 和 detail 占同一格：pbr3 不认 detail，pbr 不认 macroNormal
+  if (o.macroNormal !== undefined) data[25] = Math.max(0, o.macroNormal);
   if (o.detailScale !== undefined) data[26] = Math.max(0, o.detailScale);
   if (o.detailStrength !== undefined) data[27] = Math.max(0, o.detailStrength);
   if (o.subsurface !== undefined) data[28] = Math.max(0, o.subsurface);
   if (o.layerNoise !== undefined) data[29] = Math.max(0, o.layerNoise);
   if (o.sway !== undefined) data[30] = Math.max(0, o.sway) * (o.swayBy === 'v' ? -1 : 1);
   if (o.flutter !== undefined) data[31] = Math.max(0, o.flutter);
+  if (o.nearScale !== undefined) data[32] = Math.max(0, o.nearScale);
+  if (o.nearStrength !== undefined) data[33] = Math.max(0, o.nearStrength);
+  if (o.moss !== undefined) data[34] = Math.max(0, o.moss);
+  if (o.streaks !== undefined) data[35] = Math.min(1, Math.max(0, o.streaks));
+  if (o.mossColor !== undefined) data.set(o.mossColor, 36);
+  if (o.mossScale !== undefined) data[39] = Math.max(0, o.mossScale);
+  // 和 nearScale、nearStrength 占同一格：pbr 没有近层，pbr3 不认灯罩
+  if (o.glowCore !== undefined) data[32] = Math.min(1, Math.max(-1, o.glowCore));
+  if (o.glowTint !== undefined) data[33] = Math.min(1, Math.max(0, o.glowTint));
+  // 和 moss、streaks 占同一格
+  if (o.glowPatch !== undefined) data[34] = Math.min(1, Math.max(0, o.glowPatch));
+  if (o.glowPatchSize !== undefined) data[35] = 1 / Math.max(0.05, o.glowPatchSize);
+  if (o.relief !== undefined) data[40] = Math.max(0, o.relief);
+  if (o.reliefScale !== undefined) data[41] = Math.max(0, o.reliefScale);
+  if (o.dampPools !== undefined) data[42] = Math.min(1, Math.max(0, o.dampPools));
+  if (o.wholeWalls !== undefined) data[43] = o.wholeWalls ? 1 : 0;
+  return data;
+}
+
+/**
+ * 这个材质用到了哪几样被 omit 掉的功能（RendererOptions.omit；纯函数）。读材质 uniform 的 CPU 副本，
+ * 和 shaders.ts 主遍里 when(…) 的那几个条件一一对应：改了那边要改这边。weather 不是材质的参数，不在这里
+ */
+export function omittedUses(kind: MaterialKind, data: Float32Array, omit: ReadonlySet<MeshFeature>): MeshFeature[] {
+  const out: MeshFeature[] = [];
+  if (omit.size === 0 || (kind !== 'pbr' && kind !== 'pbr3' && kind !== 'pbr3far' && kind !== 'splat')) return out;
+  const use = (feature: MeshFeature, on: boolean): void => {
+    if (on && omit.has(feature)) out.push(feature);
+  };
+  use('layers', (kind === 'pbr3' || kind === 'pbr3far') && data[29]! > 0);
+  use('detail', kind === 'pbr' && data[25]! > 0.5);
+  // 不受光的材质不走下面这几段
+  if (data[10]! >= 0.5) return out;
+  use('sheen', data[20]! > 0);
+  use('hair', data[22]! > 0);
+  use('mirror', data[18]! > 0);
+  // roundNormals 的 subsurface 是树叶的透光，走另一条路，omit 不碰它
+  use('skin', data[28]! > 0 && data[24]! < 1.5);
+  return out;
+}
+
+/** 薄料的几个数（MaterialOptions.sheer、Material.setSheer） */
+export interface Sheer {
+  /** 斜着看变密几成：0 = 哪边看都一样，1（缺省）= 视线斜穿过去走得长，褶的侧面、轮廓自己变密 */
+  grazing?: number;
+  /** 光从背面照过来时透过来几成，0..1，缺省 0.5 */
+  glow?: number;
+  /** 投的影子有不透明的几成浓：0（不投）..1，缺省 0.5。按阴影图的纹素隔着点投，实际只分四档（0.25 / 0.5 / 0.75 / 1，取最近的） */
+  shadow?: number;
+}
+
+/** 把薄料的数写进材质 uniform 的 CPU 副本（纯函数，单测用）：params9.xyz。没给的不动 */
+export function packSheer(data: Float32Array, o: Sheer): Float32Array {
+  if (o.grazing !== undefined) data[40] = Math.min(1, Math.max(0, o.grazing));
+  if (o.glow !== undefined) data[41] = Math.min(1, Math.max(0, o.glow));
+  if (o.shadow !== undefined) data[42] = Math.min(1, Math.max(0, o.shadow));
   return data;
 }
 
@@ -232,6 +368,8 @@ export class Material {
   readonly kind: MaterialKind;
   readonly mask: boolean;
   readonly decal: boolean;
+  /** 薄料：不在主遍里画，另有一遍（sheer.ts） */
+  readonly sheer: boolean;
   readonly doubleSided: boolean;
   outline: boolean;
   castShadow: boolean;
@@ -241,6 +379,8 @@ export class Material {
   readonly buffer: GPUBuffer;
   /** @internal */
   bindGroup: GPUBindGroup;
+  /** @internal 主遍绑的那一组：有远层的多几张图，别的材质和 bindGroup 是同一个 */
+  mainGroup: GPUBindGroup;
 
   /** @internal */
   constructor(
@@ -251,13 +391,18 @@ export class Material {
     o: MaterialOptions,
     flatNormal: Texture = white,
     splat?: SplatOptions & { controlSampler: GPUSampler },
+    /** 建的时候、每次 setPbr 之后叫一次（渲染器拿它查有没有用到 omit 掉的功能） */
+    private readonly check?: ((m: Material) => void) | undefined,
+    farLayout?: GPUBindGroupLayout,
   ) {
     this.name = o.name ?? 'material';
-    this.kind = o.kind ?? 'toon';
-    this.mask = o.alphaMode === 'mask';
-    this.decal = o.decal ?? false;
+    const kind = o.kind ?? 'toon';
+    this.kind = kind === 'pbr3' && o.far && farLayout ? 'pbr3far' : kind;
+    this.sheer = kind === 'pbr' && (o.sheer ?? false) !== false;
+    this.mask = o.alphaMode === 'mask' && !this.sheer;
+    this.decal = (o.decal ?? false) && !this.sheer;
     this.doubleSided = o.doubleSided ?? false;
-    this.outline = o.outline ?? true;
+    this.outline = (o.outline ?? true) && !this.sheer;
     this.castShadow = (o.castShadow ?? true) && !this.decal;
     const base = o.baseColor ?? [1, 1, 1, 1];
     const c2 = o.color2 ?? [base[0] * 0.8, base[1] * 0.8, base[2] * 0.8];
@@ -268,7 +413,9 @@ export class Material {
     // PBR：同一块 uniform 换一种读法（见 shaders.ts 主遍的 pbr 分支）
     // 最后一格：卡通材质用不用法线贴图（给了 normalTexture 才用；缺省 0，着色器里那一段不走，画面和没有这个功能时一样）
     this.data.set([o.normalStrength ?? 1, o.worldScale ?? 1, 0, this.kind === 'toon' && o.normalTexture ? 1 : 0], 16);
-    if (this.kind === 'pbr' || this.kind === 'pbr3' || this.kind === 'splat') packPbr(this.data, { emissive: o.emissive ?? [0, 0, 0], roughness: o.roughness ?? 0.5, metallic: o.metallic ?? 0, specular: o.specular ?? 0.04, envScale: o.envScale ?? 1, reflect: o.reflect ?? 0, sheen: o.sheen ?? 0, sheenRoughness: o.sheenRoughness ?? 0.5, hair: o.hair ?? 0, hairShift: o.hairShift ?? 0.05, hairFlow: o.hairFlow ?? 'down', detail: o.detail ?? 'none', detailScale: o.detailScale ?? 0, detailStrength: o.detailStrength ?? 1, subsurface: o.subsurface ?? 0, layerNoise: o.layerNoise ?? 0, sway: o.sway ?? 0, swayBy: o.swayBy ?? 'height', flutter: o.flutter ?? 0 });
+    if (kind === 'pbr' || kind === 'pbr3' || kind === 'splat') packPbr(this.data, { emissive: o.emissive ?? [0, 0, 0], roughness: o.roughness ?? 0.5, metallic: o.metallic ?? 0, specular: o.specular ?? 0.04, envScale: o.envScale ?? 1, reflect: o.reflect ?? 0, sheen: o.sheen ?? 0, sheenRoughness: o.sheenRoughness ?? 0.5, hair: o.hair ?? 0, hairShift: o.hairShift ?? 0.05, hairFlow: o.hairFlow ?? 'down', detail: o.detail ?? 'none', detailScale: o.detailScale ?? 0, detailStrength: o.detailStrength ?? 1, macroNormal: kind === 'pbr3' ? (o.macroNormal ?? 0) : undefined, detailFar: kind === 'pbr3' ? (o.detailFar ?? 0) : undefined, subsurface: o.subsurface ?? 0, layerNoise: o.layerNoise ?? 0, sway: o.sway ?? 0, swayBy: o.swayBy ?? 'height', flutter: o.flutter ?? 0, ...(kind === 'pbr3' ? { nearScale: o.nearScale ?? 0, nearStrength: o.nearStrength ?? 0.6, moss: o.moss ?? 0, streaks: o.streaks ?? 0, mossColor: o.mossColor ?? [0.03, 0.04, 0.012], mossScale: o.mossScale ?? 0.9, relief: o.relief ?? 0, reliefScale: o.reliefScale ?? 4, dampPools: o.dampPools ?? 0, wholeWalls: o.wholeWalls ?? false } : kind === 'pbr' ? { glowCore: o.glowCore ?? 0, glowTint: o.glowTint ?? 0, glowPatch: o.glowPatch ?? 0, glowPatchSize: o.glowPatchSize ?? 1.6 } : {}), ...(kind === 'pbr' && o.roundNormals ? { roundNormals: true } : {}) });
+    if (this.sheer) packSheer(this.data, { grazing: 1, glow: 0.5, shadow: 0.5, ...(typeof o.sheer === 'object' ? o.sheer : {}) });
+    check?.(this);
     this.buffer = device.createBuffer({
       label: `material ${this.name}`,
       size: MATERIAL_FLOATS * 4,
@@ -294,6 +441,7 @@ export class Material {
           { binding: 8, resource: splat.controlSampler },
         ],
       });
+      this.mainGroup = this.bindGroup;
       return;
     }
     const bind = (): GPUBindGroup => device.createBindGroup({
@@ -308,14 +456,43 @@ export class Material {
       ],
     });
     this.bindGroup = bind();
+    const far = this.kind === 'pbr3far' ? o.far! : null, two = far?.second ?? far;
+    let bindMain = (): GPUBindGroup => this.bindGroup;
+    if (far && two) {
+      const params = packFar(far), pb = device.createBuffer({ label: `far ${this.name}`, size: params.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      device.queue.writeBuffer(pb, 0, params);
+      bindMain = () => device.createBindGroup({
+        label: `material-far ${this.name}`,
+        layout: farLayout!,
+        entries: [
+          { binding: 0, resource: { buffer: this.buffer } },
+          { binding: 2, resource: sampler },
+          ...[o.texture ?? white, o.normalTexture ?? flatNormal, o.ormTexture ?? white].map((t, i) => ({ binding: [1, 3, 4][i]!, resource: t.view })),
+          ...[far.texture, far.normalTexture, far.ormTexture, two.texture, two.normalTexture, two.ormTexture].map((t, i) => ({ binding: 5 + i, resource: t.view })),
+          { binding: 11, resource: { buffer: pb } },
+        ],
+      });
+    }
+    this.mainGroup = bindMain();
     // 贴图后到的：先用占位的，都到了换一次
-    const late = [o.texture, o.normalTexture, o.ormTexture].flatMap((t) => (t?.pending ? [t.pending] : []));
-    if (late.length > 0) void Promise.all(late).then(() => void (this.bindGroup = bind()));
+    const late = [o.texture, o.normalTexture, o.ormTexture, ...(far && two ? [far.texture, far.normalTexture, far.ormTexture, two.texture, two.normalTexture, two.ormTexture] : [])].flatMap((t) => (t?.pending ? [t.pending] : []));
+    if (late.length > 0) void Promise.all(late).then(() => {
+      this.bindGroup = bind();
+      this.mainGroup = bindMain();
+    });
   }
 
   /** 改 PBR 参数（只对 kind = pbr 的材质有意义） */
   setPbr(o: MaterialPbr): void {
     packPbr(this.data, o);
+    this.device.queue.writeBuffer(this.buffer, 0, this.data);
+    this.check?.(this);
+  }
+
+  /** 改薄料的几个数（建的时候给了 sheer 的才有意义；透不透由那时候定） */
+  setSheer(o: Sheer): void {
+    if (!this.sheer) return;
+    packSheer(this.data, o);
     this.device.queue.writeBuffer(this.buffer, 0, this.data);
   }
 
@@ -378,7 +555,9 @@ export class Mesh {
      * @internal 阴影遍和外壳描边遍用的精简顶点（resources.ts 的 depthStream）：同一套顶点格式、同样多的索引、同样的 submesh 分段，
      * 只是位置 / 描边法线 / 蒙皮都相同的顶点并成了一个。null = 没有（并不掉多少，或者创建选项关了），这两遍照旧用上面那一份
      */
-    readonly depth: { vertexBuffer: GPUBuffer; skinBuffer: GPUBuffer | null; indexBuffer: GPUBuffer; vertexCount: number } | null = null,
+    readonly depth: { vertexBuffer: GPUBuffer; skinBuffer: GPUBuffer | null; indexBuffer: GPUBuffer; indexFormat: GPUIndexFormat; vertexCount: number } | null = null,
+    /** @internal 索引一个占几位：顶点不到 65536 个的用 16 位 */
+    readonly indexFormat: GPUIndexFormat = 'uint32',
   ) {
     const cx = (bounds.min[0] + bounds.max[0]) * 0.5;
     const cy = (bounds.min[1] + bounds.max[1]) * 0.5;
@@ -395,7 +574,7 @@ export class Mesh {
    * 共用显存的几个网格只要 destroy 其中一个，另外的也就不能用了
    */
   withMaterials(pick: (material: Material, index: number) => Material): Mesh {
-    return new Mesh(this.name, this.vertexBuffer, this.skinBuffer, this.indexBuffer, this.parts.map((p, i) => ({ ...p, material: pick(p.material, i) })), this.bounds, this.vertexCount, this.indexCount, this.jointCount, this.depth);
+    return new Mesh(this.name, this.vertexBuffer, this.skinBuffer, this.indexBuffer, this.parts.map((p, i) => ({ ...p, material: pick(p.material, i) })), this.bounds, this.vertexCount, this.indexCount, this.jointCount, this.depth, this.indexFormat);
   }
 
   /**

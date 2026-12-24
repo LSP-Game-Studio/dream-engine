@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "typecheck": "node --check shot.mjs && node --check sheet.mjs && node --check root.mjs && node --check device.mjs && node --check browser.mjs && node --check perf.mjs"
+    "typecheck": "node --check shot.mjs && node --check sheet.mjs && node --check root.mjs && node --check device.mjs && node --check browser.mjs && node --check perf.mjs && node --check open.mjs && node --check same.mjs && node --check batch.mjs && node --check src/compare.mjs && node --check src/contact.mjs && node --check src/lock.mjs"
   },
   "dependencies": {
     "puppeteer-core": "^25.17.0",

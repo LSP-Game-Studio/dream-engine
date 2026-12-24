@@ -11,7 +11,7 @@
 //   });
 //   每帧：grass.update(eye);                            // eye = 镜头位置。镜头不动时几乎不花时间，走动时一帧最多做几块
 // at 会被问很多次（每 1–4 米一个点）：里面别做慢的事。同样的坐标要给同样的答案，不然走回来草变了样。
-import type { Instance, Mesh, Renderer, Texture } from '@dream/engine';
+import type { Instance, Material, Mesh, Renderer, Texture } from '@dream/engine';
 import type { MeshData } from '@dream/format';
 
 import { type BladeLook, type BladeRing, bladeChunk } from './blades';
@@ -22,6 +22,8 @@ export interface Grass {
   update(eye: readonly [number, number, number]): void;
   /** 现在有多少块草 */
   readonly shown: number;
+  /** 草片画到多远：radius、far 的几成（0..1，缺省 1），随时可以改——画质档往下调时用。一根根的草叶那一圈不动 */
+  reach: number;
 }
 /** 这一点长哪种草：kind 是 kinds 里的第几种，-1 不长；dense 0..1 这里草多密、多高 */
 export type GrassAt = (x: number, z: number) => { kind: number; dense: number };
@@ -73,7 +75,7 @@ export interface GrassOptions {
   density?: number;
   /** 镜头离地多高以后全收起来（米，缺省 170） */
   ceiling?: number;
-  /** 草片一帧最多做几毫秒（缺省只按块数限）。问一次地要花不少时间（体积地形上往下找地面）、镜头又跑得快时给一个 */
+  /** 一帧最多做几毫秒，草片、草叶各这么多（缺省草片只按块数限、草叶 5 毫秒）。问一次地要花不少时间（体积地形上往下找地面）、镜头又跑得快时给一个 */
   budgetMs?: number;
 }
 
@@ -112,9 +114,18 @@ export function createGrass(r: Renderer, o: GrassOptions): Grass {
     { radius: o.far ?? 260, density: 0.42 * (o.density ?? 1), wide: 1.25, tall: 0.95, cards: 2, bend: false, chunk: 32, lattice: 4 },
   ].filter((q) => q.radius > 0);
   let drawn: Texture | null = null;
-  const materials = KINDS.map((v) =>
-      r.createMaterial({ name: `grass-${v.name}`, kind: 'pbr', baseColor: [1, 1, 1, 1], texture: v.texture ?? (drawn ??= paintTuft(r)), alphaMode: 'mask', alphaCutoff: 0.45, roughness: 1, metallic: 0, specular: 0, envScale: 0, doubleSided: false, outline: false, sway: 0.55, swayBy: 'v', flutter: 0.05 }),
-  );
+  // 颜色在顶点里，几种草的材质只差一张贴图：同一张贴图、走近了同样让不让位给草叶的，共用一份材质、并成一段，一块草多半只画一次
+  const materials: Material[] = [], soft: boolean[] = [], used: Texture[] = [];
+  const slots = KINDS.map((v, kind) => {
+    const texture = v.texture ?? (drawn ??= paintTuft(r));
+    let slot = used.findIndex((t, i) => t === texture && soft[i] === bladed(kind));
+    if (slot < 0) {
+      slot = used.push(texture) - 1;
+      soft.push(bladed(kind));
+      materials.push(r.createMaterial({ name: `grass-${v.name}`, kind: 'pbr', baseColor: [1, 1, 1, 1], texture, alphaMode: 'mask', alphaCutoff: 0.45, roughness: 1, metallic: 0, specular: 0, envScale: 0, doubleSided: false, outline: false, sway: 0.55, swayBy: 'v', flutter: 0.05 }));
+    }
+    return slot;
+  });
   const bladeMat = r.createMaterial({ name: 'grass-blade', kind: 'pbr', baseColor: [1, 1, 1, 1], roughness: 1, metallic: 0, specular: 0, envScale: 0, doubleSided: false, outline: false, sway: 0.5, swayBy: 'v', flutter: 0.045 });
   const thick = o.density ?? 1;
   const reach = Math.min(36, o.near ?? 36);
@@ -149,7 +160,7 @@ export function createGrass(r: Renderer, o: GrassOptions): Grass {
     const C: number[] = [];
     const NV: number[] = [];
     const U: number[] = [];
-    const I: number[][] = KINDS.map(() => []);
+    const I: number[][] = materials.map(() => []);
     let lo = Infinity;
     let hi = -Infinity;
     const count = Math.round(CHUNK * CHUNK * ring.density);
@@ -233,7 +244,7 @@ export function createGrass(r: Renderer, o: GrassOptions): Grass {
         // 正反两面各画一遍（不用材质的双面：那样背面的法线会翻到朝下，一半的草片是黑的）
         for (let q = 0; q + 1 < rows.length; q++) {
           const o = k + q * 2;
-          I[g.kind]!.push(o, o + 1, o + 2, o + 2, o + 1, o + 3, o + 1, o, o + 2, o + 1, o + 2, o + 3);
+          I[slots[g.kind]!]!.push(o, o + 1, o + 2, o + 2, o + 1, o + 3, o + 1, o, o + 2, o + 1, o + 2, o + 3);
         }
         hi = Math.max(hi, ay + ch, by + ch);
       }
@@ -256,8 +267,10 @@ export function createGrass(r: Renderer, o: GrassOptions): Grass {
   /** soft = 走近了要让位给草叶的那几种（青草、干草、青苗） */
   type Part = { mesh: Mesh; inst: Instance; soft: boolean };
   type Chunk = Part[] | null;
-  const live: Map<string, Chunk>[] = rings.map(() => new Map());
-  const liveBlades: Map<string, Chunk>[] = bladeRings.map(() => new Map());
+  /** 第几列第几行的块；存成一个数：镜头走着的时候每帧要查上千回，拼字符串全成了垃圾 */
+  const HALF = 32768, keyOf = (cx: number, cz: number): number => (cx + HALF) * HALF * 2 + cz + HALF, xOf = (key: number): number => Math.floor(key / (HALF * 2)) - HALF, zOf = (key: number): number => (key % (HALF * 2)) - HALF;
+  const live: Map<number, Chunk>[] = rings.map(() => new Map());
+  const liveBlades: Map<number, Chunk>[] = bladeRings.map(() => new Map());
   const ramp = (a: number, b: number, d: number): number => { const t = Math.min(1, Math.max(0, (d - a) / (b - a))); return t * t * (3 - 2 * t); };
   const show = (p: Part, k: number): void => {
     const on = k > 0.02;
@@ -268,6 +281,9 @@ export function createGrass(r: Renderer, o: GrassOptions): Grass {
   const dead: Mesh[] = [];
   let last: V3 = [1e9, 0, 0];
   let pending = true;
+  let part = 1;
+  /** 这一圈画到多远。最里那圈（草片和草叶换手的地方）不缩 */
+  const radiusOf = (q: Ring): number => Math.min(q.radius, Math.max(rings[0]!.radius, q.radius * part));
   let shown = 0;
   const drop = (c: Chunk): void => {
     if (!c) return;
@@ -284,16 +300,13 @@ export function createGrass(r: Renderer, o: GrassOptions): Grass {
       // 草片和草叶在 26~34 米之间换手，草叶自己由细到粗也是渐变的：每走一小步重算一遍各块露几成
       if (pending || Math.hypot(eye[0] - faded[0], eye[2] - faded[2]) > 0.25) {
         faded = [eye[0], eye[1], eye[2]];
-        const far = (key: string, size: number): number => {
-          const at = key.indexOf(',');
-          return Math.hypot((Number(key.slice(0, at)) + 0.5) * size - eye[0], (Number(key.slice(at + 1)) + 0.5) * size - eye[2]);
-        };
+        const far = (key: number, size: number): number => Math.hypot((xOf(key) + 0.5) * size - eye[0], (zOf(key) + 0.5) * size - eye[2]);
         liveBlades.forEach((map, w) => {
           const q = bladeRings[w]!;
           for (const [key, c] of map) if (c) for (const p of c) show(p, 1 - ramp(q.radius * 0.74, q.radius, far(key, q.chunk)));
         });
         live.forEach((map, w) => {
-          const size = sizeOf(rings[w]!), R = rings[w]!.radius;
+          const size = sizeOf(rings[w]!), R = radiusOf(rings[w]!);
           // 最远一圈：近处已经有密草，让出来；边上淡掉
           if (rings[w]!.chunk) {
             for (const [key, c] of map) if (c) for (const p of c) show(p, ramp(size, size * 2, far(key, size)) * (1 - ramp(R * 0.82, R, far(key, size))));
@@ -309,17 +322,16 @@ export function createGrass(r: Renderer, o: GrassOptions): Grass {
       let budget = 10;
       const begun = performance.now(), limit = o.budgetMs ?? Infinity;
       rings.forEach((ring, which) => {
-        const map = live[which]!, size = sizeOf(ring);
-        const keepR = ring.radius + size * 1.5;
+        const map = live[which]!, size = sizeOf(ring), most = radiusOf(ring);
+        const keepR = most + size * 1.5;
         for (const [key, c] of map) {
-          const [cx, cz] = key.split(',').map(Number) as [number, number];
-          if (high || Math.hypot((cx + 0.5) * size - eye[0], (cz + 0.5) * size - eye[2]) > keepR) {
+          if (high || Math.hypot((xOf(key) + 0.5) * size - eye[0], (zOf(key) + 0.5) * size - eye[2]) > keepR) {
             drop(c);
             map.delete(key);
           }
         }
         if (high) return;
-        const span = Math.ceil(ring.radius / size);
+        const span = Math.ceil(most / size);
         const ex = Math.floor(eye[0] / size);
         const ez = Math.floor(eye[2] / size);
         // 从近到远补：一帧最多做 budget 块，剩下的下一帧接着做
@@ -327,7 +339,7 @@ export function createGrass(r: Renderer, o: GrassOptions): Grass {
         for (let j = -span; j <= span; j++)
           for (let i = -span; i <= span; i++) {
             const d = Math.hypot((ex + i + 0.5) * size - eye[0], (ez + j + 0.5) * size - eye[2]);
-            if (d <= ring.radius && !map.has(`${ex + i},${ez + j}`)) want.push([d, ex + i, ez + j]);
+            if (d <= most && !map.has(keyOf(ex + i, ez + j))) want.push([d, ex + i, ez + j]);
           }
         want.sort((a, b) => a[0] - b[0]);
         for (const [, cx, cz] of want) {
@@ -337,29 +349,28 @@ export function createGrass(r: Renderer, o: GrassOptions): Grass {
           }
           const data = build(cx, cz, ring, which);
           if (!data) {
-            map.set(`${cx},${cz}`, null);
+            map.set(keyOf(cx, cz), null);
             continue;
           }
           budget--;
           const parts: Part[] = [];
-          for (const soft of [true, false]) {
-            const submeshes = data.submeshes.filter((q) => bladed(q.material) === soft);
+          for (const yields of [true, false]) {
+            const submeshes = data.submeshes.filter((q) => soft[q.material] === yields);
             if (!submeshes.length) continue;
             const mesh = r.createMesh({ ...data, submeshes }, materials);
-            parts.push({ mesh, inst: r.addStatic(mesh, { castShadow: false }), soft });
+            parts.push({ mesh, inst: r.addStatic(mesh, { castShadow: false }), soft: yields });
           }
-          map.set(`${cx},${cz}`, parts);
+          map.set(keyOf(cx, cz), parts);
           faded = [1e9, 0, 0];
           shown++;
         }
       });
-      // 一根根的草叶：一帧做到 5 毫秒为止
-      const t0 = performance.now();
+      // 一根根的草叶
+      const t0 = performance.now(), most = o.budgetMs ?? 5;
       bladeRings.forEach((ring, w) => {
         const map = liveBlades[w]!, size = ring.chunk;
         for (const [key, c] of map) {
-          const [cx, cz] = key.split(',').map(Number) as [number, number];
-          if (high || Math.hypot((cx + 0.5) * size - eye[0], (cz + 0.5) * size - eye[2]) > ring.radius + size * 1.5) {
+          if (high || Math.hypot((xOf(key) + 0.5) * size - eye[0], (zOf(key) + 0.5) * size - eye[2]) > ring.radius + size * 1.5) {
             drop(c);
             map.delete(key);
           }
@@ -370,23 +381,32 @@ export function createGrass(r: Renderer, o: GrassOptions): Grass {
         for (let j = -span; j <= span; j++)
           for (let i = -span; i <= span; i++) {
             const d = Math.hypot((ex + i + 0.5) * size - eye[0], (ez + j + 0.5) * size - eye[2]);
-            if (d <= ring.radius + size && !map.has(`${ex + i},${ez + j}`)) want.push([d, ex + i, ez + j]);
+            if (d <= ring.radius + size && !map.has(keyOf(ex + i, ez + j))) want.push([d, ex + i, ez + j]);
           }
         want.sort((p, q) => p[0] - q[0]);
         for (const [, cx, cz] of want) {
-          if (performance.now() - t0 > 5) {
+          if (performance.now() - t0 > most) {
             pending = true;
             break;
           }
           const data = bladeChunk(cx, cz, ring, looks, under, at, height, cover);
           const mesh = data ? r.createMesh(data, [bladeMat]) : null;
-          map.set(`${cx},${cz}`, mesh ? [{ mesh, inst: r.addStatic(mesh, { castShadow: false }), soft: false }] : null);
+          map.set(keyOf(cx, cz), mesh ? [{ mesh, inst: r.addStatic(mesh, { castShadow: false }), soft: false }] : null);
           if (mesh) shown++, (faded = [1e9, 0, 0]);
         }
       });
     },
     get shown() {
       return shown;
+    },
+    get reach() {
+      return part;
+    },
+    set reach(v) {
+      const to = Math.min(1, Math.max(0, v));
+      if (to === part) return;
+      part = to;
+      pending = true;
     },
   };
 }

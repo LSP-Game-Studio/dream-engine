@@ -1,8 +1,10 @@
 // 把浏览器接进来：键盘、鼠标、手柄、失焦。整个包里只有 dom*.ts 碰 DOM。
 //   const d = attachDom(input, canvas);   每个渲染帧先调 d.poll(dt)（读手柄），再走逻辑 tick；不用了调 d.dispose()
 // 键盘收整个窗口的，鼠标只收 el 上按下的（松开收整个窗口的）。正在往输入框里打字时不收键盘。
+// Shift、Alt 可以绑成按住的动作，Ctrl 不行：各自的缘故在 keys.ts。
 import type { ActionSpec } from './actions';
 import type { Input } from './input';
+import { KeyGate } from './keys';
 
 export interface DomBinding {
   poll(dt: number): void;
@@ -15,13 +17,13 @@ const typing = (t: EventTarget | null): boolean => t instanceof HTMLElement && (
 
 export function attachDom<A extends Record<string, ActionSpec>, C extends string>(input: Input<A, C>, el: HTMLElement): DomBinding {
   const ac = new AbortController(), o = { signal: ac.signal };
+  const gate = new KeyGate(input);
   let bits = 0;
   window.addEventListener('keydown', (e) => {
-    if (typing(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
     // 按住的重复也要拦（空格会滚页面），但不重复记
-    if (input.keyDown(e.code)) e.preventDefault();
+    if (!typing(e.target) && gate.down(e)) e.preventDefault();
   }, o);
-  window.addEventListener('keyup', (e) => input.keyUp(e.code), o);
+  window.addEventListener('keyup', (e) => gate.up(e.code) && e.preventDefault(), o);
 
   // 一个键按着再按另一个键，浏览器发的是 pointermove、不是 pointerdown：所以按 buttons 的变化认
   const mouse = (e: PointerEvent, canPress: boolean): void => {
@@ -45,6 +47,7 @@ export function attachDom<A extends Record<string, ActionSpec>, C extends string
   el.addEventListener('contextmenu', (e) => e.preventDefault(), o);
   const lost = (): void => {
     bits = 0;
+    gate.lost();
     input.cancelAll();
   };
   window.addEventListener('blur', lost, o);

@@ -24,7 +24,10 @@ describe('天气', () => {
     expect(FRAME.skylight).toBe(FRAME.weather + 4);
     expect(FRAME.skylight + 12).toBe(FRAME.fxInfo);
     expect(FRAME.fxInfo + 4).toBe(FRAME.pointShadowInfo);
-    expect(FRAME.pointShadow + 4 * POINT_SHADOW_MAX).toBe(FRAME_FLOATS);
+    expect(FRAME.pointShadow + 4 * POINT_SHADOW_MAX).toBe(FRAME.skyShape);
+    expect(FRAME.skyShape + 4).toBe(FRAME.wet);
+    expect(FRAME.wet + 4).toBe(FRAME.haze);
+    expect(FRAME.haze + 12).toBe(FRAME_FLOATS);
   });
 
   it('遮挡图正着往下看：高的东西深度小（挡在前面），框外的不算', () => {
@@ -42,5 +45,18 @@ describe('天气', () => {
     expect(floor[0]).toBeGreaterThan(0.4);
     expect(floor[0]).toBeLessThan(0.6);
     expect(at(300, 0, -5)[0] < 0 || at(300, 0, -5)[0] > 1).toBe(true);
+  });
+});
+
+describe('潮气', () => {
+  it('雨后的积水（pools 缺省 0 不走）：只在三面贴图、给了 dampPools 的料上积，蒙皮的、抠洞的没有', () => {
+    expect(main(false)).toContain('frame.wet.y > 0.0 && dampK > 0.02');
+    expect(main(true)).not.toContain('frame.wet.y');
+    expect(main(false, true)).not.toContain('frame.wet.y');
+  });
+  it('包在开关里（damp 缺省 0 不走），只有不蒙皮、不抠洞的 PBR 才有', () => {
+    expect(main(false)).toContain('if (frame.wet.x > 0.0)');
+    expect(main(true)).not.toContain('frame.wet.x');
+    expect(main(false, true)).not.toContain('frame.wet.x');
   });
 });

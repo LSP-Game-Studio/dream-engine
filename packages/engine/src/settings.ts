@@ -10,7 +10,7 @@ import type { MeshKind } from './shaders';
 export type OutlineMode = 'none' | 'hull' | 'edge' | 'mixed';
 /** 网格材质种类 */
 export type MaterialKind = MeshKind;
-/** 材质种类硬上限（计划 §3.3）。网格材质现有 toon、ground、pbr、pbr3、splat（见 shaders.ts 的 MeshKind） */
+/** 材质种类硬上限（计划 §3.3）。网格材质现有 toon、ground、pbr、pbr3（带远层的是 pbr3far）、splat（见 shaders.ts 的 MeshKind） */
 export const MAX_MATERIAL_KINDS = 10;
 
 // 渲染目标的格式（HDR 颜色和 G 缓冲、深度、阴影图）和主遍的 MSAA 采样数
@@ -218,6 +218,12 @@ export interface ShadowSettings {
    * 高空俯视一座城时几张图全用在看得见的那一片上。代价：阴影遍画几次（每张各自剔除），显存是几倍。给了 bounds 时不分（一张）
    */
   cascades: 1 | 2 | 3 | 4;
+  /**
+   * 级联的取景贴着什么：'ground'（缺省）= 看得见的那块地面（y = 0）和上面 casterHeight 以内的东西，平地上的城、战场用；
+   * 'view' = 每张只包住视锥的那一段，地面在多高都行（casterHeight 不用）——山上山下差几百米的场景用，近处那张才细得下来。
+   * 画面外的高处靠 backExtend 收：给到最高和最低的落差除以光的高度角的正弦。一张（cascades 1）、给了 bounds 时不起作用
+   */
+  cascadeFit: 'ground' | 'view';
   /** 级联的分界怎么取：0 = 按距离均分，1 = 按比例分（每张是上一张的同一个倍数）。缺省 0.8；越大近处越细、最远那张越粗 */
   cascadeLambda: number;
   /** 两张级联交界的地方混多宽：占前一张图边长的比例（0 = 不混，硬切）。缺省 0.1 */
@@ -235,6 +241,8 @@ export interface ShadowSettings {
    * 树冠画得密实时阴影图里一点光都漏不下来，靠它补；人在林子里时开，出来就关
    */
   dapple: number;
+  /** 云影（0…1，缺省 0 = 没有）：PBR 材质的日光里一大片一大片地暗下去这么多，几百米一团，顺着风慢慢挪 */
+  clouds: number;
 }
 
 export interface FogSettings {
@@ -251,6 +259,26 @@ export interface FogSettings {
   heightAmount: number;
   /** 最大浓度 0..1 */
   opacity: number;
+}
+
+/**
+ * 空气透视（renderer.haze）：几公里外的山一层比一层淡、一层比一层蓝，化进背后的天里。和雾（fog）各算各的，叠在雾后头。
+ * 颜色取环境贴图在那个方向的天边（朝着太阳暖、背着太阳冷，跟着钟点天气走），所以要先 setEnvironment；没有环境贴图时不画。缺省关（amount = 0）
+ */
+export interface HazeSettings {
+  /** 最多盖住几成 0..1；0 = 关 */
+  amount: number;
+  /** 从多远起（米）：近处一点不蒙 */
+  start: number;
+  /** 起点再往外多远，淡掉六成（米，空气最浓的那一层里） */
+  distance: number;
+  /** 这个高度以下空气一样浓，往上变稀（世界高度，米）；每升 thin 米，浓度剩三成七 */
+  base: number;
+  thin: number;
+  /** 乘在天色上：1 = 正好是背后的天，小于 1 = 比天暗一点，远山还显得出影子 */
+  tint: Vec3;
+  /** 蓝光散得比红光快多少 0..1：0 = 灰的雾，1 = 半远的山明显发蓝 */
+  blue: number;
 }
 
 export interface PostSettings {
@@ -274,12 +302,25 @@ export interface PostSettings {
   aoFine: number;
   aoFineRadius: number;
   /**
+   * 遮蔽怎么用。'full'（缺省）= 乘在整个颜色上，每个像素现算、不糊，和原来逐像素相同；
+   * 'ambient' = 半分辨率单独算一遍、按深度糊过，只压环境光那一份（太阳、灯直接照着的地方不发灰），接触阴影也只压主光那一份——
+   * 噪点没了，强度可以给得比 'full' 高
+   */
+  aoMode: 'full' | 'ambient';
+  /** aoMode 'ambient' 时直射光也压几成 0..1（缺省 0.15：细缝里太阳本来也进不去） */
+  aoDirect: number;
+  /**
    * 接触阴影：受主光的面上，贴身的小东西（缸、石墩、草丛、脚）挡出来的那一圈影子，阴影贴图分辨率够不着的那部分。
    * 在屏幕空间里朝主光走半米左右；强度 0..1（0 = 关，缺省；晴天 0.6–0.8，阴天小一些）。只能看见屏幕里的东西
    */
   contact: number;
   /** 天空：把环境贴图（r.setEnvironment）画在没有东西的像素上，这是它的亮度；0 = 不画，留清屏色（缺省） */
   sky: number;
+  /**
+   * 天的边（缺省 false）：树梢、绳子这种只盖住几个采样点的，剩下的采样点补上天的颜色，不混清屏色——不然衬着亮天是一圈暗点子。
+   * 要 sky > 0 和多重采样；多画一遍没盖到的地方
+   */
+  skyEdges: boolean;
   /** 星星：叠在天空上的亮度（0 = 没有）。逐像素算出来的小点，不受环境贴图分辨率的限制；天空亮的地方（云、月亮边上）看不见。要 sky > 0 */
   stars: number;
   /**
@@ -351,6 +392,16 @@ export type MeshFeature = 'weather' | 'layers' | 'detail' | 'sheen' | 'hair' | '
 export interface RendererOptions {
   /** 出错时回调（着色器编译、管线、验证错误、设备丢失）。缺省只打到控制台 */
   onError?: (message: string) => void;
+  /**
+   * 显卡设备丢失时回调（驱动重启、显存不够、系统收走了显卡），一次。给了它，这件事就交给它办（存进度、重新载入页面），不再叫 onError，
+   * 控制台照样记一条。宿主自己 device.destroy() 的（reason 是 destroyed）不叫它。不给 = 走 onError，提示刷新页面
+   */
+  onLost?: (info: { reason: string; message: string }) => void;
+  /**
+   * 同时最多编几条管线（compile.ts）。'auto'（缺省）= 苹果的触屏设备一条一条编，别的不限。苹果手机和平板的编译进程很小，
+   * 几条大的一起编会挤断它，断了的那几条画不出来；只改编的先后，画面不变
+   */
+  compileJobs?: number | 'auto';
   /** 每帧包一层验证错误作用域。开发期开着 */
   debug?: boolean;
   /** 每帧按 CSS 尺寸 × 像素比同步画布大小 */
@@ -369,6 +420,8 @@ export interface RendererOptions {
    * 创建时定，之后不能改（管线跟着它编）；读 renderer.targetFormats 看实际用的
    */
   samples?: 1 | 4;
+  /** 材质贴图的各向异性过滤几倍（1–16，缺省 4）：斜着看的路面、崖面糊不糊看它；写实的近景给 8 */
+  anisotropy?: number;
   /**
    * HDR 的中间目标用紧凑格式 rg11b10ufloat（每像素 4 字节，缺省的 rgba16float 是 8）。设备没有 rg11b10ufloat-renderable 时自动退回，
    * 画面不变。4 采样时只有合成结果和泛光用它（主遍的颜色目标要 alpha 通道做 alpha-to-coverage）；1 采样时主遍的颜色也用。
@@ -389,9 +442,11 @@ export interface RendererOptions {
   /**
    * 模型的贴图（createTexture / createTextureFromPixelsAsync）压成显卡的块格式再上传：桌面 BC7、手机 ASTC 4×4，显存是 RGBA8 的四分之一。
    * 下载的还是原来的图片；解图和压缩在后台线程里做（texcompress.ts），压好的记在本地（IndexedDB），下次启动直接取。
-   * 设备两种格式都不支持、后台线程起不来、图的尺寸不是 4 的倍数时那张贴图照老路不压，画面一样。缺省 false
+   * 设备两种格式都不支持、后台线程起不来、图的尺寸不是 4 的倍数时那张贴图照老路不压，画面一样。缺省 false。
+   * 'gpu' = 在显卡上现压（texgpu.ts）：快得多，不占处理器、不记本地缓存；法线贴图（createTexture 说了是法线的、模型里当法线用的）压成 BC5，
+   * 比 BC7 准一倍。只有支持 BC 的设备（桌面）走这一路，只支持 ASTC 的照 true 办，都不支持的不压
    */
-  compressTextures?: boolean;
+  compressTextures?: boolean | 'gpu';
   /**
    * 显卡帧时间按遍拆开量（stats.gpuPassMs：阴影、主遍、合成、泛光、扭曲、最终各多少毫秒）。要设备支持 timestamp-query。
    * 查"显卡的时间花在哪一遍"时开；画面不变，每遍多写两个时间戳。缺省 false（只量整帧）
@@ -399,9 +454,26 @@ export interface RendererOptions {
   passTiming?: boolean;
   /**
    * 这个游戏从来不用的材质功能：主遍的着色器里不编它们。强度为 0 时本来就不跑，但整段代码（连同里面的 discard）留在着色器里照样有代价——
-   * 平板上（iPad Air 4）一帧省 2–3 毫秒。只填真的不用的：填了又去用，那一样不出效果。创建时定，之后不能改。缺省一样不少
+   * 平板上（iPad Air 4）一帧省 2–3 毫秒。只填真的不用的：填了又去用，那一样不出效果（材质上用到时控制台里报一次；
+   * weather 跟着 r.weather 走、不是材质的参数，不报）。创建时定，之后不能改。缺省一样不少
    */
   omit?: readonly MeshFeature[];
+  /**
+   * 多重采样时，法线和顶点色在三角形真正盖住的那一点上取，不在像素当中取（缺省 false）。几毫米宽的棱隔着几十上百米时，
+   * 像素当中落在三角形外头，颜色外推成负的、成倍的，栏杆、檐口上一排黑点白点——远处有很多细的写实模型时打开；轮廓上的像素会和原来差一点点
+   */
+  centroid?: boolean;
+  /**
+   * 顶点用紧凑的格式存（缺省 false）：一个顶点 64 → 36 字节，阴影遍和描边遍的精简顶点 64 → 16 字节。位置和贴图坐标照旧是 32 位浮点；
+   * 法线 16 位、描边法线 8 位、遮蔽 16 位、顶点色半精度。画面差在一两个色阶以内，网格多的场景显存省一半以上。
+   * 在后台线程里打包的网格（packMesh / packForTransfer）也给 compact: true，主线程就不用再压一遍。逐根的发丝跟着用紧凑的（52 → 32 字节）
+   */
+  compactVertices?: boolean;
+  /**
+   * 内容一样的贴图只传一份（缺省 false）：几个地方各自读同一个模型、几种树共用一张树皮时，createTexture / uploadModel 给的是同一个对象。
+   * 开了以后别自己 destroy 这样得来的贴图——可能还有别人在用
+   */
+  shareTextures?: boolean;
   /** 时间抗锯齿一开始的设置（taa.ts）；之后改 renderer.taa。缺省关 */
   taa?: Partial<TaaSettings>;
   /**
@@ -495,11 +567,13 @@ export function defaultShadow(): ShadowSettings {
     taps: 9,
     bounds: null,
     cascades: 1,
+    cascadeFit: 'ground',
     cascadeLambda: 0.8,
     cascadeBlend: 0.1,
     refresh: [],
     minCasterTexels: 0,
     dapple: 0,
+    clouds: 0,
   };
 }
 
@@ -516,6 +590,10 @@ export function defaultFog(): FogSettings {
   };
 }
 
+export function defaultHaze(): HazeSettings {
+  return { amount: 0, start: 400, distance: 3000, base: 0, thin: 1000, tint: [1, 1, 1], blue: 0.5 };
+}
+
 export function defaultPost(): PostSettings {
   return {
     exposure: 1,
@@ -526,8 +604,11 @@ export function defaultPost(): PostSettings {
     aoStep: 1,
     aoFine: 0,
     aoFineRadius: 0.14,
+    aoMode: 'full',
+    aoDirect: 0.15,
     contact: 0,
     sky: 0,
+    skyEdges: false,
     stars: 0,
     volumetric: 0,
     volumetricDistance: 40,

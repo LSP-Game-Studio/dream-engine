@@ -1,7 +1,8 @@
 // 管线：绑定组布局、着色器模块、网格管线的缓存（按遍、着色器变体、顶点布局、剔除面）、固定的那几条管线（后处理、特效、叠层、泛光）。
 // 管线都是异步编的：编好之前对应的字段是 null，渲染器跳过那一样不画。
+import { createCompileQueue, type CompileQueue } from './compile';
 import type { GpuContext } from './gpu';
-import { VERTEX_LAYOUT_SKINNED, VERTEX_LAYOUT_STATIC } from './resources';
+import { vertexLayout } from './resources';
 import { DISTORT_INSTANCE_FLOATS } from './distort';
 import { FX_MESH_VERTEX_FLOATS } from './fxmesh';
 import { DECAL_INSTANCE_FLOATS, DECAL_LIGHT_SHADER, DECAL_SHADER, FX_MESH_INSTANCE_FLOATS, FX_MESH_SHADER, MARK_LATE_SHADER } from './fxshaders';
@@ -12,6 +13,7 @@ import {
   BAR_SHADER,
   BLOOM_SHADER,
   COMPOSITE_SHADER,
+  OCCLUSION_SHADER,
   DISTORT_SHADER,
   FINAL_SHADER,
   LABEL_INSTANCE_FLOATS,
@@ -24,6 +26,7 @@ import {
   RIBBON_VERTEX_FLOATS,
   SHAPE_INSTANCE_FLOATS,
   SHAPE_SHADER,
+  SKY_FILL_SHADER,
   SPRITE_INSTANCE_FLOATS,
   SPRITE_SHADER,
   TEXT_INSTANCE_FLOATS,
@@ -34,6 +37,7 @@ import {
   type MeshKind,
   type MeshPass,
 } from './shaders';
+import { SHEER_BLEND_SHADER, SHEER_TARGETS } from './sheer';
 import type { RenderStats, WarmCounter } from './stats';
 
 export interface PipelineEntry {
@@ -54,6 +58,8 @@ export interface Layouts {
   frameMain: GPUBindGroupLayout;
   frameShadow: GPUBindGroupLayout;
   material: GPUBindGroupLayout;
+  /** 带远层的 pbr3（farsurface.ts）主遍的第 1 组：material 那几样 + 两套整面崖 + 参数。别的遍还是绑 material */
+  materialFar: GPUBindGroupLayout;
   /** splat 材质（多层地形）的第 1 组 */
   splat: GPUBindGroupLayout;
   instance: GPUBindGroupLayout;
@@ -106,6 +112,12 @@ export class Pipelines {
   /** 局部曝光的三遍小图：缩小取对数、横着糊、竖着糊 */
   readonly localPipelines: (GPURenderPipeline | null)[] = [null, null, null];
 
+  /** 遮蔽单独一遍（post.aoMode = 'ambient'） */
+  occlusionPipeline: GPURenderPipeline | null = null;
+  mirrorPipeline: GPURenderPipeline | null = null;
+  skyFillPipeline: GPURenderPipeline | null = null;
+  sheerPipeline: GPURenderPipeline | null = null;
+
   private readonly device: GPUDevice;
 
   constructor(
@@ -117,6 +129,11 @@ export class Pipelines {
     readonly formats: TargetFormats,
     /** 主遍的着色器里不编的功能（创建选项 omit） */
     private readonly omit: ReadonlySet<MeshFeature> = new Set(),
+    private readonly centroid = false,
+    /** 顶点用紧凑的那种存（创建选项 compactVertices） */
+    readonly compact = false,
+    /** 编译的队（compile.ts）：同时编几条由它管。缺省不限 */
+    readonly compile: CompileQueue = createCompileQueue(),
   ) {
     const device = gpu.device;
     this.device = device;
@@ -155,6 +172,15 @@ export class Pipelines {
           // PBR：法线贴图、遮蔽 / 粗糙度 / 金属度贴图（没给时绑平的法线和一张白的）
           { binding: 3, visibility: F, texture: { sampleType: 'float' } },
           { binding: 4, visibility: F, texture: { sampleType: 'float' } },
+        ],
+      }),
+      materialFar: device.createBindGroupLayout({
+        label: 'material-far',
+        entries: [
+          { binding: 0, visibility: VF, buffer: { type: 'uniform' } },
+          { binding: 2, visibility: F, sampler: { type: 'filtering' } },
+          ...[1, 3, 4, 5, 6, 7, 8, 9, 10].map((binding) => ({ binding, visibility: F, texture: { sampleType: 'float' as const } })),
+          { binding: 11, visibility: F, buffer: { type: 'uniform' } },
         ],
       }),
       splat: device.createBindGroupLayout({
@@ -280,12 +306,12 @@ export class Pipelines {
     return m;
   }
 
-  private pipelineLayout(pass: MeshPass, skinned: boolean, splat = false): GPUPipelineLayout {
-    const key = `${pass === 'shadow' ? 'shadow' : 'main'}:${skinned ? 1 : 0}${splat ? ':splat' : ''}`;
+  private pipelineLayout(pass: MeshPass, skinned: boolean, own?: 'splat' | 'materialFar'): GPUPipelineLayout {
+    const key = `${pass === 'shadow' ? 'shadow' : 'main'}:${skinned ? 1 : 0}${own ? `:${own}` : ''}`;
     let l = this.pipelineLayouts.get(key);
     if (l) return l;
     const L = this.layouts;
-    const groups = [pass === 'shadow' ? L.frameShadow : L.frameMain, splat ? L.splat : L.material, L.instance];
+    const groups = [pass === 'shadow' ? L.frameShadow : L.frameMain, L[own ?? 'material'], L.instance];
     if (skinned) groups.push(L.skin);
     l = this.device.createPipelineLayout({ label: key, bindGroupLayouts: groups });
     this.pipelineLayouts.set(key, l);
@@ -301,13 +327,18 @@ export class Pipelines {
     doubleSided: boolean,
     writeGbuf = true,
     decal = false,
+    /** 画的是精简顶点（Mesh.depth）的那一条。没开 compactVertices 时精简顶点和完整的同一种格式，就是同一条 */
+    slim = false,
+    /** 薄料：主遍的换成累加的那一条（sheer.ts），阴影遍的隔着点投 */
+    sheer = false,
   ): PipelineEntry {
-    const F = this.formats;
+    const F = this.formats, form = !this.compact ? 'full' : slim ? 'slim' : 'compact';
+    if (sheer && pass === 'main') this.needSheer();
     // 1 采样时不透明的、写法线缓冲的那一条（主遍的 main / late / top）里不留 discard：手机和平板的显卡靠"先剔掉被挡住的像素"省力，
     // 着色器里只要有 discard，这一招对它就不管用，被挡住的墙和地面照样算一遍光（iPad Air 4 上一帧多 5.5 毫秒）。
     // 淡出、溶解中的实例另走 fade 那一列（batches.ts），那一条照旧按抖点丢
-    const whole = pass === 'main' && !mask && !decal && writeGbuf && F.samples === 1;
-    const variant = `${pass}:${kind}:${skinned ? 'skinned' : 'static'}:${mask ? 'mask' : 'opaque'}${decal ? ':soft' : ''}${whole ? ':whole' : ''}`;
+    const whole = pass === 'main' && !mask && !decal && !sheer && writeGbuf && F.samples === 1;
+    const variant = `${pass}:${kind}:${skinned ? 'skinned' : 'static'}:${mask ? 'mask' : 'opaque'}${decal ? ':soft' : ''}${sheer ? ':sheer' : ''}${whole ? ':whole' : ''}${form === 'slim' ? ':slim' : ''}`;
     // 4 采样：透明度转覆盖率（镂空、溶解、淡出、细线）；1 采样没有这一招，着色器里改成按屏幕抖点丢像素
     const multisample: GPUMultisampleState = F.samples > 1 ? { count: F.samples, alphaToCoverageEnabled: true } : { count: 1 };
     const key = `${variant}:${doubleSided ? 'two-sided' : 'one-sided'}${writeGbuf ? '' : ':no-gbuf'}${decal ? ':decal' : ''}`;
@@ -316,9 +347,9 @@ export class Pipelines {
     const entry: PipelineEntry = { id: this.pipelines.size, pipeline: null };
     this.pipelines.set(key, entry);
 
-    const module = this.shaderModule(variant, meshShader({ pass, kind, skinned, mask, soft: decal, coverage: decal || whole || F.samples > 1 ? 'a2c' : 'discard', omit: this.omit }));
-    const buffers = skinned ? VERTEX_LAYOUT_SKINNED : VERTEX_LAYOUT_STATIC;
-    const layout = this.pipelineLayout(pass, skinned, kind === 'splat');
+    const module = this.shaderModule(variant, meshShader({ pass, kind, skinned, mask, soft: decal, sheer, coverage: decal || sheer || whole || F.samples > 1 ? 'a2c' : 'discard', omit: this.omit, centroid: this.centroid, form }));
+    const buffers = vertexLayout(form, skinned);
+    const layout = this.pipelineLayout(pass, skinned, kind === 'splat' ? 'splat' : kind === 'pbr3far' ? 'materialFar' : undefined);
     let desc: GPURenderPipelineDescriptor;
     if (pass === 'shadow') {
       desc = {
@@ -373,6 +404,16 @@ export class Pipelines {
         depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: false, depthCompare: pass === 'silhouette' ? 'greater' : 'less' },
         multisample,
       };
+    } else if (sheer) {
+      desc = {
+        label: key,
+        layout,
+        vertex: { module, entryPoint: 'vs', buffers },
+        fragment: { module, entryPoint: 'fs', targets: SHEER_TARGETS },
+        primitive: { topology: 'triangle-list', cullMode: doubleSided ? 'none' : 'back', frontFace: 'ccw' },
+        depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: false, depthCompare: 'less' },
+        multisample: { count: F.samples },
+      };
     } else if (decal) {
       // 贴花：按透明度混在已经画好的地面上；不写深度和法线缓冲，深度往镜头偏一点（贴着地不闪）
       desc = {
@@ -412,22 +453,34 @@ export class Pipelines {
 
   buildPipeline(key: string, desc: GPURenderPipelineDescriptor, done: (p: GPURenderPipeline) => void): void {
     this.warm.notePipeline(key);
+    // 从交进队里算起：还没轮到的也算"在编"
     this.stats.pendingPipelines++;
     const settle = (): void => void this.stats.pendingPipelines--;
-    this.device.pushErrorScope('validation');
-    const created = this.device.createRenderPipelineAsync(desc).then(
-      (p) => {
-        settle();
-        done(p);
-      },
-      (e: unknown) => {
-        settle();
-        this.reportError(`管线 ${key} 创建失败：${e instanceof Error ? e.message : String(e)}`);
-      },
-    );
-    const scope = this.device.popErrorScope().then((e) => {
-      if (e) this.reportError(`管线 ${key} 验证错误：${e.message}`);
-    });
+    // 三句在轮到时一起同步执行；断了重编的话只看最后一次的错误作用域
+    let checked: Promise<GPUError | null> = Promise.resolve(null);
+    const created = this.compile
+      .run(() => {
+        this.device.pushErrorScope('validation');
+        const made = this.device.createRenderPipelineAsync(desc);
+        checked = this.device.popErrorScope();
+        checked.catch(() => undefined); // 出错由下面的 scope 报，这里只是不让它在编完之前先算成没人接的
+        return made;
+      })
+      .then(
+        (p) => {
+          settle();
+          done(p);
+        },
+        (e: unknown) => {
+          settle();
+          this.reportError(`管线 ${key} 创建失败：${e instanceof Error ? e.message : String(e)}`);
+        },
+      );
+    const scope = created
+      .then(() => checked)
+      .then((e) => {
+        if (e) this.reportError(`管线 ${key} 验证错误：${e.message}`);
+      });
     this.pending.push(created, scope);
   }
 
@@ -451,7 +504,7 @@ export class Pipelines {
       'composite',
       {
         label: 'composite',
-        layout: postLayout,
+        layout: this.device.createPipelineLayout({ label: 'composite', bindGroupLayouts: [L.frameMain, L.post, L.fx, L.fx] }),
         vertex: { module: composite, entryPoint: 'vs' },
         fragment: { module: composite, entryPoint: 'fs', targets: [{ format: F.composite }] },
       },
@@ -771,6 +824,86 @@ export class Pipelines {
     this.meshFxPipelines = null;
   }
   private fxPipelines: (() => void) | null = null;
+  /** 遮蔽单独一遍的管线：头一次用到才编；编好了没有 */
+  needOcclusion(): boolean {
+    if (!this.occlusionAsked) {
+      this.occlusionAsked = true;
+      const module = this.shaderModule('occlusion', OCCLUSION_SHADER);
+      this.buildPipeline(
+        'occlusion',
+        {
+          label: 'occlusion',
+          layout: this.device.createPipelineLayout({ label: 'occlusion', bindGroupLayouts: [this.layouts.frameMain, this.layouts.post] }),
+          vertex: { module, entryPoint: 'vs' },
+          fragment: { module, entryPoint: 'fs', targets: [{ format: LOCAL_FORMAT }] },
+        },
+        (p) => (this.occlusionPipeline = p),
+      );
+    }
+    return this.occlusionPipeline !== null;
+  }
+  private occlusionAsked = false;
+  /** 雨后地面的倒影单独一遍（weather.pools）：头一次用到才编；没编好时合成遍自己走一条反射线 */
+  needMirror(): boolean {
+    if (!this.mirrorAsked) {
+      this.mirrorAsked = true;
+      const module = this.shaderModule('composite', COMPOSITE_SHADER);
+      this.buildPipeline(
+        'mirror',
+        {
+          label: 'mirror',
+          layout: this.device.createPipelineLayout({ label: 'mirror', bindGroupLayouts: [this.layouts.frameMain, this.layouts.post] }),
+          vertex: { module, entryPoint: 'vs' },
+          fragment: { module, entryPoint: 'fsMirror', targets: [{ format: LOCAL_FORMAT }] },
+        },
+        (p) => (this.mirrorPipeline = p),
+      );
+    }
+    return this.mirrorPipeline !== null;
+  }
+  private mirrorAsked = false;
+  /** 薄料盖到画面上的那一步（sheer.ts）：头一次有薄料时才编 */
+  needSheer(): boolean {
+    if (!this.sheerAsked) {
+      this.sheerAsked = true;
+      const module = this.shaderModule('sheer-blend', SHEER_BLEND_SHADER);
+      this.buildPipeline(
+        'sheer-blend',
+        {
+          label: 'sheer-blend',
+          layout: this.device.createPipelineLayout({ label: 'sheer-blend', bindGroupLayouts: [this.layouts.frameMain, this.layouts.distort] }),
+          vertex: { module, entryPoint: 'vs' },
+          fragment: { module, entryPoint: 'fs', targets: [{ format: this.formats.composite, blend: { color: { srcFactor: 'one', dstFactor: 'src-alpha' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } } }] },
+          primitive: { topology: 'triangle-list' },
+        },
+        (p) => (this.sheerPipeline = p),
+      );
+    }
+    return this.sheerPipeline !== null;
+  }
+  private sheerAsked = false;
+  /** 主遍里垫的天（SKY_FILL_SHADER）：头一次画天才编；没编好就先不垫 */
+  needSkyFill(): boolean {
+    if (!this.skyFillAsked) {
+      this.skyFillAsked = true;
+      const module = this.shaderModule('sky-fill', SKY_FILL_SHADER), F = this.formats;
+      this.buildPipeline(
+        'sky-fill',
+        {
+          label: 'sky-fill',
+          layout: this.device.createPipelineLayout({ label: 'sky-fill', bindGroupLayouts: [this.layouts.frameMain] }),
+          vertex: { module, entryPoint: 'vs' },
+          fragment: { module, entryPoint: 'fs', targets: [{ format: F.color }, { format: F.gbuf, writeMask: 0 }] },
+          primitive: { topology: 'triangle-list' },
+          depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: false, depthCompare: 'less-equal' },
+          multisample: { count: F.samples },
+        },
+        (p) => (this.skyFillPipeline = p),
+      );
+    }
+    return this.skyFillPipeline !== null;
+  }
+  private skyFillAsked = false;
   /** 投影贴花要用的管线：没建过就开始建（异步，编好之前不画） */
   needDecals(): void {
     this.fxPipelines?.();

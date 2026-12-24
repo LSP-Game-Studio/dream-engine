@@ -14,6 +14,7 @@
 //   settings.ts 设置项 · stats.ts 读数和热身的账 · mesh.ts 材质和网格 · instance.ts 实例 · pipelines.ts 布局和管线 ·
 //   targets.ts 渲染目标 · batches.ts 批次、剔除、按批次绘制 · frame.ts 帧 uniform · fxgpu.ts 特效和地面标记的缓冲与贴图 ·
 //   watergpu.ts 水面 · overlaygpu.ts 贴图标签、屏幕形状、界面层的同步
+import { compileJobs, createCompileQueue } from './compile';
 import { CloudSeaGpu, type CloudSea, defaultCloudSea } from './cloudsea';
 import type { MaterialData, MeshData, ModelData, TextureData, Vec3 } from '@dream/format';
 import { WorldBarSystem } from './bars';
@@ -48,7 +49,7 @@ import { Instance, SkinnedInstance } from './instance';
 import type { GhostPalette, InstanceOptions, SkinnedInstanceOptions } from './instance';
 import { LIGHT_GRID_FLOATS, PointLightSystem } from './lights';
 import { GroundMarkSystem } from './marks';
-import { Material, Mesh, isPbrMaterial } from './mesh';
+import { Material, Mesh, isPbrMaterial, omittedUses } from './mesh';
 import type { MaterialOptions, MeshPart, Model, SplatOptions, Texture } from './mesh';
 import { OverlayGpu } from './overlaygpu';
 import { Pipelines } from './pipelines';
@@ -56,8 +57,9 @@ import type { MeshCombo } from './pipelines';
 import { MARK_GRID, sampleTerrain } from './terrain';
 import type { TerrainGrid } from './terrain';
 import { isKtx2 } from './ktx2';
+import { GpuTexEncoder, blockChainBytes, type GpuBlock } from './texgpu';
 import type { BlockCaps } from './ktx2';
-import { packMesh, type PackedMesh } from './meshpack';
+import { bytesOf, compactMesh, hashBytes, packMesh, shortIndices, type PackedMesh } from './meshpack';
 import { MipGenerator, SKIN_STRIDE, blockBytes, maxJointIndex, textureBytes, uploadBlocks, uploadPixels, uploadRgbaLevels, uploadTexture } from './resources';
 import { TextureCompressor, defaultWorkerCount, pickBlockFormat } from './texcompress';
 import type { TexWorkerLike } from './texcompress';
@@ -65,8 +67,8 @@ import type { TexResult } from './texjob';
 import { DirtyBlocks } from './dirty';
 import { Skylight, defaultSkylight } from './skylight';
 import type { SkylightSettings } from './skylight';
-import { MAX_MATERIAL_KINDS, SHADOW_FORMAT, pickTargetFormats, defaultEnv, defaultFog, defaultLight, defaultOutline, defaultPost, defaultShadow, defaultToon } from './settings';
-import type { BloomSettings, EnvSettings, FogSettings, LightSettings, MaterialKind, OutlineSettings, PostSettings, RendererOptions, ShadowSettings, TargetFormats, ToonSettings } from './settings';
+import { MAX_MATERIAL_KINDS, SHADOW_FORMAT, pickTargetFormats, defaultEnv, defaultFog, defaultHaze, defaultLight, defaultOutline, defaultPost, defaultShadow, defaultToon } from './settings';
+import type { BloomSettings, EnvSettings, FogSettings, HazeSettings, LightSettings, MaterialKind, MeshFeature, OutlineSettings, PostSettings, RendererOptions, ShadowSettings, TargetFormats, ToonSettings } from './settings';
 import { packHalfRgba } from './envmap';
 import type { EnvMapData } from './envmap';
 import { MAX_SHADOW_CASCADES, copyFit, fitDrift, fitShadow, fitShadowCascades, type ShadowFit } from './shadow';
@@ -74,7 +76,8 @@ import { createQuality } from './quality';
 import type { QualityController, WindowLike } from './quality';
 import { WarmCounter, createRenderStats } from './stats';
 import type { RenderStats, WarmEvent } from './stats';
-import { createTargets, decalLayers, type Targets } from './targets';
+import { sheerLayer } from './sheer';
+import { createTargets, decalLayers, mirrorLayer, occlusionLayer, type Targets } from './targets';
 import { WaterState } from './water';
 import type { WaterSurface } from './water';
 import { WaterGpu } from './watergpu';
@@ -100,6 +103,13 @@ const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
 /** 按遍量显卡时间（RendererOptions.passTiming）时一帧最多量几遍：阴影、主遍、合成、扭曲、最终 + 泛光的各级 */
 const MAX_TIMED_PASSES = 24;
+
+/** 几处共用的一张贴图（创建选项 shareTextures） */
+interface SharedTexture {
+  readonly key: string;
+  users: number;
+  readonly texture: Promise<Texture>;
+}
 
 export class Renderer {
   readonly device: GPUDevice;
@@ -131,6 +141,8 @@ export class Renderer {
   }
   /** @internal 写进 frame.fxInfo 的四个数 */
   readonly fxInfo = new Float32Array(4);
+  /** @internal 写进 frame.wet.z：画面里最近的那件薄料多深（米） */
+  sheerDepth = 0;
   /** 伤害数字。用之前先 setFont（可选）和 setGlyphs */
   readonly floatText = new FloatTextSystem();
   /** 头顶血条 */
@@ -160,8 +172,17 @@ export class Renderer {
    * 屋檐底下和屋里不落：镜头周围 shelter 米以内从正上方画一张深度图（占阴影图数组里多出来的一层，镜头挪开几米或者隔几十帧才重画一次），
    * 0 = 不画，处处当敞着。要开着阴影才有
    */
+  /**
+   * damp：潮气 0..1（缺省 0），和 wet 不是一回事——阴天、有雾、挨着水的地方石头和土颜色沉一点、有一层薄薄的水光，没有水洼也没有雨点；
+   * 屋里、洞里是干的（看得到多少天由 skylight 定，没开就处处潮）。不用画深度图，比 wet 便宜
+   */
   /** snowTone：雪的底色乘几（1 = 新雪；夜里的脏雪给 0.3 上下，越低越不匀，露出底下的土色） */
-  readonly weather: { snow: number; wet: number; shelter: number; snowTone: number } = { snow: 0, wet: 0, shelter: 48, snowTone: 1 };
+  /** hollows：雨水只积在洼里 0..1（缺省 0 = 平地上一大片一大片的）：1 = 小块、只在平得没有坡的硬地上，草皮上不积，从上往下看是黑的 */
+  /**
+   * pools：雨停了、地还没干 0..1（缺省 0）：没有雨点，平的硬地洼处存着一小汪一小汪的水，映着天和灯；潮的地面（damp）另外映一点亮着的东西。
+   * 映灯、映窗要开着 post.ssr；看不到天的地方没有水（由 skylight 定）
+   */
+  readonly weather: { snow: number; wet: number; shelter: number; snowTone: number; damp: number; hollows: number; pools: number } = { snow: 0, wet: 0, shelter: 48, snowTone: 1, damp: 0, hollows: 0, pools: 0 };
   /**
    * 天光（skylight.ts）：环境光按每个地方看得到多少天来算，晒着的地面往旁边反光。strength 0（缺省）= 不算。
    * 用的就是天气那张从正上方画的深度图，所以要开着阴影才有；会动的东西不挡
@@ -171,6 +192,9 @@ export class Renderer {
   readonly taa: TaaSettings = defaultTaa();
   /** 云海：铺在两个高度之间的一层厚云，看得透、飞得进（cloudsea.ts）。缺省关 */
   readonly clouds: CloudSea = defaultCloudSea();
+  /** 只画这段高度里的东西（世界 y，米）：一整层看不透的云、水面、楼板把世界隔成两半时，看不见的那一半画面和影子都不画。缺省不限 */
+  readonly band = { low: -Infinity, high: Infinity };
+  private cloudTime = 0;
   private cloudGpu: CloudSeaGpu | null = null;
   /** 把草木推开的东西（走在草里的人）：脚下的位置和半径（米；0 = 没有，缺省）。只有带 sway 的材质认 */
   readonly pusher: { position: Vec3; radius: number } = { position: [0, 0, 0], radius: 0 };
@@ -242,7 +266,15 @@ export class Renderer {
 
   readonly shadow: ShadowSettings = defaultShadow();
 
+  /**
+   * 不透明的批次大致由近到远画，镂空的排在后头（缺省 false = 按管线、材质排）。远的先画了、近的又盖上去，被盖掉的那些光照就白算了；
+   * 由近到远画，它们在深度测试时就去掉。画面不变（两个面正好叠在一起、谁先画谁赢的地方除外）。层层叠叠的大场景开着合算
+   */
+  nearFirst = false;
+
   readonly fog: FogSettings = defaultFog();
+  /** 空气透视：远山一层层淡进天里（settings.ts 的 HazeSettings；缺省关） */
+  readonly haze: HazeSettings = defaultHaze();
 
   readonly post: PostSettings = defaultPost();
 
@@ -298,7 +330,7 @@ export class Renderer {
 
   private visibleData = new Uint32Array(1024);
 
-  private readonly options: Required<Omit<RendererOptions, 'onError' | 'quality' | 'qualityParams' | 'qualityProfiles'>>;
+  private readonly options: Required<Omit<RendererOptions, 'onError' | 'onLost' | 'compileJobs' | 'quality' | 'qualityParams' | 'qualityProfiles'>>;
   /** 画质档的管家（RendererOptions.quality 给了才有）：每帧开头按设备档位和帧时间调渲染器的那几样，见 quality.ts */
   private qualityControl: QualityController | null = null;
   /** 上一次 render() 开始的时刻（给画质档的动态分辨率算帧间隔）；还没画过为 -1 */
@@ -310,6 +342,8 @@ export class Renderer {
    * .stats 是压了几张、几张是从本地缓存取的、几张没压成退回了老路、后台线程花了多久。没开或者设备不支持 = null
    */
   readonly textureCompressor: TextureCompressor | null = null;
+  /** 在显卡上现压的那一路（compressTextures: 'gpu' 而且设备支持 BC 时有） */
+  private texEncoder: GpuTexEncoder | null = null;
   /** KTX2 贴图转码用的线程（开了贴图压缩时就是 textureCompressor）和这台设备支持的块格式 */
   private readonly ktx2Workers: TextureCompressor;
   private readonly blockCaps: BlockCaps;
@@ -388,6 +422,8 @@ export class Renderer {
   private bloomActive = false;
   /** @internal 这一帧做不做局部曝光 */
   localActive = false;
+  /** @internal 遮蔽这一帧是不是单独一遍算（post.aoMode = 'ambient'） */
+  occlusionActive = false;
 
   private readonly camPlanes = new Float32Array(24);
   /** 各张级联的光源视锥平面（每张 24 个数） */
@@ -440,15 +476,21 @@ export class Renderer {
       maxOverlayRatio: options.maxOverlayRatio ?? 2,
       maxParticles: options.maxParticles ?? 4096,
       samples: options.samples === 1 ? 1 : 4,
+      anisotropy: Math.min(16, Math.max(1, Math.floor(options.anisotropy ?? 4))),
       compactHdr: options.compactHdr ?? false,
       compressTextures: options.compressTextures ?? false,
       depthStreams: options.depthStreams ?? true,
       motionVectors: options.motionVectors ?? false,
       passTiming: options.passTiming ?? false,
       omit: options.omit ?? [],
+      centroid: options.centroid ?? false,
+      compactVertices: options.compactVertices ?? false,
+      shareTextures: options.shareTextures ?? false,
       taa: this.taa,
     };
-    const blockFormat = this.options.compressTextures ? pickBlockFormat(device.features) : null;
+    const onGpu = this.options.compressTextures === 'gpu' && device.features.has('texture-compression-bc');
+    if (onGpu) this.texEncoder = new GpuTexEncoder(device, (key) => this.warmCounter.notePipeline(key));
+    const blockFormat = this.options.compressTextures && !onGpu ? pickBlockFormat(device.features) : null;
     // 后台线程用到才起（第一张贴图来的时候）
     const spawn = (): TexWorkerLike => new Worker(new URL('./texworker.ts', import.meta.url), { type: 'module' }) as unknown as TexWorkerLike;
     if (blockFormat !== null) this.textureCompressor = new TextureCompressor(blockFormat, spawn, defaultWorkerCount(globalThis.navigator?.hardwareConcurrency), true);
@@ -457,21 +499,29 @@ export class Renderer {
     this.blockCaps = { astc: device.features.has('texture-compression-astc'), bc: device.features.has('texture-compression-bc') };
     this.targetFormats = pickTargetFormats(this.options, device.features.has('rg11b10ufloat-renderable'));
     this.particles = new ParticleSystem(this.options.maxParticles);
-    for (const k of ['toon', 'ground', 'pbr', 'pbr3', 'splat', 'ribbon', 'particle', 'mark', 'overlay']) this.registerKind(k);
+    for (const k of ['toon', 'ground', 'pbr', 'pbr3', 'pbr3far', 'splat', 'ribbon', 'particle', 'mark', 'overlay']) this.registerKind(k);
 
     device.addEventListener('uncapturederror', (e) => {
       this.reportError(`WebGPU 错误：${(e as GPUUncapturedErrorEvent).error.message}`);
     });
     void device.lost.then((info) => {
+      // 宿主接了 onLost：交给它（自己 destroy 的不算丢失）
+      if (options.onLost && info.reason !== 'destroyed') {
+        this.lastError = `显卡设备丢失（${info.reason || '未知原因'}）：${info.message}`;
+        console.error(`[engine] ${this.lastError}`);
+        options.onLost({ reason: info.reason || 'unknown', message: info.message });
+        return;
+      }
       // 切片期间不做重建：提示并整页重载（计划 §3.3）
       this.reportError(`显卡设备丢失（${info.reason || '未知原因'}）：${info.message}。请刷新页面。`);
     });
 
-    this.pipes = new Pipelines(gpu, this.stats, this.warmCounter, (message) => this.reportError(message), this.targetFormats, new Set(this.options.omit));
+    this.pipes = new Pipelines(gpu, this.stats, this.warmCounter, (message) => this.reportError(message), this.targetFormats, new Set(this.options.omit), this.options.centroid, this.options.compactVertices, createCompileQueue({ jobs: compileJobs(options.compileJobs) }));
+    if (this.options.omit.length > 0) this.checkOmit = this.omitChecker(new Set(this.options.omit));
     this.batches = new BatchSet(this.pipes, this.stats, this.outline);
     this.waterGpu = new WaterGpu(device, this.water, this.pipes, this.warmCounter);
     this.strands = new StrandsGpu(device, this.pipes);
-    this.motion = this.options.motionVectors ? new MotionGpu(device, this.pipes.layouts) : null;
+    this.motion = this.options.motionVectors ? new MotionGpu(device, this.pipes.layouts, false, this.options.compactVertices ? 'compact' : 'full') : null;
 
     this.mips = new MipGenerator(device, (format) => this.warmCounter.notePipeline(`mip ${format}`));
     this.materialSampler = device.createSampler({
@@ -481,7 +531,7 @@ export class Renderer {
       magFilter: 'linear',
       minFilter: 'linear',
       mipmapFilter: 'linear',
-      maxAnisotropy: 4,
+      maxAnisotropy: this.options.anisotropy,
     });
     this.linearSampler = device.createSampler({ label: 'linear', magFilter: 'linear', minFilter: 'linear' });
     this.atlasSampler = device.createSampler({
@@ -637,10 +687,47 @@ export class Renderer {
     while (this.lateTextures.size > 0) await Promise.all([...this.lateTextures]);
   }
 
-  async createTexture(data: TextureData): Promise<Texture> {
-    if (!this.deferTextures) return this.makeTexture(data);
+  /**
+   * use = 'normal'：这是一张法线贴图（开着显卡上的贴图压缩时换一种更准的块；没开时说不说都一样）。
+   * 创建选项 shareTextures 开着时，内容和用法都一样的只传一份，返回的是同一个对象：不用了要交给 releaseTexture，别直接 texture.destroy()——别人可能正用着
+   */
+  createTexture(data: TextureData, use?: 'normal'): Promise<Texture> {
+    if (!this.options.shareTextures) return this.lateTexture(data, use);
+    const key = `${data.bytes.length}:${hashBytes(data.bytes)}:${data.srgb ? 1 : 0}:${use ?? ''}`;
+    let one = this.shared.get(key);
+    if (one === undefined) {
+      const made: SharedTexture = { key, users: 0, texture: this.lateTexture(data, use) };
+      this.shared.set(key, (one = made));
+      made.texture.then((t) => void this.sharedBy.set(t, made), () => this.unshare(made)); // 没传成的不记着：下回要能重来
+    }
+    one.users++;
+    return one.texture;
+  }
+  private readonly shared = new Map<string, SharedTexture>();
+  private readonly sharedBy = new WeakMap<Texture, SharedTexture>();
+  private unshare(one: SharedTexture): void {
+    if (this.shared.get(one.key) === one) this.shared.delete(one.key);
+  }
+  /**
+   * 不用了的贴图还给显卡。shareTextures 开着时，createTexture（createTextures、uploadModel 也是）给过几次就要还几次，最后一次才真的拆；
+   * 拆了以后再要同样的内容会重新传。先把用它的材质、网格从场景里拿掉再还。还没到的（deferTextures）等到了再拆
+   */
+  releaseTexture(t: Texture): void {
+    const one = this.sharedBy.get(t);
+    if (one !== undefined) {
+      if (--one.users > 0) return;
+      this.unshare(one);
+    }
+    const drop = (): void => {
+      if (t.texture !== this.whiteTexture.texture) t.texture.destroy(); // 没传成的留着公用的白图
+    };
+    if (t.pending) void t.pending.then(drop);
+    else drop();
+  }
+  private async lateTexture(data: TextureData, use?: 'normal'): Promise<Texture> {
+    if (!this.deferTextures) return this.makeTexture(data, use);
     const late: { texture: GPUTexture; view: GPUTextureView; pending: Promise<void> | undefined } = { texture: this.whiteTexture.texture, view: this.whiteTexture.view, pending: undefined };
-    const pending = this.makeTexture(data)
+    const pending = this.makeTexture(data, use)
       .then(
         (t) => void ((late.texture = t.texture), (late.view = t.view)),
         (e: unknown) => console.warn(`贴图 ${data.name} 没能用上`, e),
@@ -654,7 +741,13 @@ export class Renderer {
     return late;
   }
 
-  private async makeTexture(data: TextureData): Promise<Texture> {
+  /** 一个模型的贴图都传上去，次序同 model.textures；哪几张是法线看材质怎么引用 */
+  createTextures(model: Pick<ModelData, 'textures' | 'materials'>): Promise<Texture[]> {
+    const normals = new Set(model.materials.map((m) => m.normalTexture));
+    return Promise.all(model.textures.map((t, i) => this.createTexture(t, normals.has(i) ? 'normal' : undefined)));
+  }
+
+  private async makeTexture(data: TextureData, use?: 'normal'): Promise<Texture> {
     // KTX2（资产工具的 --ktx2 出的）：后台线程里按设备支持的格式转码，直接传块；不走解图、现压那一路
     if (data.mimeType === 'image/ktx2' || isKtx2(data.bytes)) {
       const r = await this.ktx2Workers.transcodeKtx2(data.bytes, this.blockCaps);
@@ -669,13 +762,20 @@ export class Renderer {
       const packed = this.uploadPacked(await c.encodeImage(data.bytes, data.mimeType, data.srgb), data.srgb, data.name);
       if (packed !== null) return packed;
     }
-    const texture = await uploadTexture(this.device, this.mips, data);
+    const texture = await uploadTexture(this.device, this.mips, data, this.texEncoder !== null);
+    const blocks = this.encodeOnGpu(texture, use === 'normal' ? 'bc5' : 'bc7', data.srgb);
+    if (blocks !== null) return blocks;
     this.warmCounter.noteUpload(data.name, textureBytes(texture.width, texture.height, 4, texture.mipLevelCount > 1));
     return { texture, view: texture.createView() };
   }
 
-  /** 从 RGBA8 像素建贴图（程序化贴图、测试用） */
-  createTextureFromPixels(pixels: Uint8Array, width: number, height: number, srgb = true): Texture {
+  /**
+   * 从 RGBA8 像素建贴图（程序化贴图、测试用）。
+   * pack：创建选项 compressTextures 是 'gpu' 时当场在显卡上压成块，显存是原来的四分之一；'normal' = 这是法线贴图，换一种更准的块。
+   * 之后还要自己往里写（滚动的水、会改的图）的不要给。没开压缩、宽高不是 4 的倍数的，给了也和不给一样
+   */
+  createTextureFromPixels(pixels: Uint8Array, width: number, height: number, srgb = true, pack: boolean | 'normal' = false): Texture {
+    if (pack !== false && this.texEncoder !== null && GpuTexEncoder.fits(width, height)) return this.encodeOnGpu(uploadPixels(this.device, this.mips, pixels, width, height, srgb, 'pixels', true), pack === 'normal' ? 'bc5' : 'bc7', srgb)!;
     const texture = uploadPixels(this.device, this.mips, pixels, width, height, srgb);
     this.warmCounter.noteUpload('pixels', textureBytes(width, height, 4, true));
     return { texture, view: texture.createView() };
@@ -691,7 +791,17 @@ export class Renderer {
       const packed = this.uploadPacked(await c.encodePixels(pixels, width, height, srgb), srgb, 'pixels');
       if (packed !== null) return packed;
     }
+    if (this.texEncoder !== null && GpuTexEncoder.fits(width, height)) return this.encodeOnGpu(uploadPixels(this.device, this.mips, pixels, width, height, srgb, 'pixels', true), 'bc7', srgb)!;
     return this.createTextureFromPixels(pixels, width, height, srgb);
+  }
+
+  /** 显卡上现压：压得了就把原来那张丢掉、返回压好的；没开、尺寸不对返回 null */
+  private encodeOnGpu(texture: GPUTexture, kind: GpuBlock, srgb: boolean): Texture | null {
+    if (this.texEncoder === null || !GpuTexEncoder.fits(texture.width, texture.height)) return null;
+    const packed = this.texEncoder.encode(texture, kind, srgb);
+    texture.destroy();
+    this.warmCounter.noteUpload(texture.label, blockChainBytes(packed.width, packed.height, packed.mipLevelCount));
+    return { texture: packed, view: packed.createView() };
   }
 
   /** 压好的 mip 链 → 压缩贴图；没压成（null）返回 null */
@@ -704,7 +814,19 @@ export class Renderer {
   }
 
   createMaterial(o: MaterialOptions = {}): Material {
-    return new Material(this.device, this.pipes.layouts.material, this.materialSampler, this.whiteTexture, o, this.flatNormalTexture);
+    return new Material(this.device, this.pipes.layouts.material, this.materialSampler, this.whiteTexture, o, this.flatNormalTexture, undefined, this.checkOmit, this.pipes.layouts.materialFar);
+  }
+
+  /** 材质用到了创建选项 omit 掉的功能：那一样不出效果，画面上又看不出为什么，每样在控制台报一次。没有 omit 时是 undefined，不查 */
+  private checkOmit: ((m: Material) => void) | undefined;
+  private omitChecker(omit: ReadonlySet<MeshFeature>): (m: Material) => void {
+    const left = new Set(omit);
+    return (m) => {
+      for (const feature of omittedUses(m.kind, m.data, left)) {
+        left.delete(feature);
+        console.warn(`[engine] 材质 ${m.name} 用了 ${feature}，可是创建渲染器时的 omit 里写着它：这一样不会出效果。要用就把它从 omit 里去掉（同一样只报这一次）`);
+      }
+    };
   }
 
   /**
@@ -733,7 +855,7 @@ export class Renderer {
   createSplatMaterial(o: SplatOptions): Material {
     this.controlSampler ??= this.device.createSampler({ label: 'splat-control', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     const base: MaterialOptions = { name: o.name ?? 'splat', kind: 'splat', baseColor: o.baseColor ?? [1, 1, 1, 1], roughness: 1, metallic: 1, normalStrength: o.normalStrength ?? 1, outline: false, castShadow: false };
-    return new Material(this.device, this.pipes.layouts.splat, this.materialSampler, this.whiteTexture, base, this.flatNormalTexture, { ...o, controlSampler: this.controlSampler });
+    return new Material(this.device, this.pipes.layouts.splat, this.materialSampler, this.whiteTexture, base, this.flatNormalTexture, { ...o, controlSampler: this.controlSampler }, this.checkOmit);
   }
   private controlSampler: GPUSampler | null = null;
 
@@ -744,30 +866,23 @@ export class Renderer {
    */
   createMesh(data: MeshData, materials?: Material[], o: { packed?: PackedMesh; depth?: boolean } = {}): Mesh {
     const device = this.device;
-    const packed = o.packed ?? packMesh(data, { depth: this.options.depthStreams && o.depth !== false });
+    const raw = o.packed ?? packMesh(data, { depth: this.options.depthStreams && o.depth !== false });
+    if (raw.compact && !this.options.compactVertices) throw new Error(`网格 ${data.name} 是按紧凑的顶点打包的，渲染器没开 compactVertices`);
+    const packed = this.options.compactVertices ? compactMesh(raw) : raw;
     const vertices = packed.vertices;
-    const vertexBuffer = device.createBuffer({
-      label: `${data.name} vertices`,
-      size: vertices.byteLength,
-      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-    });
-    device.queue.writeBuffer(vertexBuffer, 0, vertices);
-    const indexBuffer = device.createBuffer({
-      label: `${data.name} indices`,
-      size: data.indices.byteLength,
-      usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
-    });
-    device.queue.writeBuffer(indexBuffer, 0, data.indices as Uint32Array<ArrayBuffer>);
+    // 建的时候就映射着写进去。载入时一口气传几百个网格，走 queue.writeBuffer 会排在贴图后头等显卡进程，主线程干等几秒
+    const filled = (label: string, from: ArrayBuffer | Float32Array | Uint32Array | Uint16Array, usage: number, least = 0): GPUBuffer => {
+      const b = device.createBuffer({ label: `${data.name} ${label}`, size: Math.max(Math.ceil(from.byteLength / 4) * 4, least), usage: usage | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
+      new Uint8Array(b.getMappedRange()).set(bytesOf(from));
+      b.unmap();
+      return b;
+    };
+    const vertexBuffer = filled('vertices', vertices, GPUBufferUsage.VERTEX), indices = shortIndices(data.indices, data.positions.length / 3), indexBuffer = filled('indices', indices, GPUBufferUsage.INDEX);
     let skinBuffer: GPUBuffer | null = null;
     let jointCount = 0;
     if (packed.skin) {
       const skin = packed.skin;
-      skinBuffer = device.createBuffer({
-        label: `${data.name} skin`,
-        size: Math.max(skin.byteLength, SKIN_STRIDE),
-        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-      });
-      device.queue.writeBuffer(skinBuffer, 0, skin);
+      skinBuffer = filled('skin', skin, GPUBufferUsage.VERTEX, SKIN_STRIDE);
       jointCount = maxJointIndex(data);
     }
     const parts: MeshPart[] = data.submeshes.map((s) => ({
@@ -787,16 +902,9 @@ export class Renderer {
     if (this.options.depthStreams) {
       const d = packed.depth;
       if (d !== null) {
-        const dv = device.createBuffer({ label: `${data.name} depth vertices`, size: d.vertices.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-        device.queue.writeBuffer(dv, 0, d.vertices as Float32Array<ArrayBuffer>);
-        const di = device.createBuffer({ label: `${data.name} depth indices`, size: d.indices.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
-        device.queue.writeBuffer(di, 0, d.indices as Uint32Array<ArrayBuffer>);
-        let ds: GPUBuffer | null = null;
-        if (d.skin !== null) {
-          ds = device.createBuffer({ label: `${data.name} depth skin`, size: Math.max(d.skin.byteLength, SKIN_STRIDE), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-          device.queue.writeBuffer(ds, 0, d.skin);
-        }
-        depth = { vertexBuffer: dv, skinBuffer: ds, indexBuffer: di, vertexCount: d.count };
+        const dv = filled('depth vertices', d.vertices, GPUBufferUsage.VERTEX), short = shortIndices(d.indices, d.count), di = filled('depth indices', short, GPUBufferUsage.INDEX);
+        const ds = d.skin === null ? null : filled('depth skin', d.skin, GPUBufferUsage.VERTEX, SKIN_STRIDE);
+        depth = { vertexBuffer: dv, skinBuffer: ds, indexBuffer: di, indexFormat: short.BYTES_PER_ELEMENT === 2 ? 'uint16' : 'uint32', vertexCount: d.count };
       }
     }
     return new Mesh(
@@ -810,18 +918,21 @@ export class Renderer {
       data.indices.length,
       jointCount,
       depth,
+      indices.BYTES_PER_ELEMENT === 2 ? 'uint16' : 'uint32',
     );
   }
 
   /**
    * 上传整个 ModelData：解码贴图（带 mip）、建材质、建网格。
    * materialKind 可以把某些材质指定成地面材质（地形网格用）；不指定时，带法线 / 遮蔽粗糙金属贴图或粗糙度、金属度的材质走 pbr，别的走 toon。
+   * outline: false = 全都不画外壳描边（不给就照材质自己写的）；meshes: false = 只要贴图和材质，不建网格（model.meshes 是空的）——
+   * 网格要先改一改、合一合再自己 createMesh 时用。
    */
   async uploadModel(
     model: ModelData,
-    opts: { materialKind?: (m: MaterialData, index: number) => MaterialKind } = {},
+    opts: { materialKind?: (m: MaterialData, index: number) => MaterialKind; outline?: false; meshes?: false } = {},
   ): Promise<Model> {
-    const textures = await Promise.all(model.textures.map((t) => this.createTexture(t)));
+    const textures = await this.createTextures(model);
     const pick = (i: number | undefined): Texture | null => (i !== undefined ? (textures[i] ?? null) : null);
     const materials = model.materials.map((m, i) =>
       this.createMaterial({
@@ -837,12 +948,12 @@ export class Renderer {
         alphaMode: m.alphaMode,
         alphaCutoff: m.alphaCutoff,
         doubleSided: m.doubleSided,
-        outline: m.outline,
+        outline: opts.outline ?? m.outline,
         outlineWidth: m.outlineWidth,
         unlit: m.unlit,
       }),
     );
-    const meshes = model.meshes.map((m) => this.createMesh(m, materials));
+    const meshes = opts.meshes === false ? [] : model.meshes.map((m) => this.createMesh(m, materials));
     const out: Model = { name: model.name, source: model.source, meshes, materials, textures, clips: model.clips };
     if (model.skeleton) out.skeleton = model.skeleton;
     return out;
@@ -1098,8 +1209,12 @@ export class Renderer {
     return this.slotHigh++;
   }
 
+  /** 云海在这一点有多浓 0..1（云关着、噪声还没好时是 0）：玩法用，和画出来的是同一片云 */
+  cloudDensity(x: number, y: number, z: number): number {
+    return this.clouds.enabled && this.clouds.opacity > 0 && this.cloudGpu ? this.cloudGpu.density(this.clouds, this.cloudTime, x, y, z) : 0;
+  }
   private needClouds(): CloudSeaGpu {
-    return (this.cloudGpu ??= new CloudSeaGpu(this.device, this.pipes.layouts, this.targetFormats.composite));
+    return (this.cloudGpu ??= new CloudSeaGpu(this.device, this.pipes.layouts, this.targetFormats.composite, this.pipes.compile));
   }
 
   private allocJoints(count: number): number {
@@ -1335,7 +1450,7 @@ export class Renderer {
    * 不等也能画，只是没编好的批次会晚几帧出现。
    */
   async ready(): Promise<void> {
-    if (this.clouds.enabled) await this.needClouds().ready;
+    if (this.clouds.enabled) await Promise.all([this.needClouds().ready, this.clouds.banks?.list.length ? this.needClouds().needBanks(this.clouds.banks) : null]);
     return this.pipes.ready();
   }
 
@@ -1352,6 +1467,9 @@ export class Renderer {
       this.pipes.meshPipeline('main', c.kind, c.skinned, c.mask, c.doubleSided, false);
       this.pipes.meshPipeline('shadow', 'toon', c.skinned, c.mask, c.doubleSided);
       this.pipes.meshPipeline('outline', 'toon', c.skinned, false, false);
+      // 精简顶点的那两条（没开 compactVertices 时和上面是同一条，不另建）
+      if (!c.mask) this.pipes.meshPipeline('shadow', 'toon', c.skinned, false, c.doubleSided, true, false, true);
+      this.pipes.meshPipeline('outline', 'toon', c.skinned, false, false, true, false, true);
       this.pipes.meshPipeline('silhouette', 'toon', c.skinned, c.mask, c.doubleSided);
       if (c.skinned) this.pipes.meshPipeline('ghost', 'toon', true, c.mask, c.doubleSided);
     }
@@ -1557,6 +1675,7 @@ export class Renderer {
           bounds: this.shadow.bounds,
           cascades: this.shadowLayers,
           lambda: this.shadow.cascadeLambda,
+          fit: this.shadow.cascadeFit,
           prevRadii: this.fitRadii,
         },
         this.wantFits,
@@ -1592,6 +1711,7 @@ export class Renderer {
     }
 
     this.localActive = (this.post.localShadows > 0 || this.post.localHighlights > 0) && pipes.localPipelines.every((p) => p !== null);
+    this.occlusionActive = this.post.aoMode === 'ambient' && (this.post.ao > 0 || this.post.contact > 0) && pipes.needOcclusion();
     this.bloomActive =
       this.bloom.strength > 0 &&
       pipes.bloomPrefilterPipeline !== null &&
@@ -1603,6 +1723,9 @@ export class Renderer {
     this.fitPointShadows(pointLights, pointAt);
     this.cull(shadowOn, skyDraw, pointAt, pointLights);
     this.uploadScene();
+    // 薄料（材质的 sheer）：画面里有、管线编好了才多一遍
+    const sheerOn = this.batches.sheerDepth >= 0 && pipes.needSheer();
+    this.sheerDepth = sheerOn ? this.batches.sheerDepth + this.camera.near : 0;
     // 投影贴花：看得见的打包；管线头一次用到才编
     const decals = this.decals.count > 0 ? this.decals.build(this.camPlanes) : null;
     if (decals !== null) pipes.needDecals();
@@ -1621,6 +1744,7 @@ export class Renderer {
     this.fxInfo[3] = jitter ? this.taa.mipBias : 0;
     writeFrameUniforms(device.queue, this.uniforms, this, L, time, shadowOn, targets, this.fits, shadowOn ? this.cascadeCount : 1, this.shadowResolution, this.clientH, this.bloomActive, distortOn ? this.distort.scale : 0, shadowOn && this.skyLayer >= 0 ? { fit: this.skyFit, layer: this.skyLayer } : null, this.skylight.strength > 0 ? this.skyVolume : null, jitter);
     if (jitter) this.writeSteady(targets);
+    this.strands.prepare(this.camera.position, this.uniforms.frameData[FRAME.lightDir + 3]!);
     for (let i = 0; i < pointLights * POINT_SHADOW_FACES; i++) {
       this.uniforms.frameData.set(this.pointMats[i]!, FRAME.viewProj);
       device.queue.writeBuffer(this.pointShadows.frames[i]!, 0, this.uniforms.frameData);
@@ -1829,7 +1953,8 @@ export class Renderer {
           view: targets.msaaDepth,
           depthClearValue: 1,
           depthLoadOp: 'clear',
-          depthStoreOp: 'discard',
+          // 薄料那一遍还要和它比
+          depthStoreOp: sheerOn ? 'store' : 'discard',
         },
         ...(ts ? { timestampWrites: ts } : {}),
       });
@@ -1847,6 +1972,12 @@ export class Renderer {
         this.batches.drawBatches(pass, 'top');
       }
       if (this.outline.mode === 'hull' || this.outline.mode === 'mixed') this.batches.drawBatches(pass, 'outline');
+      // 天：补在没盖到的采样点上，边上才混得对（要混的东西——发丝、水——之前）
+      if (multi && this.post.skyEdges && this.post.sky > 0 && this.envMips > 0.5 && pipes.needSkyFill()) {
+        pass.setPipeline(pipes.skyFillPipeline!);
+        pass.draw(3);
+        stats.drawCalls++;
+      }
       // 逐根的发丝：不透明的东西之后（深度已经有了头和身体），写深度
       if (this.strands.count > 0) {
         stats.drawCalls += this.strands.draw(pass);
@@ -1878,6 +2009,25 @@ export class Renderer {
       // 残影：最后画（不写深度，要排在地面标记之后，不然标记会盖到它身上）
       if (stats.ghosts > 0) this.batches.drawBatches(pass, 'ghost');
       pass.end();
+    }
+
+    // 2a. 薄料：累加到自己的两张目标上，合成遍里铺完天和云再盖（sheer.ts）
+    stats.sheers = 0;
+    const sheer = sheerOn ? sheerLayer(this.device, pipes.layouts, targets, this.targetFormats) : null;
+    if (sheer !== null) {
+      const ts = stamp(false, 'sheer'), before = stats.drawCalls;
+      const pass = encoder.beginRenderPass({
+        label: 'sheer',
+        colorAttachments: sheer.color,
+        depthStencilAttachment: { view: targets.msaaDepth, depthReadOnly: true },
+        ...(ts ? { timestampWrites: ts } : {}),
+      });
+      pass.setBindGroup(0, this.frameMainGroup);
+      pass.setBindGroup(2, this.instanceGroup);
+      pass.setBindGroup(3, this.skinGroup);
+      this.batches.drawBatches(pass, 'sheer');
+      pass.end();
+      stats.sheers = stats.drawCalls - before;
     }
 
     // 2b. 投影贴花：盖在解析好的 HDR 颜色上（读 G 缓冲），合成遍的遮蔽、反射、体积光照常算在它上面。
@@ -1924,11 +2074,44 @@ export class Renderer {
     }
 
     // 3a. 云海（缺省关）：半分辨率走一遍，合成遍里叠上去
+    this.cloudTime = time;
     const cloudsOn =
       this.clouds.enabled &&
       this.clouds.opacity > 0 &&
       this.needClouds().march(encoder, this.clouds, time, this.frameMainGroup, targets.gbuf, targets.width, targets.height, perPass ? stamp(false, 'clouds') : undefined);
     if (cloudsOn) stats.drawCalls++;
+
+    // 3 之前. 遮蔽单独一遍（缺省不走）：半分辨率，合成遍里按深度糊着用
+    if (this.occlusionActive) {
+      const ts = stamp(false, 'occlusion');
+      const pass = encoder.beginRenderPass({
+        label: 'occlusion',
+        colorAttachments: [{ view: occlusionLayer(this.device, pipes.layouts, targets), loadOp: 'clear', storeOp: 'store', clearValue: [1, 0, 0, 1] }],
+        ...(ts ? { timestampWrites: ts } : {}),
+      });
+      pass.setBindGroup(0, this.frameMainGroup);
+      pass.setBindGroup(1, targets.compositeGroup);
+      pass.setPipeline(pipes.occlusionPipeline!);
+      pass.draw(3);
+      pass.end();
+      stats.drawCalls++;
+    }
+
+    // 3 之前. 雨后地面的倒影单独一遍（weather.pools，缺省不走）：半分辨率，合成遍里糊着用
+    if (this.weather.pools > 0 && this.post.ssr > 0 && pipes.needMirror()) {
+      const ts = stamp(false, 'mirror');
+      const pass = encoder.beginRenderPass({
+        label: 'mirror',
+        colorAttachments: [{ view: mirrorLayer(this.device, pipes.layouts, targets), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }],
+        ...(ts ? { timestampWrites: ts } : {}),
+      });
+      pass.setBindGroup(0, this.frameMainGroup);
+      pass.setBindGroup(1, targets.compositeGroup);
+      pass.setPipeline(pipes.mirrorPipeline!);
+      pass.draw(3);
+      pass.end();
+      stats.drawCalls++;
+    }
 
     // 3. 合成遍：边缘检测墨线 + 特效
     // 开着时间抗锯齿时拆成两截：合成先画在 shaded 上 → 解析（taa.ts）→ 铺进 composite 再画特效
@@ -1942,11 +2125,20 @@ export class Renderer {
       });
       pass.setBindGroup(0, this.frameMainGroup);
       pass.setBindGroup(1, targets.compositeGroup);
+      pass.setBindGroup(2, targets.occlusionGroup);
+      pass.setBindGroup(3, targets.mirrorGroup);
       pass.setPipeline(pipes.compositePipeline);
       pass.draw(3);
       stats.drawCalls++;
       if (cloudsOn) {
         this.cloudGpu!.blend(pass);
+        stats.drawCalls++;
+      }
+      // 薄料：天、云、体积光都铺好了，盖上去；时间抗锯齿、泛光算在它后面
+      if (sheer !== null) {
+        pass.setPipeline(pipes.sheerPipeline!);
+        pass.setBindGroup(1, sheer.group);
+        pass.draw(3);
         stats.drawCalls++;
       }
       if (jitter) {
@@ -2244,8 +2436,9 @@ export class Renderer {
       least = this.leastCaster;
       for (let c = 0; c < this.cascadeCount; c++) least[c] = this.fits[c]!.texel * this.shadow.minCasterTexels;
     }
-    const total = this.batches.cull(this.instances, this.spheres, this.instanceData, this.camPlanes, this.lightPlanes, pointAt + pointLights * POINT_SHADOW_FACES, this.reserveVisible, sky ? this.cascadeCount : -1, pointLights > 0 ? pointAt : undefined, this.pointSpheres, least, shadowOn ? this.shadowSkip : 0);
+    const total = this.batches.cull(this.instances, this.spheres, this.instanceData, this.camPlanes, this.lightPlanes, pointAt + pointLights * POINT_SHADOW_FACES, this.reserveVisible, sky ? this.cascadeCount : -1, pointLights > 0 ? pointAt : undefined, this.pointSpheres, least, shadowOn ? this.shadowSkip : 0, this.band.low, this.band.high);
     if (total > 0) this.device.queue.writeBuffer(this.visibleBuffer, 0, this.visibleData, 0, total);
+    this.batches.orderNear(this.nearFirst, this.visibleData, this.spheres, this.camera.position);
   }
 
   /** 可见表至少要 total 格：不够就加大（缓冲和绑定组跟着重建）。剔除时由 batches.ts 调 */
@@ -2280,7 +2473,7 @@ export class Renderer {
       return null;
     }
     this.taaGpu ??= new TaaGpu(this.device, this.targetFormats.composite);
-    this.movers ??= new MotionGpu(this.device, this.pipes.layouts, true);
+    this.movers ??= new MotionGpu(this.device, this.pipes.layouts, true, this.options.compactVertices ? 'compact' : 'full');
     if (!this.taaLive) {
       // 刚打开（或者关了一阵又打开）：上一帧的那几份都是旧的
       this.taaGpu.reset();

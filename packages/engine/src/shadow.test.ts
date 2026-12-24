@@ -275,6 +275,50 @@ describe('fitShadowCascades', () => {
     }
   });
 
+  it("贴着视锥取景（fit: 'view'）：站在一千米高的山上，近处那张照样是几厘米一个纹素；分界以内的点都在，朝光一侧的高处也收得到；平移不抖", () => {
+    const cam = street();
+    cam.target = [40, 1041.3, -25];
+    cam.update(W / H);
+    const at = (radii?: number[]): ShadowFit[] => {
+      const fits: ShadowFit[] = [];
+      expect(fitShadowCascades({ ...cascadeInput(cam, 4, 1500, 2200, radii), backExtend: 2500, fit: 'view' }, fits)).toBe(4);
+      return fits;
+    };
+    // 贴着地面取景时，1000 米的落差把每一张都撑大了
+    const ground: ShadowFit[] = [];
+    fitShadowCascades(cascadeInput(cam, 4, 1500, 2200), ground);
+    const fits = at();
+    expect(ground[0]!.texel).toBeGreaterThan(0.5);
+    expect(fits[0]!.texel).toBeLessThan(0.15);
+    for (let i = 1; i < 4; i++) expect(fits[i]!.texel).toBeGreaterThan(fits[i - 1]!.texel * 1.3);
+    const splits = cascadeSplits(0, 1500, 4, 0.8);
+    const l = light();
+    for (let i = 0; i < 4; i++) {
+      for (const [px, py] of [[0, 0], [W, 0], [W, H], [0, H], [W / 2, H / 2]] as const) {
+        for (const f of [0, 0.4, 0.999]) {
+          const p = along(cam, px, py, splits[i + 1]! * f);
+          for (let j = i; j < 4; j++) expect(inside(fits[j]!, p), `第 ${j} 张，分界 ${i} 的 ${f}`).toBe(true);
+          const high: [number, number, number] = [p[0] + l[0] * 2400, p[1] + l[1] * 2400, p[2] + l[2] * 2400];
+          expect(inside(fits[i]!, high)).toBe(true);
+        }
+      }
+    }
+    const radii = fits.map((f) => f.radius);
+    const from = fits.map((f) => project(f.shadowMat, [40, 1040, -25]));
+    for (const [dx, dy] of [[0.013, 0.2], [5.123, -2.777]] as const) {
+      cam.target = [40 + dx, 1041.3 + dy, -25];
+      cam.update(W / H);
+      at(radii).forEach((f, i) => {
+        expect(f.radius).toBe(radii[i]);
+        const q = project(f.shadowMat, [40, 1040, -25]);
+        for (const k of [0, 1] as const) {
+          const d = (q[k] - from[i]![k]) * RES;
+          expect(Math.abs(d - Math.round(d))).toBeLessThan(5e-2);
+        }
+      });
+    }
+  });
+
   it('朝天看（视线不落地，也碰不到有东西的那一层）：退回一张，不出 NaN', () => {
     const cam = new TopDownCamera();
     cam.pitch = (-60 * Math.PI) / 180;

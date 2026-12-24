@@ -60,6 +60,8 @@ export const prompt = (o: Omit<PromptSpec, 'type'>): PromptSpec => ({ type: 'pro
 export interface StickState {
   x: number;
   y: number;
+  /** 推了多远。键盘和手柄就是 (x, y) 的长度；触屏是手指离底盘中心几个半径，推出圈外超过 1（最多 1.5）——拿它做"推到外圈 = 冲刺" */
+  reach: number;
 }
 export interface ButtonState {
   /** 按着 */

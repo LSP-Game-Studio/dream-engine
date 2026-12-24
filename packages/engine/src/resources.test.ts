@@ -343,4 +343,12 @@ describe('细节纹理和皮肤透光的参数', () => {
     packPbrDetail(d, { detail: 'none' });
     expect(d[25]).toBe(0);
   });
+  it('pbr3 的第二层：不给就是 0，画面和没有这个功能时一样', () => {
+    const d = new Float32Array(64);
+    packPbrDetail(d, { hairFlow: 'down', detail: 'none', detailScale: 5, macroNormal: 0, detailFar: 0 });
+    expect([d[24], d[25]]).toEqual([0, 0]);
+    packPbrDetail(d, { macroNormal: 0.6, detailFar: 0.17 });
+    expect(d[25]).toBeCloseTo(0.6);
+    expect(d[24]).toBeCloseTo(0.17);
+  });
 });

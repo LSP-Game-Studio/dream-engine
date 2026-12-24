@@ -175,7 +175,7 @@ describe('推杆和瞄准', () => {
   it('摇杆的死区：漂一点当没有，过了死区从 0 起', () => {
     const i = make();
     i.feedPad(gamepad({ lx: 0.12, ly: 0.08 }), DT);
-    expect(i.tick(DT).move).toEqual({ x: 0, y: 0 });
+    expect(i.tick(DT).move).toEqual({ x: 0, y: 0, reach: 0 });
     expect(i.device).toBe('keys');
     i.feedPad(gamepad({ lx: 0.2 }), DT);
     expect(i.tick(DT).move.x).toBeLessThan(0.05);

@@ -5,7 +5,8 @@ import type { TextureData } from '@dream/format';
 import { BLOCK_BYTES } from './texcodec';
 import type { BlockFormat, EncodedLevel } from './texcodec';
 import { MIP_SHADER } from './shaders';
-import { SKIN_STRIDE, VERTEX_STRIDE } from './meshpack';
+import { COMPACT_STRIDE, SKIN_STRIDE, SLIM_STRIDE, VERTEX_STRIDE } from './meshpack';
+import type { VertexForm } from './shaders';
 
 export { SKIN_STRIDE, VERTEX_FLOATS, VERTEX_STRIDE, depthStream, maxJointIndex, packSkin, packVertices } from './meshpack';
 
@@ -32,6 +33,32 @@ export const VERTEX_LAYOUT_SKINNED: GPUVertexBufferLayout[] = [
     ],
   },
 ];
+
+/** 一种顶点存法（shaders.ts 的 VertexForm）对应的布局：编号和着色器里 VertexIn / VertexRaw 的 location 对上 */
+export function vertexLayout(form: VertexForm, skinned: boolean): GPUVertexBufferLayout[] {
+  if (form === 'full') return skinned ? VERTEX_LAYOUT_SKINNED : VERTEX_LAYOUT_STATIC;
+  const first: GPUVertexBufferLayout =
+    form === 'slim'
+      ? {
+          arrayStride: SLIM_STRIDE,
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: 'float32x3' },
+            { shaderLocation: 2, offset: 12, format: 'snorm16x2' },
+          ],
+        }
+      : {
+          arrayStride: COMPACT_STRIDE,
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: 'float32x3' },
+            // 四个分量里最后一个是描边法线那两个字节，着色器不看
+            { shaderLocation: 1, offset: 12, format: 'snorm16x4' },
+            { shaderLocation: 2, offset: 18, format: 'snorm8x2' },
+            { shaderLocation: 3, offset: 20, format: 'float16x4' },
+            { shaderLocation: 4, offset: 28, format: 'float32x2' },
+          ],
+        };
+  return skinned ? [first, VERTEX_LAYOUT_SKINNED[1]!] : [first];
+}
 
 export function mipLevelCount(width: number, height: number): number {
   return Math.floor(Math.log2(Math.max(width, height))) + 1;
@@ -98,8 +125,8 @@ export function textureBytes(width: number, height: number, bpp: number, mips: b
   return mips ? Math.round((base * 4) / 3) : base;
 }
 
-/** 解码图片字节并上传成带 mip 的贴图 */
-export async function uploadTexture(device: GPUDevice, mips: MipGenerator, data: TextureData): Promise<GPUTexture> {
+/** 解码图片字节并上传成带 mip 的贴图（rgba8unorm 的视图给 texgpu.ts 现压时读原值用） */
+export async function uploadTexture(device: GPUDevice, mips: MipGenerator, data: TextureData, raw = false): Promise<GPUTexture> {
   const blob = new Blob([data.bytes as Uint8Array<ArrayBuffer>], { type: data.mimeType });
   const bitmap = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
   const texture = device.createTexture({
@@ -108,6 +135,7 @@ export async function uploadTexture(device: GPUDevice, mips: MipGenerator, data:
     format: data.srgb ? 'rgba8unorm-srgb' : 'rgba8unorm',
     mipLevelCount: mipLevelCount(bitmap.width, bitmap.height),
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+    ...(raw ? { viewFormats: ['rgba8unorm' as const] } : {}),
   });
   device.queue.copyExternalImageToTexture({ source: bitmap }, { texture }, [bitmap.width, bitmap.height]);
   bitmap.close();
@@ -124,6 +152,7 @@ export function uploadPixels(
   height: number,
   srgb: boolean,
   label = 'pixels',
+  raw = false,
 ): GPUTexture {
   const texture = device.createTexture({
     label,
@@ -131,6 +160,7 @@ export function uploadPixels(
     format: srgb ? 'rgba8unorm-srgb' : 'rgba8unorm',
     mipLevelCount: mipLevelCount(width, height),
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+    ...(raw ? { viewFormats: ['rgba8unorm' as const] } : {}),
   });
   device.queue.writeTexture({ texture }, pixels as Uint8Array<ArrayBuffer>, { bytesPerRow: width * 4 }, [width, height]);
   mips.generate(texture);

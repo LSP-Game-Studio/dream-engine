@@ -6,8 +6,9 @@
 
 import type { BatchSet } from './batches';
 import type { Layouts as PipelineLayouts } from './pipelines';
-import { VERTEX_LAYOUT_SKINNED, VERTEX_LAYOUT_STATIC } from './resources';
+import { vertexLayout } from './resources';
 import { motionBackgroundShader, motionShader, moversShader } from './shaders';
+import type { VertexForm } from './shaders';
 
 /** rg：这个像素上一帧在哪（uv 的偏移，y 向下：上一帧的 uv = 这一帧的 uv + rg）；b：这个值可不可信（第一帧、缓冲刚重建时是 0） */
 export const MOTION_FORMAT: GPUTextureFormat = 'rgba16float';
@@ -54,6 +55,8 @@ export class MotionGpu {
      * 没画到的像素是 0，由用的人拿深度反推
      */
     private readonly movers = false,
+    /** 顶点怎么存（创建选项 compactVertices） */
+    form: VertexForm = 'full',
   ) {
     this.layout = device.createBindGroupLayout({
       label: 'motion',
@@ -65,13 +68,13 @@ export class MotionGpu {
     });
     this.uniform = device.createBuffer({ label: 'motion', size: UNIFORM_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const pipe = (skinned: boolean): GPURenderPipeline => {
-      const module = device.createShaderModule({ label: `motion:${skinned ? 'skinned' : 'static'}`, code: movers ? moversShader(skinned) : motionShader(skinned) });
+      const module = device.createShaderModule({ label: `motion:${skinned ? 'skinned' : 'static'}`, code: movers ? moversShader(skinned, form) : motionShader(skinned, form) });
       const groups = [this.layout, layouts.material, layouts.instance];
       if (skinned) groups.push(layouts.skin);
       return device.createRenderPipeline({
         label: `motion:${skinned ? 'skinned' : 'static'}`,
         layout: device.createPipelineLayout({ bindGroupLayouts: groups }),
-        vertex: { module, entryPoint: 'vs', buffers: skinned ? VERTEX_LAYOUT_SKINNED : VERTEX_LAYOUT_STATIC },
+        vertex: { module, entryPoint: 'vs', buffers: vertexLayout(form, skinned) },
         fragment: { module, entryPoint: 'fs', targets: [{ format: MOTION_FORMAT }] },
         // 不剔除：双面的料子不另编一条，多画的背面被深度挡掉
         primitive: { topology: 'triangle-list', cullMode: 'none', frontFace: 'ccw' },

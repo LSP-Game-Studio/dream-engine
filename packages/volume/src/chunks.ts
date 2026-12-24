@@ -32,6 +32,8 @@ export interface ChunkTreeOptions<T> {
   split?: number;
   /** 不用的块留多少次 update 再丢（缺省 240） */
   keep?: number;
+  /** 这一块现在看不见（隔着云海、在山的另一头）：照样要做，但排在看得见的后面 */
+  later?: (c: Chunk<T>) => boolean;
   /** 丢掉一块（释放它的网格） */
   drop?: (c: Chunk<T>) => void;
 }
@@ -43,7 +45,7 @@ export class ChunkTree<T> {
   /** 等着做的，最急的在前 */
   readonly wanted: Chunk<T>[] = [];
   private tick = 0;
-  private readonly o: Required<Omit<ChunkTreeOptions<T>, 'drop'>> & Pick<ChunkTreeOptions<T>, 'drop'>;
+  private readonly o: Required<Omit<ChunkTreeOptions<T>, 'drop' | 'later'>> & Pick<ChunkTreeOptions<T>, 'drop' | 'later'>;
 
   constructor(options: ChunkTreeOptions<T>) {
     this.o = { split: 1.8, keep: 240, ...options };
@@ -67,7 +69,8 @@ export class ChunkTree<T> {
     }
     this.shown = next;
     // 先粗后细，同一级先近后远：先有一个完整的世界，再从脚下开始变细
-    this.wanted.sort((a, b) => a.level - b.level || a.distance - b.distance);
+    const late = this.o.later;
+    this.wanted.sort(late ? (a, b) => Number(late(a)) - Number(late(b)) || a.level - b.level || a.distance - b.distance : (a, b) => a.level - b.level || a.distance - b.distance);
   }
 
   /** 最该先做的 k 块（还没人在做的） */

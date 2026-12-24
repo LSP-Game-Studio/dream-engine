@@ -38,6 +38,11 @@
 //   测不出来的一种：游戏写的新值恰好等于画质档写进去的值（低档把泛光写成 0，游戏这时也设 0）——这时用 qualityBase(r)
 //   直接改记着的游戏的值。
 //
+// 手机、平板上开时间抗锯齿的参考数（一个动作游戏用的，不是缺省；自己的场景要自己量）。用 createQuality 的 profiles 给：
+//   low   安卓手机 { scenePixelBudget: 0.45e6, taa: 1.4 }（在 Pixel 9a 上量的）；iPhone { scenePixelBudget: 0.56e6, taa: 1.65 }，放大到 2 倍多手机明显更烫
+//   mid   iPad     { scenePixelBudget: 1.5e6, taa: 1.55 }（照 A14 的平板量的数往 M2 推算的），再配 governor: { minScale: 0.7 } 让慢的自己降
+//   是不是苹果的触屏设备用 device.ts 的 isAppleTouch 认（iPad 自称 Mac）。
+//
 // 一步到位（createQuality）：
 //   const q = createQuality(window, new URLSearchParams(location.search));
 //   const r = await Renderer.create(gpu, { ...q.options, onError });

@@ -140,6 +140,8 @@ importers:
         specifier: ^8.3.8
         version: 8.4.0(@types/node@26.6.11)(esbuild@0.28.2)(tsx@4.23.15)
 
+  tools/release: {}
+
   tools/shot:
     dependencies:
       puppeteer-core:

@@ -15,13 +15,17 @@ export interface TreeSpot<K extends string = string> {
   x: number;
   y: number;
   z: number;
-  /** 大小 0..1（整棵乘 0.8–1.7） */
+  /** 大小 0..1（整棵乘 0.8–1.7）；再小的给负的 */
   k: number;
   kind: K;
+  /** 朝哪边转（弧度；模型的 +x 转到 [cos, 0, −sin]）；缺省按位置定 */
+  turn?: number;
+  /** 往 turn 那一边歪多少（弧度，缺省 0）：崖缝里斜着长出来的 */
+  tilt?: number;
 }
 export interface Trees {
-  /** 每帧叫：镜头挪了四米以上才重排 */
-  update(eye: readonly [number, number, number]): void;
+  /** 每帧叫：镜头挪了四米以上才重排。dt（秒，缺省 1/60）只管换远近时淡得多快 */
+  update(eye: readonly [number, number, number], dt?: number): void;
   readonly count: number;
   /** 现在摆着几棵细模 */
   readonly near: number;
@@ -39,6 +43,19 @@ export interface TreeSpecies {
   tall?: number;
   /** 从细模烘出来的远景贴图：远近能对得上，换过去不跳 */
   bake?: FarBake;
+  /** 现成的远景网格（一段，顶点色，高和 tall 一样）：给了它就不用 bake、far。几十上百个三角形的实心树，几个像素高时轮廓也不糊、不闪 */
+  mesh?: MeshData;
+  /**
+   * 比 mesh 再粗一级的：离镜头 from 米以外换成它。几百米外一棵只有一二十像素，三角形比像素还多，白占显卡。
+   * mesh 不给 = 到了那么远就不画（贴地的草、矮灌木）。材质和 mesh 共用
+   */
+  lower?: { from: number; mesh?: MeshData };
+  /** 贴在 mesh 上的（乘顶点色，透明处镂空，裁切线用 farCutoff）；缺省没有 */
+  meshTexture?: Texture;
+  /** 远景投不投影（缺省投）。矮的、成片的关掉省一遍 */
+  shadow?: boolean;
+  /** 长在峭壁上、上下差几百米的（缺省不是）：高低也分开归组。不然一组六十四棵从崖脚排到崖顶，总有一头在画面里，整组跳不过去 */
+  steep?: boolean;
   /** 没有 bake 时远处拼成什么形状：一团、尖塔、垂条（缺省 round） */
   far?: 'round' | 'cone' | 'droop';
   /** 乘在贴图上的颜色；near、farTint 给了就近处、远处各用各的 */
@@ -51,16 +68,20 @@ export interface TreeSpecies {
   leaf?: Partial<MaterialPbr> & { baseColor?: Readonly<V3> };
   /** 树冠里暗外亮的程度，见 foliage.ts */
   shade?: ShadeOptions;
-  /** 一棵树自己的颜色（乘在 tint 上）。缺省只有深浅和一点偏黄偏青 */
-  tone?: (t: { x: number; z: number }) => V3;
+  /** 一棵树自己的颜色（乘在 tint 上）。缺省只有深浅和一点偏黄偏青。far = 问的是远景的那份（隔着雾要浅一些时用） */
+  tone?: (t: { x: number; y: number; z: number }, far: boolean) => V3;
   /** tone 只染叶子、不染树干（红枫、花树） */
   leavesOnly?: boolean;
 }
 export interface TreeOptions {
   /** 细模摆到多远（米，缺省 260） */
   radius?: number;
+  /** 镜头比这还高时不摆细模（世界 y，米；缺省 radius 的一倍半）。树长在高处的山上时给 Infinity */
+  ceiling?: number;
   /** 每种细模的上限再压一道 */
   max?: number;
+  /** 换远近时淡多久（秒，缺省 0 = 当场换）：先把要来的淡进来、垫实了，再把原来的淡出去，中间不透 */
+  fade?: number;
   /** 树干的材质：细模里名叫 bark 的那段、拼出来的远树的树干都用它 */
   bark?: Material;
   /** 怎么读细模（发布时压缩过的话自己解开）；读不到返回 null，那种树就只有远景。缺省 fetch */
@@ -82,6 +103,19 @@ const matrix = (x: number, y: number, z: number, s: number, sy: number, a: numbe
   out.set([c, 0, -sn, 0, 0, sy, 0, 0, sn, 0, c, 0, x, y, z, 1]);
   return out;
 };
+/** 这一棵朝哪边：自己说了就照它，没说按位置定 */
+const turnOf = (t: TreeSpot): number => t.turn ?? (t.x * 12.9898 + t.z * 78.233) % 6.283;
+/** 往自己的 +x 那边歪 tilt：绕根转，x、y 两列一起动 */
+export function lean(m: Float32Array, tilt: number): Float32Array {
+  if (!tilt) return m;
+  const c = Math.cos(tilt), sn = Math.sin(tilt), sx = Math.hypot(m[0]!, m[1]!, m[2]!), sy = Math.hypot(m[4]!, m[5]!, m[6]!);
+  for (let i = 0; i < 3; i++) {
+    const a = m[i]! / sx, b = m[4 + i]! / sy;
+    m[i] = (a * c - b * sn) * sx;
+    m[4 + i] = (a * sn + b * c) * sy;
+  }
+  return m;
+}
 
 /** 按位置定的 0..1（同一个地方永远同一个数） */
 export const spotHash = (x: number, z: number): number => (((x * 12.9898 + z * 78.233) * 0.137) % 1 + 1) % 1;
@@ -239,6 +273,8 @@ export interface FarBake {
   span: number;
   /** 模型有多高 */
   top: number;
+  /** 只用其中这几格（缺省全用）。卡片少，一层层分开的树冠之间透得出缝；全用上更密实 */
+  use?: readonly number[];
 }
 
 /** 远景树：过树干的几张竖卡片，各贴一格烘出来的图。高度归到 7.4（和细模换算用的是同一个数） */
@@ -250,7 +286,7 @@ export function farCards(name: string, b: FarBake, tall = 7.4): MeshData {
   const C: number[] = [];
   const U: number[] = [];
   const I: number[] = [];
-  for (let i = 0; i < b.views; i++) {
+  for (const i of b.use ?? Array.from({ length: b.views }, (_, q) => q)) {
     const a = (Math.PI * i) / b.views;
     const dx = Math.cos(a);
     const dz = -Math.sin(a);
@@ -290,6 +326,16 @@ export function zOrder(x: number, z: number): number {
   return k;
 }
 
+/** 同上，高低也算进去（各 8 位以内） */
+export function zOrder3(x: number, y: number, z: number): number {
+  let k = 0;
+  for (let b = 7; b >= 0; b--) k = k * 8 + ((y >> b) & 1) * 4 + ((z >> b) & 1) * 2 + ((x >> b) & 1);
+  return k;
+}
+
+/** 换到一半时两边各多实：s 从 0（全是 a）到 1（全是 b）。前一半 b 淡进来，后一半 a 淡出去，总有一个是满的 */
+export const crossfade = (s: number): [a: number, b: number] => [Math.min(1, 2 - 2 * s), Math.min(1, 2 * s)];
+
 /** 只进第四张（最远的）阴影级联 */
 const FAR_SHADOW = 1 << 4;
 
@@ -300,7 +346,7 @@ const fetchModel = async (url: string): Promise<ModelData | null> => {
 
 export async function createTrees<K extends string>(r: Renderer, spots: readonly TreeSpot<K>[], species: Readonly<Record<K, TreeSpecies>>, o: TreeOptions = {}): Promise<Trees> {
   const names = Object.keys(species) as K[];
-  const toneOf = (t: TreeSpot<K>): V3 => (species[t.kind].tone ?? plainTone)(t);
+  const toneOf = (t: TreeSpot<K>, far: boolean): V3 => (species[t.kind].tone ?? plainTone)(t, far);
   const nearTint = (k: K): Readonly<V3> => species[k].near ?? species[k].tint;
   const radius = o.radius ?? 260;
   const grid = new Map<number, number[]>();
@@ -397,11 +443,17 @@ export async function createTrees<K extends string>(r: Renderer, spots: readonly
   });
   // 树冠里垫的实心团（挡住卡片之间的缝）：自己一份暗绿的料，不反光。借粗模的叶子料会发白
   const farCore = once(() => r.createMaterial({ name: 'tree-far-core', kind: 'pbr', baseColor: [0.55, 0.6, 0.5, 1], roughness: 1, metallic: 0, specular: 0, envScale: 0, outline: false }));
-  const carded = new Set<string>();
+  const carded = new Set<string>(), lowMeshes = new Map<K, Mesh>();
   names.forEach((name, n) => {
     if (!used.has(name)) return;
     const sp = species[name], bake = sp.bake, far = sp.farTint ?? sp.tint;
-    if (bake) {
+    if (sp.mesh) {
+      const mat = r.createMaterial({ name: `tree-far-${name}`, kind: 'pbr', baseColor: [far[0], far[1], far[2], 1], ...(sp.meshTexture ? { texture: sp.meshTexture, alphaMode: 'mask' as const, alphaCutoff: sp.farCutoff ?? 0.35 } : {}), roughness: 1, metallic: 0, specular: 0.006, envScale: 0.2, outline: false });
+      mat.setPbr({ roundNormals: true, subsurface: 0.15 });
+      farMeshes.set(name, r.createMesh(sp.mesh, [mat]));
+      if (sp.lower?.mesh) lowMeshes.set(name, r.createMesh(sp.lower.mesh, [mat]));
+      carded.add(name);
+    } else if (bake) {
       const mat = r.createMaterial({ name: `tree-far-${name}`, kind: 'pbr', baseColor: [far[0], far[1], far[2], 1], texture: bake.texture, alphaMode: 'mask', alphaCutoff: sp.farCutoff ?? 0.35, roughness: 1, metallic: 0, specular: 0.006, envScale: 0.2, outline: false });
       mat.setPbr({ roundNormals: true, subsurface: 0.15 }); // 和近处的叶子同一套光照
       farMeshes.set(name, r.createMesh(farCards(name, bake, sp.tall), [mat]));
@@ -414,21 +466,97 @@ export async function createTrees<K extends string>(r: Renderer, spots: readonly
   // 同一种的放一起、再按位置排好才加进场景：引擎剔除是六十四个一组先判整组的，挨在一起的才能整组跳过；
   // 一组里全是同一种，整组在画面里时还能一次收下，不用一棵棵判
   const blobs: Instance[] = new Array(spots.length);
-  const where = spots.map((t) => names.indexOf(t.kind) * 2 ** 24 + zOrder(Math.floor(t.x / 24) + 2048, Math.floor(t.z / 24) + 2048));
+  const where = spots.map((t) => names.indexOf(t.kind) * 2 ** 24 + (species[t.kind].steep ? zOrder3(Math.floor(t.x / 24) + 128, Math.floor(t.y / 24) + 128, Math.floor(t.z / 24) + 128) : zOrder(Math.floor(t.x / 24) + 2048, Math.floor(t.z / 24) + 2048)));
   const order = spots.map((_, i) => i).sort((a, b) => where[a]! - where[b]! || a - b);
-  for (const i of order) blobs[i] = ((t: TreeSpot<K>): Instance => {
+  const place = (t: TreeSpot<K>, mesh: Mesh): Instance => {
     const s = 0.8 + t.k * 0.9;
-    return r.addStatic(farMeshes.get(t.kind)!, { matrix: matrix(t.x, t.y, t.z, carded.has(t.kind) ? s : s * (0.9 + ((t.x * 7.13 + t.z * 3.7) % 1 + 1) % 1 * 0.25), s, (t.x * 12.9898 + t.z * 78.233) % 6.283), tint: toneOf(t) });
-  })(spots[i]!);
-  const shown = new Map<number, Instance[]>(); // 哪棵树现在用的是细模（树的序号 → 它占的实例）
+    return r.addStatic(mesh, { matrix: lean(matrix(t.x, t.y, t.z, carded.has(t.kind) ? s : s * (0.9 + ((t.x * 7.13 + t.z * 3.7) % 1 + 1) % 1 * 0.25), s, turnOf(t)), t.tilt ?? 0), tint: toneOf(t, true), castShadow: species[t.kind].shadow });
+  };
+  for (const i of order) blobs[i] = place(spots[i]!, farMeshes.get(spots[i]!.kind)!);
+  // 更粗的一级：一格（CELL 米见方、见高）一格地换，挨着的一起换，成组剔除时还是一整组
+  interface Patch { x: number; y: number; z: number; from: number; list: number[]; s: number; far: boolean }
+  const lows: Instance[] = [], patches: Patch[] = [], fading = new Set<Patch>();
+  {
+    const at = new Map<string, Patch>();
+    for (const i of order) {
+      const t = spots[i]!, lower = species[t.kind].lower;
+      if (!lower) continue;
+      const mesh = lowMeshes.get(t.kind);
+      if (mesh) {
+        lows[i] = place(t, mesh);
+        lows[i]!.visible = false;
+      }
+      const c = [t.x, t.y, t.z].map((v) => Math.floor(v / CELL)), id = `${t.kind},${c.join()}`;
+      let q = at.get(id);
+      if (!q) {
+        at.set(id, (q = { x: (c[0]! + 0.5) * CELL, y: (c[1]! + 0.5) * CELL, z: (c[2]! + 0.5) * CELL, from: lower.from, list: [], s: 0, far: false }));
+        patches.push(q);
+      }
+      q.list.push(i);
+    }
+  }
+  const setPatch = (q: Patch): void => {
+    const [mid, low] = crossfade(q.s);
+    for (const i of q.list) {
+      const a = blobs[i]!, b = lows[i];
+      a.visible = q.s < 1;
+      if (q.s < 1) a.fade = mid;
+      if (!b) continue;
+      b.visible = q.s > 0;
+      if (q.s > 0) b.fade = low;
+    }
+  };
+  /** 哪棵树现在用的是细模（树的序号 → 它占的实例、换到几成、是不是在换回去） */
+  interface Near { insts: Instance[]; s: number; leaving: boolean }
+  const shown = new Map<number, Near>(), turning = new Set<number>();
+  const setNear = (i: number, q: Near): void => {
+    const [far, near] = crossfade(q.s), blob = blobs[i]!;
+    for (const x of q.insts) x.fade = near;
+    // 细模不进最远那张阴影（几百棵、一棵上万个三角形，在那张里只有几个像素），由远景的替它投
+    blob.views = q.s >= 1 ? FAR_SHADOW : 0xff;
+    blob.fade = q.s >= 1 ? 1 : far;
+  };
+  const retire = (i: number, q: Near): void => {
+    for (const x of q.insts) x.visible = false;
+    details.get(spots[i]!.kind)!.free.push(q.insts);
+    shown.delete(i);
+    turning.delete(i);
+  };
+  const seconds = o.fade ?? 0;
+  /** 往前淡一步；一步到头也走这儿 */
+  const turn = (step: number): void => {
+    for (const i of turning) {
+      const q = shown.get(i)!;
+      q.s = Math.min(1, Math.max(0, q.s + (q.leaving ? -step : step)));
+      setNear(i, q);
+      if (q.leaving && q.s === 0) retire(i, q);
+      else if (!q.leaving && q.s === 1) turning.delete(i);
+    }
+    for (const q of fading) {
+      q.s = Math.min(1, Math.max(0, q.s + (q.far ? step : -step)));
+      setPatch(q);
+      if (q.s === (q.far ? 1 : 0)) fading.delete(q);
+    }
+  };
   const m16 = new Float32Array(16);
   let last: V3 = [1e9, 0, 0];
   return {
-    update(eye) {
-      if (details.size === 0 || Math.hypot(eye[0] - last[0], eye[1] - last[1], eye[2] - last[2]) < 4) return;
+    update(eye, dt = 1 / 60) {
+      if (details.size === 0 && patches.length === 0) return;
+      const moved = Math.hypot(eye[0] - last[0], eye[1] - last[1], eye[2] - last[2]);
+      if (moved < 4) {
+        if (turning.size + fading.size > 0) turn(dt / (2 * seconds || 1e-9));
+        return;
+      }
       last = [eye[0], eye[1], eye[2]];
+      for (const q of patches) {
+        const far = Math.hypot(q.x - eye[0], q.y - eye[1], q.z - eye[2]) > q.from * (q.far ? 0.94 : 1);
+        if (far === q.far) continue;
+        q.far = far;
+        fading.add(q);
+      }
       const want: [number, number][] = [];
-      if (eye[1] < radius * 1.5) {
+      if (eye[1] < (o.ceiling ?? radius * 1.5)) {
         const c0 = Math.floor((eye[0] - radius) / CELL);
         const c1 = Math.floor((eye[0] + radius) / CELL);
         const d0 = Math.floor((eye[2] - radius) / CELL);
@@ -452,12 +580,10 @@ export async function createTrees<K extends string>(r: Renderer, spots: readonly
         count.set(kind, n + 1);
         keep.add(i);
       }
-      for (const [i, insts] of shown) {
-        if (keep.has(i)) continue;
-        for (const x of insts) x.visible = false;
-        details.get(spots[i]!.kind)!.free.push(insts);
-        blobs[i]!.views = 0xff;
-        shown.delete(i);
+      for (const [i, q] of shown) {
+        if (q.leaving === !keep.has(i)) continue;
+        q.leaving = !q.leaving;
+        turning.add(i);
       }
       for (const i of keep) {
         if (shown.has(i)) continue;
@@ -466,18 +592,21 @@ export async function createTrees<K extends string>(r: Renderer, spots: readonly
         const insts = d.free.pop() ?? d.meshes.map((m) => r.addStatic(m, { tint: [...nearTint(t.kind)] as V3 }));
         const s = ((0.8 + t.k * 0.9) * (species[t.kind].tall ?? 7.4)) / d.height;
         // 往地里埋一点：坡上树根靠下坡的那一侧不悬空
-        matrix(t.x, t.y - 0.18 * s, t.z, s, s, (t.x * 12.9898 + t.z * 78.233) % 6.283, m16);
-        const own = nearTint(t.kind), tone = toneOf(t);
+        lean(matrix(t.x, t.y - 0.18 * s, t.z, s, s, turnOf(t), m16), t.tilt ?? 0);
+        const own = nearTint(t.kind), tone = toneOf(t, false);
         for (const [q, x] of insts.entries()) {
           x.setMatrix(m16);
           if (d.leafy[q]) x.setTint(own[0] * tone[0], own[1] * tone[1], own[2] * tone[2]);
           x.views = 0xff & ~FAR_SHADOW;
           x.visible = true;
         }
-        // 细模不进最远那张阴影（几百棵、一棵上万个三角形，在那张里只有几个像素），由远景的替它投
-        blobs[i]!.views = FAR_SHADOW;
-        shown.set(i, insts);
+        const q: Near = { insts, s: 0, leaving: false };
+        shown.set(i, q);
+        turning.add(i);
+        setNear(i, q);
       }
+      // 一下子挪远了（传送、头一回）：不慢慢淡
+      turn(moved > 30 ? 1 : dt / (2 * seconds || 1e-9));
     },
     get count() {
       return spots.length;

@@ -36,6 +36,8 @@ export interface RenderStats {
   silhouettes: number;
   /** 其中"被别的角色挡住也出剪影"、排在所有角色之后画的实例数（不算在 silhouettes 里） */
   silhouettesOver: number;
+  /** 薄料那一遍这一帧画了几次（材质的 sheer；0 = 那一遍没跑） */
+  sheers: number;
   /** 这一帧画出的残影数（按实例） */
   ghosts: number;
   /** 这一帧画出的光束数 */
@@ -104,6 +106,7 @@ export function createRenderStats(): RenderStats {
     pointLights: 0,
     silhouettes: 0,
     silhouettesOver: 0,
+    sheers: 0,
     ghosts: 0,
     beams: 0,
     strokes: 0,

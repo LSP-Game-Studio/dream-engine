@@ -188,7 +188,7 @@ class UiImpl implements Ui, LayoutHost {
   private mouseSeen = false;
   private mouseX = 0;
   private mouseY = 0;
-  /** 内容在不动的鼠标底下挪过了（滚轮）：下一次 update 重新认悬停的是谁 */
+  /** 内容在不动的鼠标底下挪过了（滚轮）、接不接指针变了：下一次 update 重新认悬停的是谁 */
   private rehover = false;
   private time = 0;
 
@@ -603,6 +603,8 @@ class UiImpl implements Ui, LayoutHost {
       el.hiddenStatic = hs;
       selfLayout = true;
     }
+    // 接不接指针变了：画面不变，但不动的鼠标底下换了人，下一次 update 重新认
+    if ((old.pointer === 'none') !== (node.pointer === 'none')) this.rehover = true;
     if (!sameBind(old.hidden, node.hidden) || !sameBind(old.offset, node.offset) || !sameBind(old.scale, node.scale) || !sameBind(old.opacity, node.opacity) || !sameBind(old.gray, node.gray)) rebuild = true;
     switch (node.kind) {
       case 'box':
@@ -1980,7 +1982,7 @@ class UiImpl implements Ui, LayoutHost {
 
   // ───────────────────────── 命中、状态 ─────────────────────────
 
-  /** 最上面、最深的那个"实心"节点（画了东西或者能操作的）。forPointer：提示框不挡指针 */
+  /** 最上面、最深的那个"实心"节点（画了东西或者能操作的）。forPointer：提示框、pointer: 'none' 的不挡指针 */
   private hitTest(x: number, y: number, forPointer: boolean): El | null {
     this.hitForPointer = forPointer;
     if (!forPointer && this.tip !== null) {
@@ -1992,7 +1994,8 @@ class UiImpl implements Ui, LayoutHost {
 
   private hitEl(el: El, x: number, y: number): El | null {
     // 正在出场的还画着（挡得住别人的中心点），但不接指针
-    if (el.hiddenStatic || el.hiddenCell || (el.hiding && this.hitForPointer) || el.dead || el.alpha <= 0.001) return null;
+    // pointer: 'none' 的整棵子树也一样：指针穿过去，probe 问"看不看得见"时照样算
+    if (el.hiddenStatic || el.hiddenCell || (this.hitForPointer && (el.hiding || el.node.pointer === 'none')) || el.dead || el.alpha <= 0.001) return null;
     // 孩子的裁剪矩形都在自己的里面：点在裁剪外，整棵子树都不用看
     if (x < el.c0x || x >= el.c1x || y < el.c0y || y >= el.c1y) return null;
     const cs = el.children;

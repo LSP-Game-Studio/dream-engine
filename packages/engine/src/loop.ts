@@ -1,5 +1,12 @@
 // 帧循环：两个时钟。游戏时钟受顿帧和变速影响；特效时钟不受（粒子、震屏、白闪照常走）。
 // 另外统计帧间隔和回调耗时，按需打印。
+//
+// 帧率封顶（maxFps，缺省不限）：高刷屏上画到一百多帧，人看不太出来，显卡却一直跑满、发烫。
+//   只按屏幕刷新的整数倍隔着画（frameStride），帧和帧隔得一样匀；向下取整，宁可多画也不掉到上限以下：
+//   封 60 时 90 Hz 画 90 帧、144 Hz 画 72 帧、165 Hz 画 82 帧、175 Hz 画 87 帧、240 Hz 画 60 帧。
+//   隔掉的那几次不叫回调、不走时钟、不进统计，dt 是离上一次真画的时间。
+//   刷新周期是量出来的（浏览器不给），开头一百次刷新里还不知道，照每次都画；之后一直重估，换屏、进省电模式都跟得上。
+//   和动态分辨率（governor.ts）一起用、又封在 60 以下时，把它的 target 也改成 1000 / maxFps，不然它会当成掉帧去降分辨率。
 
 export interface FrameClock {
   /** 游戏时钟，秒 */
@@ -42,6 +49,8 @@ export interface FrameLoop {
   report(gpuMs?: number | null): string;
   /** 清空统计（预热后调一次） */
   resetTimings(): void;
+  /** 最多画多少帧/秒（设置里的帧率选项随时可以改）；Infinity = 不限。写进 0、负数、NaN 都当不限 */
+  maxFps: number;
 }
 
 export interface FrameLoopOptions {
@@ -49,6 +58,37 @@ export interface FrameLoopOptions {
   maxDt?: number;
   /** 统计窗口的帧数 */
   window?: number;
+  /** 最多画多少帧/秒，见文件头；缺省不限 */
+  maxFps?: number;
+}
+
+/**
+ * 屏幕每刷新几次画一帧：整数，向下取整（画出来的不低于 fps）。留百分之二的余量：59.94、119.88 Hz 这类差一点的屏按 60、120 算。
+ * 余量按比例给，不能给固定的零点几次：隔得越多允许掉得越狠，175 Hz 会隔三次、只剩 58 帧。
+ * refreshMs = 刷新周期，毫秒；还不知道（0）、或者 fps 不限（Infinity）时是 1
+ */
+export function frameStride(refreshMs: number, fps: number): number {
+  if (!(refreshMs > 0) || !(fps > 0) || !Number.isFinite(fps)) return 1;
+  return Math.max(1, Math.floor((1000 / refreshMs / fps) * 1.02));
+}
+
+/** 估刷新周期用多少次间隔 */
+const REFRESH_SAMPLES = 100;
+
+/**
+ * 屏幕多久刷新一次：一批间隔取平均，漏掉过刷新的（比偏短那一半的平均长出一半以上）不算。
+ * 不能只挑偏短的：时间戳有抖动、或者只到整毫秒时会偏短，170 Hz 会被当成 180 Hz，隔多了就掉到上限以下。
+ * 整批平均则前一个长、后一个短，正好抵掉
+ */
+function estimateRefresh(gaps: Float64Array): number {
+  gaps.sort();
+  const half = gaps.length >> 1;
+  let sum = 0;
+  for (let i = 0; i < half; i++) sum += gaps[i]!;
+  const limit = (sum / half) * 1.5;
+  let n = half;
+  for (; n < gaps.length && gaps[n]! < limit; n++) sum += gaps[n]!;
+  return sum / n;
 }
 
 class Clock implements FrameClock {
@@ -97,14 +137,39 @@ export function createFrameLoop(callback: (clock: FrameClock) => void, options: 
   let last = 0;
   let handle = 0;
   let running = false;
+  let maxFps = Infinity;
+  const setMaxFps = (v: number): void => {
+    maxFps = v > 0 ? v : Infinity;
+  };
+  setMaxFps(options.maxFps ?? Infinity);
+  // 封顶用的：上一次刷新的时间（画没画都记）、攒着的刷新间隔、估出来的刷新周期（0 = 还不知道）
+  let seen = 0;
+  const gaps = new Float64Array(REFRESH_SAMPLES);
+  let gapCount = 0;
+  let refresh = 0;
+
+  /** 封了顶时，这一次刷新要不要画 */
+  const due = (now: number): boolean => {
+    gaps[gapCount++] = now - seen;
+    if (gapCount === REFRESH_SAMPLES) {
+      refresh = estimateRefresh(gaps);
+      gapCount = 0;
+    }
+    const stride = frameStride(refresh, maxFps);
+    // 按离上一次画过去了几个刷新周期算，不数回调的次数：一帧画久了、中间漏掉的刷新也算数，不会再多等一次。半个周期是给抖动的余量
+    return stride === 1 || now - last > (stride - 0.5) * refresh;
+  };
 
   const tick = (now: number): void => {
     if (!running) return;
     handle = requestAnimationFrame(tick);
     if (last === 0) {
-      last = now;
+      last = seen = now;
       return;
     }
+    const draw = maxFps === Infinity || due(now);
+    seen = now;
+    if (!draw) return;
     const interval = now - last;
     last = now;
     clock.advance(Math.min(interval / 1000, maxDt));
@@ -150,6 +215,12 @@ export function createFrameLoop(callback: (clock: FrameClock) => void, options: 
     resetTimings() {
       count = 0;
       cursor = 0;
+    },
+    get maxFps() {
+      return maxFps;
+    },
+    set maxFps(v) {
+      setMaxFps(v);
     },
   };
 }

@@ -43,7 +43,7 @@ export function pushOut(f: Field, p: V3, r: number, steps = 5): V3 | null {
 
 /** 从 o 沿单位方向 d 走，最远 max 米：碰到表面的距离，没碰到是 null。起点在石头里返回 0 */
 export function march(f: Field, o: Readonly<V3>, d: Readonly<V3>, max: number, min = 0.05): number | null {
-  const steep = f.steep ?? 1;
+  const steep = f.steep ?? 1, jump = f.jump ?? 0;
   let t = 0;
   for (let i = 0; i < 400 && t < max; i++) {
     const v = f.at(o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t);
@@ -58,7 +58,8 @@ export function march(f: Field, o: Readonly<V3>, d: Readonly<V3>, max: number, m
       }
       return hi;
     }
-    t += Math.max(min, v / steep);
+    // 会突然错开的那一段（jump 以内）一米一米地挪
+    t += Math.max(min, v > jump + steep ? (v - jump) / steep : Math.min(v / steep, jump > 0 ? 1 : Infinity));
   }
   return null;
 }

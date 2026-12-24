@@ -87,6 +87,16 @@ describe('改键', () => {
     i.resetBindings();
     expect(i.saveBindings()).toEqual({});
   });
+  it('更新后多了一个动作，缺省键撞上玩家早就改过的：玩家的留着，新动作让出来', () => {
+    const now = () => createInput({ dodge: button({ keys: ['Space'], pad: ['B'] }), sprint: button({ keys: ['ShiftLeft', 'ShiftRight'], pad: ['L3'] }), pause: button({ keys: ['Escape'], fixed: true }) });
+    const i = now();
+    expect(i.loadBindings({ dodge: { keys: ['ShiftLeft'], pad: ['L3'] } })).toBe(true);
+    expect([i.binding('dodge').keys, i.binding('sprint').keys, i.binding('sprint').pad]).toEqual([['ShiftLeft'], ['ShiftRight'], []]);
+    // 写死的不让：整份不用
+    const j = now();
+    expect(j.loadBindings({ dodge: { keys: ['Escape'] } })).toBe(false);
+    expect(j.binding('dodge').keys).toEqual(['Space']);
+  });
   it('等着按键时那一下不触发动作；Esc 取消', () => {
     const i = make(), got: (string | null)[] = [];
     i.listen('keys', (c) => got.push(c));

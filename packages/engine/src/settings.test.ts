@@ -1,6 +1,7 @@
 // 渲染目标的格式怎么定（创建选项 + 设备能力）、每像素占多少字节。
 import { describe, expect, it } from 'vitest';
-import { COMPACT_HDR_FORMAT, HDR_FORMAT, pickTargetFormats, targetBytesPerPixel } from './settings';
+import { COMPACT_HDR_FORMAT, HDR_FORMAT, defaultPost, pickTargetFormats, targetBytesPerPixel } from './settings';
+import { defaultSkylight } from './skylight';
 import { meshShader } from './shaders';
 
 describe('pickTargetFormats', () => {
@@ -76,7 +77,7 @@ describe('meshShader 的 coverage', () => {
       expect(base).toContain('frame.weather.x + frame.weather.y > 0.0');
       const lean = meshShader({ pass: 'main', kind, skinned: false, mask: false, omit: all });
       for (const gone of ['frame.weather.x + frame.weather.y > 0.0', 'if (material.params4.x', 'if (material.params4.z', 'if (mirror > 0.0)', 'material.params6.x > 0.0 && !leaf)']) expect(lean, `${kind} ${gone}`).not.toContain(gone);
-      expect(lean.slice(lean.indexOf('fn fs(')).replace(/if \(false\) \{\n    let lp[\s\S]*?discard; \}\n  \}/, '')).not.toContain('discard');
+      expect(lean.slice(lean.indexOf('fn fs(')).replace(/if \(false\) \{\n(?:    \/\/.*\n)?    let l[yp][\s\S]*?discard; \}\n  \}/, '')).not.toContain('discard');
     }
     // 树叶的透光是另一条路，不跟着皮肤那一样走
     expect(meshShader({ pass: 'main', kind: 'pbr', skinned: false, mask: true, omit: all })).toContain('let leaf = material.params5.x > 1.5');
@@ -84,5 +85,14 @@ describe('meshShader 的 coverage', () => {
 
   it('阴影遍不受影响', () => {
     expect(meshShader({ pass: 'shadow', kind: 'toon', skinned: false, mask: true, coverage: 'discard' })).toBe(meshShader({ pass: 'shadow', kind: 'toon', skinned: false, mask: true }));
+  });
+});
+
+describe('缺省画面不变', () => {
+  it('遮蔽照旧乘在整个颜色上、接触阴影关着、天光和顶点遮蔽照旧相乘', () => {
+    const p = defaultPost();
+    expect(p.aoMode).toBe('full');
+    expect(p.contact).toBe(0);
+    expect(defaultSkylight()).toMatchObject({ overlap: 0, side: 1, lean: 0, mirror: 0 });
   });
 });
